@@ -370,10 +370,15 @@ fn connections_of_class(instance: &Value) -> Vec<&Value> {
     let mut seen = std::collections::BTreeSet::new();
     all.into_iter()
         .filter(|connection| {
-            let key = (
-                connection.get("lhs").map(|v| v.to_string()),
-                connection.get("rhs").map(|v| v.to_string()),
-            );
+            // Both endpoint spellings are accepted (`lhs`/`rhs` from OMC, `from`/`to`),
+            // so key on whichever one the connection uses.
+            let endpoint = |a: &str, b: &str| {
+                connection
+                    .get(a)
+                    .or_else(|| connection.get(b))
+                    .map(|v| v.to_string())
+            };
+            let key = (endpoint("lhs", "from"), endpoint("rhs", "to"));
             seen.insert(key)
         })
         .collect()
@@ -1368,6 +1373,28 @@ mod tests {
         assert!(new_connection_op(&d, "a.p".into(), "a.q".into(), vec![]).is_none());
         assert!(new_connection_op(&d, "b.p".into(), "a.p".into(), vec![]).is_none());
         assert!(new_connection_op(&d, "a.p".into(), "b.q".into(), vec![]).is_some());
+    }
+
+    #[test]
+    fn distinct_from_to_connections_are_all_kept() {
+        let instance = serde_json::json!({
+            "connections": [
+                {"from": "a.p", "to": "b.p"},
+                {"from": "b.n", "to": "c.p"},
+                {"from": "a.p", "to": "b.p"}
+            ],
+            "elements": [
+                {"$kind": "extends", "baseClass": {"connections": [
+                    {"from": "c.n", "to": "a.n"},
+                    {"from": "b.n", "to": "c.p"}
+                ]}}
+            ]
+        });
+        let pairs: Vec<_> = connections_of_class(&instance)
+            .into_iter()
+            .map(|c| (c["from"].as_str().unwrap(), c["to"].as_str().unwrap()))
+            .collect();
+        assert_eq!(pairs, [("a.p", "b.p"), ("b.n", "c.p"), ("c.n", "a.n")]);
     }
 
     #[test]

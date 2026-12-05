@@ -402,6 +402,14 @@ pub struct OmolaApp {
     pub component_expanded: BTreeSet<String>,
     /// Class whose component tree has been requested but not received yet.
     pub components_pending: Option<String>,
+    /// Request generation per class for [`Self::instances`]. It advances whenever a
+    /// class's cached instance is dropped, so an answer to an older request (sent before
+    /// a close, edit or Check) is discarded instead of restoring the old declarations.
+    pub instance_generation: BTreeMap<String, u64>,
+    /// Classes whose source was edited after their cached instance was requested. The
+    /// cached answer stays visible while the class is active, and is fetched again the
+    /// next time the class is opened.
+    pub stale_instances: BTreeSet<String>,
     /// Icon graphics per class, for the Icon layer (`getModelInstanceAnnotation`, G07).
     pub icons: BTreeMap<String, Loadable<crate::graphics::Icon>>,
     /// Diagram graphics + placement + connections per class (G12).
@@ -598,6 +606,8 @@ impl OmolaApp {
             instances: BTreeMap::new(),
             component_expanded: BTreeSet::new(),
             components_pending: None,
+            instance_generation: BTreeMap::new(),
+            stale_instances: BTreeSet::new(),
             icons: BTreeMap::new(),
             model_diagrams: BTreeMap::new(),
             diagram_zoom: 1.0,
@@ -741,25 +751,8 @@ impl OmolaApp {
                         },
                     );
                 }
-                Event::Instance(class, result) => {
-                    if self.components_pending.as_deref() == Some(class.as_str()) {
-                        self.components_pending = None;
-                    }
-                    match result {
-                        Ok(data) => self.instance_loaded(class, data),
-                        Err(message) => {
-                            // The Diagram layer waits for this answer too; do not leave it
-                            // spinning forever when the query failed.
-                            if matches!(self.model_diagrams.get(&class), Some(Loadable::Loading)) {
-                                self.model_diagrams
-                                    .insert(class.clone(), Loadable::Failed(message.clone()));
-                            }
-                            self.info(
-                                LogTab::Translation,
-                                format!("Component tree of {class} is not available: {message}"),
-                            )
-                        }
-                    }
+                Event::Instance(class, generation, result) => {
+                    self.accept_instance(class, generation, result)
                 }
                 Event::Parameters { component, result } => {
                     if let Some(dialog) = self
