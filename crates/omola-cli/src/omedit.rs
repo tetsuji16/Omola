@@ -218,6 +218,33 @@ mod tests {
         );
     }
 
+    /// [`launch`] for a script the test has just written.
+    ///
+    /// Tests run in parallel threads. When another test forks a child while this test
+    /// still has the script open for writing, the child inherits that descriptor until
+    /// it calls exec, and Linux refuses to execute a file open for writing
+    /// (`ETXTBSY`, "Text file busy"). The window is a few microseconds, so retry briefly.
+    #[cfg(unix)]
+    fn launch_fresh_script(
+        executable: &Path,
+        model: &Path,
+        cwd: &Path,
+        library_path: &OsStr,
+    ) -> Result<i32, BackendError> {
+        let mut attempts = 0;
+        loop {
+            match launch(executable, model, cwd, library_path) {
+                Err(BackendError::LaunchFailed { source, .. })
+                    if source.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 50 =>
+                {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                other => return other,
+            }
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn launch_preserves_argument_spaces_does_not_change_source_and_waits_for_exit() {
@@ -244,7 +271,7 @@ mod tests {
         permissions.set_mode(0o755);
         fs::set_permissions(&executable, permissions).unwrap();
         let before = Sha256::digest(fs::read(&model).unwrap());
-        let exit_code = launch(
+        let exit_code = launch_fresh_script(
             &executable,
             &model,
             &temp,
@@ -280,7 +307,8 @@ mod tests {
         permissions.set_mode(0o755);
         fs::set_permissions(&executable, permissions).unwrap();
 
-        let code = launch(&executable, Path::new("model.mo"), &temp, OsStr::new("")).unwrap();
+        let code =
+            launch_fresh_script(&executable, Path::new("model.mo"), &temp, OsStr::new("")).unwrap();
         assert_eq!(code, 7);
         fs::remove_dir_all(temp).unwrap();
     }
