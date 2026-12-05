@@ -34,11 +34,20 @@
 - [x] 実 OMC で確認: 継承モデル(`extends Placed`)で r1 / r2 / g と結線が描ける。
       描画までの時間 20 秒 → 10 秒(Windows / OMC 1.27.1 / MSL 4.1.0、実測)
 
-## 残り(未対応)
+## 続き: OMC の常駐
 
-10 秒のうち約 6.5 秒は `loadModel(Modelica)` で、**OMC プロセスを起動するたびに払う**。
-これ以上速くするには OMC を常駐させる(`omc --interactive=zmq` + ZMQ クライアント)しかない。
-依存クレートが増えるため別 issue とする。
+10 秒のうち約 6.5 秒は `loadModel(Modelica)` で、OMC プロセスを起動するたびに払っていた。
+
+- `omola_core::session::OmcSession`: `omc --interactive=zmq` を起動し、ZMTP 3.0 の REQ 側
+  (グリーティング、NULL ハンドシェイク、フレーム)を `std::net` だけで話す。依存クレートも
+  libzmq も増やさない
+- GUI のワーカーは `backend::resident::ResidentOmc` を 1 つ持ち、ライブラリは起動時に 1 回だけ
+  読む。問い合わせごとに前回のユーザーファイル由来のクラスを `deleteClass` で消してから
+  ユーザーファイルを `loadFile` し、`getModelInstance` を返す
+- 起動できない・接続が切れたときは従来の 1 回限りのスクリプトに戻る(起動失敗は以後試さない、
+  途中の失敗は 3 回まで)。`OMOLA_NO_RESIDENT_OMC` を設定すると常駐を使わない
+- 実 OMC の結合テスト `resident_omc_reuses_the_loaded_library_and_reloads_user_files_with_real_omc`
+  (CI の omc-integration で実行。2 回目の問い合わせが 5 秒未満であることを確認)
 
 ## 検証
 

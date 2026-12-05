@@ -334,6 +334,8 @@ impl Worker {
                     }
                 }
                 let mut run_counter = 0u32;
+                // One OMC kept running for component trees (see `resident`).
+                let mut resident = resident::ResidentSlot::default();
                 for job in job_rx {
                     cancel_worker.store(false, std::sync::atomic::Ordering::Relaxed);
                     let send = |event: Event| {
@@ -343,7 +345,7 @@ impl Worker {
                     send(Event::Busy(true));
                     run_counter += 1;
                     let run_dir = work_root.join(format!("run-{run_counter}"));
-                    run_job(job, &run_dir, &cancel_worker, &send);
+                    run_job(job, &run_dir, &cancel_worker, &mut resident, &send);
                     send(Event::Busy(false));
                 }
             })
@@ -392,6 +394,7 @@ fn run_job(
     job: Job,
     run_dir: &Path,
     cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    resident: &mut resident::ResidentSlot,
     send: &dyn Fn(Event),
 ) {
     // Reading a result file needs no OMC, so it also works before OpenModelica is set up.
@@ -497,20 +500,32 @@ fn run_job(
             context,
             generation,
         } => {
-            let result = with_user_files(run_dir, &class, &context, |file| {
+            let result = with_user_files(run_dir, &class, &context, |files| {
+                let work = run_dir.parent().unwrap_or(run_dir).join("resident-omc");
+                if let Some(answer) = resident.instance_json(
+                    omc.executable(),
+                    &work,
+                    &class,
+                    &context.libraries,
+                    files,
+                ) {
+                    return answer;
+                }
                 let script =
-                    library::instance_script_with_user_files(&class, &context.libraries, file)
+                    library::instance_script_with_user_files(&class, &context.libraries, files)
                         .map_err(|e| e.to_string())?;
-                omc.run_query_script(&script)
+                let output = omc
+                    .run_query_script(&script)
                     .map(|out| out.output)
-                    .map_err(|e| e.to_string())
-            })
-            .and_then(|output| {
+                    .map_err(|e| e.to_string())?;
                 let sections = library::parse_sections(&output);
-                let body = sections
+                sections
                     .get("instance")
-                    .ok_or_else(|| format!("OMC returned no instance JSON for {class}"))?;
-                let json = crate::instance::extract_json(body)
+                    .cloned()
+                    .ok_or_else(|| format!("OMC returned no instance JSON for {class}"))
+            })
+            .and_then(|body| {
+                let json = crate::instance::extract_json(&body)
                     .ok_or_else(|| format!("OMC returned no instance JSON for {class}"))?;
                 crate::instance::InstanceData::parse(json, INSTANCE_DEPTH)
             });
@@ -1190,6 +1205,8 @@ pub fn intervals_for_length(start: f64, stop: f64, length: f64) -> u32 {
 }
 #[cfg(test)]
 mod tests;
+
+mod resident;
 
 #[cfg(test)]
 mod audit_tests;

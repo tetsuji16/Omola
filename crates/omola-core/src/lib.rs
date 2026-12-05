@@ -2,6 +2,7 @@
 //! Modelica parsing, translation, and simulation remain the external backend's job.
 
 pub mod mat;
+pub mod session;
 
 use std::{
     env,
