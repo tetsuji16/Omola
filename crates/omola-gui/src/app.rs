@@ -394,12 +394,22 @@ pub struct OmolaApp {
     pub texts: BTreeMap<String, Loadable<String>>,
     /// Tokenized layout jobs for read-only library source text, keyed by class.
     pub library_text_layouts: BTreeMap<String, crate::text_editor::EditorState>,
-    /// Component tree of the active class (`getModelInstance`, G06).
-    pub components: Option<(String, Vec<crate::instance::ComponentNode>)>,
+    /// Component tree and diagram of every class loaded so far (`getModelInstance`, G06).
+    /// One OMC answer feeds the Component Browser and the Diagram layer, and keeping it per
+    /// class makes switching tabs and classes free instead of another several-second query.
+    pub instances: BTreeMap<String, crate::instance::InstanceData>,
     /// Component nodes the user expanded, as dotted paths from the active class.
     pub component_expanded: BTreeSet<String>,
     /// Class whose component tree has been requested but not received yet.
     pub components_pending: Option<String>,
+    /// Request generation per class for [`Self::instances`]. It advances whenever a
+    /// class's cached instance is dropped, so an answer to an older request (sent before
+    /// a close, edit or Check) is discarded instead of restoring the old declarations.
+    pub instance_generation: BTreeMap<String, u64>,
+    /// Classes whose source was edited after their cached instance was requested. The
+    /// cached answer stays visible while the class is active, and is fetched again the
+    /// next time the class is opened.
+    pub stale_instances: BTreeSet<String>,
     /// Icon graphics per class, for the Icon layer (`getModelInstanceAnnotation`, G07).
     pub icons: BTreeMap<String, Loadable<crate::graphics::Icon>>,
     /// Diagram graphics + placement + connections per class (G12).
@@ -593,9 +603,11 @@ impl OmolaApp {
             docs: BTreeMap::new(),
             texts: BTreeMap::new(),
             library_text_layouts: BTreeMap::new(),
-            components: None,
+            instances: BTreeMap::new(),
             component_expanded: BTreeSet::new(),
             components_pending: None,
+            instance_generation: BTreeMap::new(),
+            stale_instances: BTreeSet::new(),
             icons: BTreeMap::new(),
             model_diagrams: BTreeMap::new(),
             diagram_zoom: 1.0,
@@ -739,17 +751,8 @@ impl OmolaApp {
                         },
                     );
                 }
-                Event::Instance(class, result) => {
-                    if self.components_pending.as_deref() == Some(class.as_str()) {
-                        self.components_pending = None;
-                    }
-                    match result {
-                        Ok(nodes) => self.components = Some((class, nodes)),
-                        Err(message) => self.info(
-                            LogTab::Translation,
-                            format!("Component tree of {class} is not available: {message}"),
-                        ),
-                    }
+                Event::Instance(class, generation, result) => {
+                    self.accept_instance(class, generation, result)
                 }
                 Event::Parameters { component, result } => {
                     if let Some(dialog) = self
@@ -774,33 +777,6 @@ impl OmolaApp {
                         class,
                         match result {
                             Ok(icon) => Loadable::Ready(icon),
-                            Err(message) => Loadable::Failed(message),
-                        },
-                    );
-                }
-                Event::Diagram(class, result) => {
-                    if let Ok(diagram) = &result {
-                        for component in &diagram.components {
-                            if let Some(icon) = &component.icon {
-                                self.icons.insert(
-                                    component.type_name.clone(),
-                                    Loadable::Ready(icon.clone()),
-                                );
-                            }
-                            for pin in &component.connectors {
-                                if let Some(icon) = &pin.icon {
-                                    self.icons.insert(
-                                        pin.type_name.clone(),
-                                        Loadable::Ready(icon.clone()),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    self.model_diagrams.insert(
-                        class,
-                        match result {
-                            Ok(diagram) => Loadable::Ready(diagram),
                             Err(message) => Loadable::Failed(message),
                         },
                     );
