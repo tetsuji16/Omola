@@ -129,17 +129,22 @@ impl LoadedLibrary {
 }
 
 fn load_statement(spec: &LibrarySpec, flag: &str) -> Result<String, BackendError> {
+    Ok(format!("{flag} := {};\n", load_expression(spec)?))
+}
+
+/// `loadModel(NAME)` or `loadModel(NAME, {"VERSION"})`, validated.
+pub fn load_expression(spec: &LibrarySpec) -> Result<String, BackendError> {
     validate_class_name(&spec.name)?;
     Ok(match &spec.version {
         Some(version) => {
             omola_core::validate_library_pins(&[(spec.name.clone(), version.clone())])?;
             format!(
-                "{flag} := loadModel({}, {{\"{}\"}});\n",
+                "loadModel({}, {{\"{}\"}})",
                 spec.name,
                 escape_modelica_string(version)
             )
         }
-        None => format!("{flag} := loadModel({});\n", spec.name),
+        None => format!("loadModel({})", spec.name),
     })
 }
 
