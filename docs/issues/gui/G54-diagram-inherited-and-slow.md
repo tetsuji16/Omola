@@ -46,6 +46,8 @@
   ユーザーファイルを `loadFile` し、`getModelInstance` を返す
 - 起動できない・接続が切れたときは従来の 1 回限りのスクリプトに戻る(起動失敗は以後試さない、
   途中の失敗は 3 回まで)。`OMOLA_NO_RESIDENT_OMC` を設定すると常駐を使わない
+- OMC は root ユーザーでのサーバー起動を拒否する(ソケットが認証しないため)。root で動かした
+  ときは従来の方式に戻る。CI の結合テストは nobody ユーザーで実行している
 - 実 OMC の結合テスト `resident_omc_reuses_the_loaded_library_and_reloads_user_files_with_real_omc`
   (CI の omc-integration で実行。2 回目の問い合わせが 5 秒未満であることを確認)
 
