@@ -280,26 +280,7 @@ pub fn parse_diagram(
     // statements of a base class in that class's node, so a model that only extends its
     // parent has no top-level `connections` array at all.
     for conn in connections_of_class(instance_json) {
-        // Real OMC format: {lhs: {parts: [...]}, rhs: {...}, annotation: {Line: {points, color}}}
-        let cref = |v: &Value| -> Option<String> {
-            v.get("parts")?.as_array().map(|parts| {
-                parts
-                    .iter()
-                    .filter_map(|part| part.get("name").and_then(|n| n.as_str()))
-                    .collect::<Vec<_>>()
-                    .join(".")
-            })
-        };
-        let from_owned = conn
-            .get("from")
-            .and_then(|v| v.as_str())
-            .map(|v| v.to_owned())
-            .or_else(|| conn.get("lhs").and_then(cref));
-        let to_owned = conn
-            .get("to")
-            .and_then(|v| v.as_str())
-            .map(|v| v.to_owned())
-            .or_else(|| conn.get("rhs").and_then(cref));
+        let (from_owned, to_owned) = connection_endpoints(conn);
         if let (Some(from), Some(to)) = (from_owned, to_owned) {
             {
                 let line = conn.get("annotation").and_then(|a| a.get("Line"));
@@ -347,6 +328,29 @@ pub fn parse_diagram(
     Ok(diagram)
 }
 
+/// Both endpoints of a connection as dotted names.
+///
+/// Real OMC format: `{lhs: {parts: [...]}, rhs: {...}, annotation: {Line: {points, color}}}`;
+/// the simpler `{from: "a.p", to: "b.n"}` is accepted as well.
+fn connection_endpoints(conn: &Value) -> (Option<String>, Option<String>) {
+    let cref = |v: &Value| -> Option<String> {
+        v.get("parts")?.as_array().map(|parts| {
+            parts
+                .iter()
+                .filter_map(|part| part.get("name").and_then(|n| n.as_str()))
+                .collect::<Vec<_>>()
+                .join(".")
+        })
+    };
+    let endpoint = |plain: &str, omc: &str| {
+        conn.get(plain)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| conn.get(omc).and_then(cref))
+    };
+    (endpoint("from", "lhs"), endpoint("to", "rhs"))
+}
+
 /// `connect(...)` statements of a class and of the base classes it extends.
 ///
 /// A connection declared twice (derived and base) is returned once.
@@ -369,18 +373,9 @@ fn connections_of_class(instance: &Value) -> Vec<&Value> {
     collect(instance, &mut all);
     let mut seen = std::collections::BTreeSet::new();
     all.into_iter()
-        .filter(|connection| {
-            // Both endpoint spellings are accepted (`lhs`/`rhs` from OMC, `from`/`to`),
-            // so key on whichever one the connection uses.
-            let endpoint = |a: &str, b: &str| {
-                connection
-                    .get(a)
-                    .or_else(|| connection.get(b))
-                    .map(|v| v.to_string())
-            };
-            let key = (endpoint("lhs", "from"), endpoint("rhs", "to"));
-            seen.insert(key)
-        })
+        // Key on the parsed endpoints, so `lhs`/`rhs` and `from`/`to` spellings of one
+        // connection count as the same connection.
+        .filter(|connection| seen.insert(connection_endpoints(connection)))
         .collect()
 }
 
@@ -1395,6 +1390,32 @@ mod tests {
             .map(|c| (c["from"].as_str().unwrap(), c["to"].as_str().unwrap()))
             .collect();
         assert_eq!(pairs, [("a.p", "b.p"), ("b.n", "c.p"), ("c.n", "a.n")]);
+    }
+
+    #[test]
+    fn one_connection_in_both_spellings_is_kept_once() {
+        let instance = serde_json::json!({
+            "connections": [{"from": "a.p", "to": "b.n"}],
+            "elements": [
+                {"$kind": "extends", "baseClass": {"connections": [
+                    {"lhs": {"parts": [{"name": "a"}, {"name": "p"}]},
+                     "rhs": {"parts": [{"name": "b"}, {"name": "n"}]}},
+                    {"lhs": {"parts": [{"name": "b"}, {"name": "p"}]},
+                     "rhs": {"parts": [{"name": "c"}, {"name": "n"}]}}
+                ]}}
+            ]
+        });
+        let endpoints: Vec<_> = connections_of_class(&instance)
+            .into_iter()
+            .map(connection_endpoints)
+            .collect();
+        assert_eq!(
+            endpoints,
+            [
+                (Some("a.p".into()), Some("b.n".into())),
+                (Some("b.p".into()), Some("c.n".into()))
+            ]
+        );
     }
 
     #[test]
