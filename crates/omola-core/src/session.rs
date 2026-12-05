@@ -30,6 +30,7 @@ pub struct OmcSession {
     child: Child,
     stream: TcpStream,
     port_file: Option<PathBuf>,
+    log_file: Option<PathBuf>,
     /// On Windows the process is put in a kill-on-close job object, so it ends with the
     /// workbench even when the workbench itself is killed.
     #[cfg(windows)]
@@ -47,14 +48,18 @@ impl OmcSession {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         );
+        // OMC's own messages go to a log next to its working directory, so a start that
+        // fails can say why. The file is small: OMC prints little in this mode.
+        let log_path = cwd.join(format!("{suffix}.log"));
+        let log = std::fs::File::create(&log_path)?;
         let mut command = Command::new(executable);
         command
             .arg("--interactive=zmq")
             .arg(format!("-z={suffix}"))
             .current_dir(cwd)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stdout(log.try_clone()?)
+            .stderr(log);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -75,6 +80,7 @@ impl OmcSession {
             // Replaced below; a placeholder keeps `Drop` responsible for the child.
             stream: placeholder_stream()?,
             port_file: None,
+            log_file: Some(log_path.clone()),
             #[cfg(windows)]
             _job: job,
         };
@@ -84,8 +90,10 @@ impl OmcSession {
                 break found;
             }
             if let Ok(Some(status)) = session.child.try_wait() {
+                let output = std::fs::read_to_string(&log_path).unwrap_or_default();
                 return Err(session_error(format!(
-                    "OMC exited ({status}) before it opened its ZeroMQ port"
+                    "OMC exited ({status}) before it opened its ZeroMQ port: {}",
+                    output.trim()
                 )));
             }
             if Instant::now() > deadline {
@@ -159,7 +167,7 @@ impl Drop for OmcSession {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if let Some(file) = &self.port_file {
+        for file in [&self.port_file, &self.log_file].into_iter().flatten() {
             let _ = std::fs::remove_file(file);
         }
     }
@@ -381,6 +389,7 @@ mod tests {
             child: listener_child,
             stream,
             port_file: None,
+            log_file: None,
             #[cfg(windows)]
             _job: None,
         };
