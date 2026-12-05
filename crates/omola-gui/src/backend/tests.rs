@@ -536,9 +536,10 @@ fn one_instance_query_supplies_components_and_diagram_with_real_omc() {
     worker.submit(Job::LoadInstance {
         class: class.into(),
         context: context.clone(),
+        generation: 0,
     });
     let data = wait_for(&worker, 180, |event| match event {
-        Event::Instance(_, result) => Some(result.expect("instance")),
+        Event::Instance(_, _, result) => Some(result.expect("instance")),
         _ => None,
     });
     // The Component Browser and the Diagram layer are fed by this single answer, so the
@@ -576,9 +577,10 @@ end A;"#
                     .into(),
             ),
         },
+        generation: 0,
     });
     let diagram = wait_for(&worker, 120, |event| match event {
-        Event::Instance(_, result) => Some(result.expect("instance").diagram),
+        Event::Instance(_, _, result) => Some(result.expect("instance").diagram),
         _ => None,
     });
     let part = diagram

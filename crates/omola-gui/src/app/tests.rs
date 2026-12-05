@@ -1769,3 +1769,87 @@ fn the_first_close_request_waits_for_a_running_model_edit() {
     app.pending_edit = Some("A".to_owned());
     assert!(app.hold_close_for_edit());
 }
+
+fn instance_with_component(name: &str) -> crate::instance::InstanceData {
+    let json = serde_json::json!({
+        "name": "A",
+        "elements": [{"$kind": "component", "name": name, "type": "Real"}]
+    })
+    .to_string();
+    crate::instance::InstanceData::parse(&json, 2).expect("instance")
+}
+
+#[test]
+fn an_instance_answer_from_before_a_close_is_dropped() {
+    let mut app = history_app();
+    app.request_components("A");
+    let old = app.instance_generation_of("A");
+    app.close_document(0);
+    app.documents
+        .push(Document::new_untitled("model A\nend A;"));
+    app.refresh_outline();
+    app.accept_instance("A".into(), old, Ok(instance_with_component("old")));
+    assert!(!app.instances.contains_key("A"));
+    assert!(!app.model_diagrams.contains_key("A"));
+}
+
+#[test]
+fn an_old_instance_answer_does_not_end_the_reload_started_by_check() {
+    let mut app = history_app();
+    app.request_components("A");
+    let old = app.instance_generation_of("A");
+    app.check();
+    assert_eq!(app.components_pending.as_deref(), Some("A"));
+    app.accept_instance("A".into(), old, Err("old".into()));
+    assert_eq!(app.components_pending.as_deref(), Some("A"));
+    assert!(matches!(
+        app.model_diagrams.get("A"),
+        Some(Loadable::Loading)
+    ));
+    let current = app.instance_generation_of("A");
+    app.accept_instance("A".into(), current, Err("current".into()));
+    assert!(app.components_pending.is_none());
+    assert!(matches!(app.model_diagrams.get("A"), Some(Loadable::Failed(m)) if m == "current"));
+}
+
+#[test]
+fn a_failed_reload_after_check_does_not_keep_the_old_diagram() {
+    let mut app = history_app();
+    let generation = app.instance_generation_of("A");
+    app.accept_instance("A".into(), generation, Ok(instance_with_component("x")));
+    assert!(matches!(
+        app.model_diagrams.get("A"),
+        Some(Loadable::Ready(_))
+    ));
+    app.check();
+    let generation = app.instance_generation_of("A");
+    app.accept_instance("A".into(), generation, Err("broken".into()));
+    assert!(matches!(
+        app.model_diagrams.get("A"),
+        Some(Loadable::Failed(_))
+    ));
+}
+
+#[test]
+fn editing_a_document_refetches_its_classes_when_they_are_opened_again() {
+    let mut app = history_app();
+    app.documents
+        .push(Document::new_untitled("model B\nend B;"));
+    app.refresh_outline();
+    for class in ["A", "B"] {
+        let generation = app.instance_generation_of(class);
+        app.accept_instance(class.into(), generation, Ok(instance_with_component("x")));
+    }
+    app.documents[0].text = "model A\n Real y;\nend A;".into();
+    app.user_text_changed(0);
+    // The old answer stays visible while A is being edited ...
+    assert!(app.instances.contains_key("A"));
+    assert!(app.stale_instances.contains("A"));
+    assert!(!app.stale_instances.contains("B"));
+    // ... and is fetched again when A is opened, while B keeps its cache.
+    app.request_components("B");
+    assert!(app.components_pending.is_none());
+    app.request_components("A");
+    assert_eq!(app.components_pending.as_deref(), Some("A"));
+    assert!(!app.stale_instances.contains("A"));
+}

@@ -245,7 +245,9 @@ impl OmolaApp {
             self.model_diagrams.remove(class);
             self.texts.remove(class);
         }
-        self.instances.retain(|name, _| !classes.contains(name));
+        for class in &classes {
+            self.forget_instance(class);
+        }
         self.history.retain(|c| !classes.contains(c));
         self.history_pos = self.history_pos.min(self.history.len());
         self.documents.remove(doc);
@@ -428,6 +430,16 @@ impl OmolaApp {
             .iter()
             .map(|c| c.qualified_name.clone())
             .collect();
+        // Declarations of this document's classes may have changed: fetch them again the
+        // next time one is opened. Classes of other documents keep their cached answer.
+        let edited: Vec<String> = self
+            .user_classes
+            .iter()
+            .zip(&self.user_class_doc)
+            .filter(|(_, &owner)| owner == doc)
+            .map(|(c, _)| c.qualified_name.clone())
+            .collect();
+        self.stale_instances.extend(edited);
         self.refresh_outline();
         // User-defined icons can change with the source, including nested component types.
         // Invalidate both old and current names so Diagram and Icon reload fresh graphics.

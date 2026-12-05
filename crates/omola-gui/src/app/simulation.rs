@@ -14,8 +14,10 @@ impl OmolaApp {
             class: class.clone(),
         });
         // The buffer may have been edited since the last tree was fetched.
-        self.instances.remove(&class);
-        self.components_pending = None;
+        self.forget_instance(&class);
+        // Wait for the reloaded answer, so a failed reload ends in `Failed` instead of
+        // leaving the pre-Check diagram on screen.
+        self.model_diagrams.insert(class.clone(), Loadable::Loading);
         self.request_components(&class);
         self.icons.remove(&class);
         self.request_icon(&class);

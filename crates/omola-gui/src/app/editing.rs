@@ -116,8 +116,7 @@ impl OmolaApp {
         self.user_text_changed(doc);
         self.model_diagrams.remove(&class);
         self.icons.remove(&class);
-        self.instances.remove(&class);
-        self.components_pending = None;
+        self.forget_instance(&class);
         self.request_diagram(&class);
         self.request_icon(&class);
         self.request_components(&class);
@@ -152,8 +151,7 @@ impl OmolaApp {
                         self.user_text_changed(doc);
                         self.model_diagrams.remove(&class);
                         self.icons.remove(&class);
-                        self.instances.remove(&class);
-                        self.components_pending = None;
+                        self.forget_instance(&class);
                         self.request_diagram(&class);
                         self.request_icon(&class);
                         self.request_components(&class);

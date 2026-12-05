@@ -131,14 +131,36 @@ impl OmolaApp {
     /// after a successful Check - never per keystroke. The Diagram layer is built from the
     /// same answer, which is why [`Self::request_diagram`] only asks for this.
     pub fn request_components(&mut self, class: &str) {
-        if self.instances.contains_key(class) || self.components_pending.as_deref() == Some(class) {
+        let cached = self.instances.contains_key(class) && !self.stale_instances.contains(class);
+        if cached || self.components_pending.as_deref() == Some(class) {
             return;
         }
+        // The request is built from the current text, so the class is no longer stale.
+        self.stale_instances.remove(class);
         self.components_pending = Some(class.to_owned());
         self.worker.submit(Job::LoadInstance {
             class: class.to_owned(),
             context: self.context_for(class),
+            generation: self.instance_generation_of(class),
         });
+    }
+
+    /// Current request generation of `class` (see [`Self::instance_generation`]).
+    pub fn instance_generation_of(&self, class: &str) -> u64 {
+        self.instance_generation.get(class).copied().unwrap_or(0)
+    }
+
+    /// Drop the cached instance of `class` and make answers to earlier requests stale.
+    pub fn forget_instance(&mut self, class: &str) {
+        self.instances.remove(class);
+        self.stale_instances.remove(class);
+        *self
+            .instance_generation
+            .entry(class.to_owned())
+            .or_default() += 1;
+        if self.components_pending.as_deref() == Some(class) {
+            self.components_pending = None;
+        }
     }
 
     pub fn open_parameter_dialog(&mut self, class: &str, component: &str, component_type: &str) {
@@ -189,12 +211,50 @@ impl OmolaApp {
         }
         self.model_diagrams
             .insert(class.to_owned(), Loadable::Loading);
-        if let Some(data) = self.instances.get(class) {
+        if let Some(data) = self
+            .instances
+            .get(class)
+            .filter(|_| !self.stale_instances.contains(class))
+        {
             let data = data.clone();
             self.instance_loaded(class.to_owned(), data);
             return;
         }
         self.request_components(class);
+    }
+
+    /// Handle a `getModelInstance` answer from the worker.
+    ///
+    /// An answer whose `generation` is older than the class's current one was requested
+    /// before the cache was cleared (close, edit or Check) and is dropped without touching
+    /// the cache, the pending marker or the Diagram layer.
+    pub fn accept_instance(
+        &mut self,
+        class: String,
+        generation: u64,
+        result: Result<crate::instance::InstanceData, String>,
+    ) {
+        if generation != self.instance_generation_of(&class) {
+            return;
+        }
+        if self.components_pending.as_deref() == Some(class.as_str()) {
+            self.components_pending = None;
+        }
+        match result {
+            Ok(data) => self.instance_loaded(class, data),
+            Err(message) => {
+                // The Diagram layer waits for this answer too; do not leave it spinning
+                // forever when the query failed.
+                if matches!(self.model_diagrams.get(&class), Some(Loadable::Loading)) {
+                    self.model_diagrams
+                        .insert(class.clone(), Loadable::Failed(message.clone()));
+                }
+                self.info(
+                    LogTab::Translation,
+                    format!("Component tree of {class} is not available: {message}"),
+                )
+            }
+        }
     }
 
     /// Store the `getModelInstance` answer of `class` for the browser and the Diagram layer.

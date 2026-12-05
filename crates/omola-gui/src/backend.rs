@@ -159,6 +159,9 @@ pub enum Job {
     LoadInstance {
         class: String,
         context: ClassContext,
+        /// Echoed in [`Event::Instance`] so the app can drop answers for a cache it has
+        /// cleared since the request was sent.
+        generation: u64,
     },
     LoadParameters {
         component_type: String,
@@ -265,7 +268,8 @@ pub enum Event {
     ClassText(String, Result<String, String>),
     /// Instance JSON and component tree of a class (empty when the class declares no
     /// components). The Diagram layer reuses the same JSON.
-    Instance(String, Result<crate::instance::InstanceData, String>),
+    /// The `u64` is the request generation from [`Job::LoadInstance`].
+    Instance(String, u64, Result<crate::instance::InstanceData, String>),
     Parameters {
         component: String,
         result: Result<Vec<crate::instance::ParamRow>, String>,
@@ -488,7 +492,11 @@ fn run_job(
                 });
             send(Event::ClassText(class, result));
         }
-        Job::LoadInstance { class, context } => {
+        Job::LoadInstance {
+            class,
+            context,
+            generation,
+        } => {
             let result = with_user_files(run_dir, &class, &context, |file| {
                 let script =
                     library::instance_script_with_user_files(&class, &context.libraries, file)
@@ -506,7 +514,7 @@ fn run_job(
                     .ok_or_else(|| format!("OMC returned no instance JSON for {class}"))?;
                 crate::instance::InstanceData::parse(json, INSTANCE_DEPTH)
             });
-            send(Event::Instance(class, result));
+            send(Event::Instance(class, generation, result));
         }
         Job::LoadParameters {
             component_type,
@@ -775,7 +783,9 @@ fn fail_job(job: Job, message: String, send: &dyn Fn(Event)) {
             send(Event::ClassDoc(class, context.user_source, Err(message)))
         }
         Job::LoadClassText { class, .. } => send(Event::ClassText(class, Err(message))),
-        Job::LoadInstance { class, .. } => send(Event::Instance(class, Err(message))),
+        Job::LoadInstance {
+            class, generation, ..
+        } => send(Event::Instance(class, generation, Err(message))),
         Job::LoadParameters { component, .. } => send(Event::Parameters {
             component,
             result: Err(message),
