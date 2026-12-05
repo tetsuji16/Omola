@@ -116,14 +116,7 @@ impl OmolaApp {
         self.user_text_changed(doc);
         self.model_diagrams.remove(&class);
         self.icons.remove(&class);
-        if self
-            .components
-            .as_ref()
-            .is_some_and(|(name, _)| name == &class)
-        {
-            self.components = None;
-        }
-        self.components_pending = None;
+        self.forget_instance(&class);
         self.request_diagram(&class);
         self.request_icon(&class);
         self.request_components(&class);
@@ -158,10 +151,7 @@ impl OmolaApp {
                         self.user_text_changed(doc);
                         self.model_diagrams.remove(&class);
                         self.icons.remove(&class);
-                        if self.components.as_ref().is_some_and(|(c, _)| c == &class) {
-                            self.components = None;
-                        }
-                        self.components_pending = None;
+                        self.forget_instance(&class);
                         self.request_diagram(&class);
                         self.request_icon(&class);
                         self.request_components(&class);

@@ -128,18 +128,39 @@ impl OmolaApp {
     /// Ask the worker for the component tree of `class` (once per class).
     ///
     /// This starts an OMC process, so it is only sent when the active class changes or
-    /// after a successful Check - never per keystroke.
+    /// after a successful Check - never per keystroke. The Diagram layer is built from the
+    /// same answer, which is why [`Self::request_diagram`] only asks for this.
     pub fn request_components(&mut self, class: &str) {
-        if self.components.as_ref().map(|(c, _)| c.as_str()) == Some(class)
-            || self.components_pending.as_deref() == Some(class)
-        {
+        let cached = self.instances.contains_key(class) && !self.stale_instances.contains(class);
+        if cached || self.components_pending.as_deref() == Some(class) {
             return;
         }
+        // The request is built from the current text, so the class is no longer stale.
+        self.stale_instances.remove(class);
         self.components_pending = Some(class.to_owned());
         self.worker.submit(Job::LoadInstance {
             class: class.to_owned(),
             context: self.context_for(class),
+            generation: self.instance_generation_of(class),
         });
+    }
+
+    /// Current request generation of `class` (see [`Self::instance_generation`]).
+    pub fn instance_generation_of(&self, class: &str) -> u64 {
+        self.instance_generation.get(class).copied().unwrap_or(0)
+    }
+
+    /// Drop the cached instance of `class` and make answers to earlier requests stale.
+    pub fn forget_instance(&mut self, class: &str) {
+        self.instances.remove(class);
+        self.stale_instances.remove(class);
+        *self
+            .instance_generation
+            .entry(class.to_owned())
+            .or_default() += 1;
+        if self.components_pending.as_deref() == Some(class) {
+            self.components_pending = None;
+        }
     }
 
     pub fn open_parameter_dialog(&mut self, class: &str, component: &str, component_type: &str) {
@@ -177,29 +198,83 @@ impl OmolaApp {
         });
     }
 
-    /// Ask the worker for the Diagram graphics of `class` (once per class).
+    /// Make the Diagram graphics of `class` available (once per class).
     ///
-    /// The Diagram layer calls this on every frame it is visible, so an entry is added to
-    /// [`Self::model_diagrams`] before the job is sent; a failed load is remembered as well and is
-    /// only retried after the next Check.
+    /// The Diagram layer calls this on every frame it is visible. Placements, connections
+    /// and component icons all come from the same `getModelInstance` answer the Component
+    /// Browser uses, so this only requests that answer: a second OMC query would pay the
+    /// several seconds `loadModel(Modelica)` costs all over again. The diagram is filled in
+    /// by [`Self::instance_loaded`] when the answer arrives.
     pub fn request_diagram(&mut self, class: &str) {
         if self.model_diagrams.contains_key(class) {
             return;
         }
         self.model_diagrams
             .insert(class.to_owned(), Loadable::Loading);
-        self.worker.submit(Job::LoadDiagram {
-            class: class.to_owned(),
-            context: self.context_for(class),
-            cached_icons: self
-                .icons
-                .iter()
-                .filter_map(|(name, icon)| match icon {
-                    Loadable::Ready(icon) => Some((name.clone(), icon.clone())),
-                    _ => None,
-                })
-                .collect(),
-        });
+        if let Some(data) = self
+            .instances
+            .get(class)
+            .filter(|_| !self.stale_instances.contains(class))
+        {
+            let data = data.clone();
+            self.instance_loaded(class.to_owned(), data);
+            return;
+        }
+        self.request_components(class);
+    }
+
+    /// Handle a `getModelInstance` answer from the worker.
+    ///
+    /// An answer whose `generation` is older than the class's current one was requested
+    /// before the cache was cleared (close, edit or Check) and is dropped without touching
+    /// the cache, the pending marker or the Diagram layer.
+    pub fn accept_instance(
+        &mut self,
+        class: String,
+        generation: u64,
+        result: Result<crate::instance::InstanceData, String>,
+    ) {
+        if generation != self.instance_generation_of(&class) {
+            return;
+        }
+        if self.components_pending.as_deref() == Some(class.as_str()) {
+            self.components_pending = None;
+        }
+        match result {
+            Ok(data) => self.instance_loaded(class, data),
+            Err(message) => {
+                // The Diagram layer waits for this answer too; do not leave it spinning
+                // forever when the query failed.
+                if matches!(self.model_diagrams.get(&class), Some(Loadable::Loading)) {
+                    self.model_diagrams
+                        .insert(class.clone(), Loadable::Failed(message.clone()));
+                }
+                self.info(
+                    LogTab::Translation,
+                    format!("Component tree of {class} is not available: {message}"),
+                )
+            }
+        }
+    }
+
+    /// Store the `getModelInstance` answer of `class` for the browser and the Diagram layer.
+    pub fn instance_loaded(&mut self, class: String, data: crate::instance::InstanceData) {
+        let diagram = data.diagram.clone();
+        for component in &diagram.components {
+            if let Some(icon) = &component.icon {
+                self.icons
+                    .insert(component.type_name.clone(), Loadable::Ready(icon.clone()));
+            }
+            for pin in &component.connectors {
+                if let Some(icon) = &pin.icon {
+                    self.icons
+                        .insert(pin.type_name.clone(), Loadable::Ready(icon.clone()));
+                }
+            }
+        }
+        self.model_diagrams
+            .insert(class.clone(), Loadable::Ready(diagram));
+        self.instances.insert(class, data);
     }
 
     pub fn request_text(&mut self, class: &str) {
