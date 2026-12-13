@@ -143,6 +143,7 @@ fn main() -> ExitCode {
         Some("doctor") if args.len() == 1 => doctor(),
         Some("check") => check(&args[1..]),
         Some("simulate") => simulate(&args[1..]),
+        Some("translate") => translate(&args[1..]),
         _ => {
             usage();
             return ExitCode::from(2);
@@ -191,6 +192,13 @@ pub(crate) fn simulate(args: &[String]) -> Result<String, BackendError> {
             "--stop-time must be finite and non-negative".into(),
         ));
     }
+    let start_time = parse_finite_option(&values, "--start-time")?;
+    let tolerance = parse_finite_option(&values, "--tolerance")?;
+    let method = match values.get("--method") {
+        Some(name) => omola_core::dymola_method_alias(name)?,
+        None => None,
+    };
+    let (number_of_intervals, csv_output) = output_sampling(&values, start_time, stop_time)?;
     let parameters = parse_parameter_overrides(values.get("--parameters"))?;
     omola_core::validate_parameter_overrides(&parameters)?;
     let output = values.get("--output").map(PathBuf::from);
@@ -199,10 +207,11 @@ pub(crate) fn simulate(args: &[String]) -> Result<String, BackendError> {
         &class,
         SimulationConfig {
             stop_time,
-            start_time: None,
-            number_of_intervals: None,
-            tolerance: None,
-            method: None,
+            start_time,
+            number_of_intervals,
+            csv_output,
+            tolerance,
+            method,
             result: output.as_deref(),
             libraries: &[],
             package_roots: &[],
@@ -224,6 +233,175 @@ pub(crate) fn simulate(args: &[String]) -> Result<String, BackendError> {
     ))
 }
 
+/// Translate a model with `buildModel` without running it (the CLI side of the GUI
+/// `Translate` button and of Dymola's `translateModel`).
+///
+/// `buildModel` returns `{"<executable>", "<init file>"}`; both entries are empty when
+/// the translation or the C compilation failed, which is reported as an error.
+pub(crate) fn translate(args: &[String]) -> Result<String, BackendError> {
+    let mut values = std::collections::HashMap::new();
+    let mut index = 0;
+    while index < args.len() {
+        let key = &args[index];
+        if !matches!(key.as_str(), "--model" | "--class" | "--output") {
+            return Err(BackendError::InvalidInput(format!(
+                "unknown or unsupported option: {key}"
+            )));
+        }
+        let value = args
+            .get(index + 1)
+            .filter(|value| !value.starts_with("--"))
+            .ok_or_else(|| BackendError::InvalidInput(format!("missing value for {key}")))?;
+        if values.insert(key.clone(), value.clone()).is_some() {
+            return Err(BackendError::InvalidInput(format!(
+                "option repeated: {key}"
+            )));
+        }
+        index += 2;
+    }
+    let model = values
+        .get("--model")
+        .map(PathBuf::from)
+        .ok_or_else(|| BackendError::InvalidInput("missing --model PATH".into()))?;
+    let class = values
+        .get("--class")
+        .cloned()
+        .ok_or_else(|| BackendError::InvalidInput("missing --class Modelica.Class".into()))?;
+    if !model.is_file() {
+        return Err(BackendError::InvalidInput(format!(
+            "model file is not readable: {}",
+            model.display()
+        )));
+    }
+    let directory = match values.get("--output") {
+        Some(path) => std::path::absolute(PathBuf::from(path))?,
+        None => std::env::current_dir()?.join(omola_core::unique_name("build")),
+    };
+    std::fs::create_dir_all(&directory)?;
+    let script = omola_core::translate_script(&model, &class, &directory)?;
+    let result = Omc::discover()?.run_query_script(&script)?;
+    let mut executable = String::new();
+    let mut init_file = String::new();
+    for line in result.output.lines() {
+        if let Some(value) = line.trim().strip_prefix("OMOLA_TRANSLATE_EXECUTABLE:") {
+            executable = value.trim().to_owned();
+        } else if let Some(value) = line.trim().strip_prefix("OMOLA_TRANSLATE_INIT:") {
+            init_file = value.trim().to_owned();
+        }
+    }
+    if executable.is_empty() || init_file.is_empty() {
+        return Err(BackendError::CompilerDiagnostic {
+            version: result.omc_version,
+            output: result.output,
+        });
+    }
+    Ok(format!(
+        "{}\nTranslation: succeeded\nExecutable: {}\nInit file: {}\nDirectory: {}\n",
+        result.omc_version,
+        directory.join(&executable).display(),
+        directory.join(&init_file).display(),
+        directory.display()
+    ))
+}
+
+/// Parse an optional numeric flag, rejecting a value that is not a finite number.
+fn parse_finite_option(
+    values: &std::collections::HashMap<String, String>,
+    flag: &str,
+) -> Result<Option<f64>, BackendError> {
+    match values.get(flag) {
+        Some(value) => {
+            let number = value.parse::<f64>().map_err(|_| {
+                BackendError::InvalidInput(format!("{flag} must be a finite number"))
+            })?;
+            if !number.is_finite() {
+                return Err(BackendError::InvalidInput(format!(
+                    "{flag} must be a finite number"
+                )));
+            }
+            Ok(Some(number))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Resolve the two ways Dymola describes the output grid.
+///
+/// `--number-of-intervals` is OMC's own control. `--output-interval` is the Dymola
+/// `OutputInterval`, the spacing between result rows, which OMC expresses as a count:
+/// `round((stop - start) / outputInterval)`. Both may be given; they must agree,
+/// because OMC can only follow one of them.
+fn output_sampling<'a>(
+    values: &'a std::collections::HashMap<String, String>,
+    start_time: Option<f64>,
+    stop_time: f64,
+) -> Result<(Option<u32>, Option<omola_core::CsvOutput<'a>>), BackendError> {
+    let intervals = match values.get("--number-of-intervals") {
+        Some(value) => Some(value.parse::<u32>().map_err(|_| {
+            BackendError::InvalidInput("--number-of-intervals must be a positive integer".into())
+        })?),
+        None => None,
+    };
+    if intervals == Some(0) {
+        return Err(BackendError::InvalidInput(
+            "--number-of-intervals must be at least 1".into(),
+        ));
+    }
+    let from_interval = match values.get("--output-interval") {
+        Some(value) => {
+            let length = value.parse::<f64>().map_err(|_| {
+                BackendError::InvalidInput("--output-interval must be a positive number".into())
+            })?;
+            if !length.is_finite() || length <= 0.0 {
+                return Err(BackendError::InvalidInput(
+                    "--output-interval must be a positive number".into(),
+                ));
+            }
+            let span = stop_time - start_time.unwrap_or(0.0);
+            if span <= 0.0 {
+                return Err(BackendError::InvalidInput(
+                    "--output-interval needs a stop time later than the start time".into(),
+                ));
+            }
+            let count = (span / length).round();
+            if count < 1.0 || count > f64::from(u32::MAX) {
+                return Err(BackendError::InvalidInput(format!(
+                    "--output-interval {length} does not fit between {} s and {stop_time} s",
+                    start_time.unwrap_or(0.0)
+                )));
+            }
+            Some(count as u32)
+        }
+        None => None,
+    };
+    if let (Some(a), Some(b)) = (intervals, from_interval) {
+        if a != b {
+            return Err(BackendError::InvalidInput(format!(
+                "--number-of-intervals {a} and --output-interval disagree: the interval implies {b} intervals"
+            )));
+        }
+    }
+    let intervals = intervals.or(from_interval);
+    let csv_output = match values.get("--result-format").map(String::as_str) {
+        None => None,
+        Some("mat") => None,
+        Some("csv") => Some(omola_core::CsvOutput {
+            variable_filter: values.get("--variable-filter").map(String::as_str),
+        }),
+        Some(other) => {
+            return Err(BackendError::InvalidInput(format!(
+                "--result-format must be mat or csv, not {other:?}"
+            )))
+        }
+    };
+    if csv_output.is_none() && values.contains_key("--variable-filter") {
+        return Err(BackendError::InvalidInput(
+            "--variable-filter only applies to --result-format csv".into(),
+        ));
+    }
+    Ok((intervals, csv_output))
+}
+
 fn required(
     args: &[String],
     allow_simulation_options: bool,
@@ -242,7 +420,19 @@ fn required_with_values(
         let key = &args[i];
         let allowed = matches!(key.as_str(), "--model" | "--class")
             || (allow_simulation_options
-                && matches!(key.as_str(), "--stop-time" | "--output" | "--parameters"));
+                && matches!(
+                    key.as_str(),
+                    "--stop-time"
+                        | "--output"
+                        | "--parameters"
+                        | "--start-time"
+                        | "--tolerance"
+                        | "--method"
+                        | "--number-of-intervals"
+                        | "--output-interval"
+                        | "--result-format"
+                        | "--variable-filter"
+                ));
         if !allowed {
             return Err(BackendError::InvalidInput(format!(
                 "unknown or unsupported option: {key}"
@@ -277,7 +467,7 @@ fn required_with_values(
 }
 
 fn usage() {
-    eprintln!("Omola 0.1 — OpenModelica-backed Modelica workflow\n\nUsage:\n  omola doctor\n  omola check --model FILE.mo --class Modelica.Class\n  omola simulate --model FILE.mo --class Modelica.Class [--stop-time SECONDS] [--parameters name=value,name=value] [--output PREFIX]\n  omola project inspect MANIFEST.toml --format json\n  omola project validate MANIFEST.toml\n  omola project simulate MANIFEST.toml [--output PREFIX]\n  omola project open MANIFEST.toml [--omedit PATH]\n  omola gui status [--format json|markdown]\n  omola omedit evidence verify --evidence FILE.json --manifest FILE.toml [--require-verified]\n  omola licenses check [--output REPORT.md]\n  omola results inspect FILE.csv|FILE.mat\n  omola results export-csv FILE.mat --variables x,y --output FILE.csv\n  omola compat run --manifest FILE.toml --format json|markdown\n  omola release verify --scorecard FILE.json --manifest FILE.toml --gates FILE.toml\n  omola bridge inventory [--format json|markdown]\n  omola bridge call --function Dymola.function [--model FILE.mo --class Modelica.Class --stop-time SECONDS]\n  omola mcp                                (Model Context Protocol server on stdin/stdout)\n\nRequires OpenModelica `omc` on PATH or OMOLA_OMC set to its executable path.");
+    eprintln!("Omola 0.1 — OpenModelica-backed Modelica workflow\n\nUsage:\n  omola doctor\n  omola check --model FILE.mo --class Modelica.Class\n  omola simulate --model FILE.mo --class Modelica.Class [--stop-time SECONDS] [--start-time SECONDS] [--number-of-intervals N | --output-interval SECONDS] [--tolerance T] [--method ALGORITHM] [--parameters name=value,name=value] [--result-format mat|csv [--variable-filter REGEX]] [--output PREFIX]\n  omola translate --model FILE.mo --class Modelica.Class [--output DIR]\n  omola project inspect MANIFEST.toml --format json\n  omola project validate MANIFEST.toml\n  omola project simulate MANIFEST.toml [--output PREFIX]\n  omola project open MANIFEST.toml [--omedit PATH]\n  omola gui status [--format json|markdown]\n  omola omedit evidence verify --evidence FILE.json --manifest FILE.toml [--require-verified]\n  omola licenses check [--output REPORT.md]\n  omola results inspect FILE.csv|FILE.mat\n  omola results export-csv FILE.mat --variables x,y --output FILE.csv\n  omola compat run --manifest FILE.toml --format json|markdown\n  omola release verify --scorecard FILE.json --manifest FILE.toml --gates FILE.toml\n  omola bridge inventory [--format json|markdown]\n  omola bridge call --function Dymola.function [--model FILE.mo --class Modelica.Class --stop-time SECONDS]\n  omola mcp                                (Model Context Protocol server on stdin/stdout)\n\nRequires OpenModelica `omc` on PATH or OMOLA_OMC set to its executable path.");
 }
 
 fn parse_parameter_overrides(
@@ -340,5 +530,111 @@ mod tests {
         assert_eq!(parse_parameter_overrides(valid.as_ref()).unwrap().len(), 2);
         let invalid = Some("gravity=9.81,other=2;print(1)".to_owned());
         assert!(parse_parameter_overrides(invalid.as_ref()).is_err());
+    }
+
+    fn options(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn output_interval_and_interval_count_must_agree() {
+        // Dymola spells the grid as a spacing; OMC wants a count. 10 s / 0.1 s = 100.
+        let spacing = options(&[("--output-interval", "0.1")]);
+        let (intervals, _) = output_sampling(&spacing, None, 10.0).unwrap();
+        assert_eq!(intervals, Some(100));
+        let agreeing = options(&[
+            ("--number-of-intervals", "100"),
+            ("--output-interval", "0.1"),
+        ]);
+        assert_eq!(output_sampling(&agreeing, None, 10.0).unwrap().0, Some(100));
+        let disagreeing = options(&[
+            ("--number-of-intervals", "50"),
+            ("--output-interval", "0.1"),
+        ]);
+        assert!(output_sampling(&disagreeing, None, 10.0)
+            .unwrap_err()
+            .to_string()
+            .contains("disagree"));
+        // The interval is measured from the start time, not from zero.
+        let shifted_options = options(&[("--output-interval", "1")]);
+        let (shifted, _) = output_sampling(&shifted_options, Some(5.0), 15.0).unwrap();
+        assert_eq!(shifted, Some(10));
+    }
+
+    #[test]
+    fn output_sampling_rejects_values_omc_cannot_use() {
+        for (flag, value) in [
+            ("--number-of-intervals", "0"),
+            ("--number-of-intervals", "many"),
+            ("--output-interval", "0"),
+            ("--output-interval", "-1"),
+            ("--output-interval", "NaN"),
+        ] {
+            assert!(
+                output_sampling(&options(&[(flag, value)]), None, 10.0).is_err(),
+                "{flag} {value} must be rejected"
+            );
+        }
+        // An interval wider than the run would round to zero output points.
+        assert!(output_sampling(&options(&[("--output-interval", "50")]), None, 10.0).is_err());
+    }
+
+    #[test]
+    fn result_format_selects_the_csv_reader_and_gates_the_filter() {
+        let csv_only = options(&[("--result-format", "csv")]);
+        let (_, csv) = output_sampling(&csv_only, None, 10.0).unwrap();
+        assert!(csv.is_some_and(|csv| csv.variable_filter.is_none()));
+
+        let with_filter = options(&[
+            ("--result-format", "csv"),
+            ("--variable-filter", "height|velocity"),
+        ]);
+        let (_, filtered) = output_sampling(&with_filter, None, 10.0).unwrap();
+        assert_eq!(filtered.unwrap().variable_filter, Some("height|velocity"));
+
+        let mat_only = options(&[("--result-format", "mat")]);
+        let (_, mat) = output_sampling(&mat_only, None, 10.0).unwrap();
+        assert!(mat.is_none());
+
+        for invalid in [
+            options(&[("--result-format", "hdf5")]),
+            options(&[("--variable-filter", "height")]),
+        ] {
+            assert!(output_sampling(&invalid, None, 10.0).is_err());
+        }
+    }
+
+    #[test]
+    fn translate_accepts_only_its_own_options() {
+        let directory =
+            std::env::temp_dir().join(format!("omola-translate-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let model = directory.join("Empty.mo");
+        std::fs::write(&model, "model Empty end Empty;").unwrap();
+        // The argument parser must accept `translate` before OMC is ever discovered.
+        let error = translate(&[
+            "--model".into(),
+            model.display().to_string(),
+            "--class".into(),
+            "Empty".into(),
+            "--stop-time".into(),
+            "1".into(),
+        ])
+        .unwrap_err();
+        assert!(error.to_string().contains("unknown or unsupported option"));
+        let error = translate(&["--model".into(), model.display().to_string()]).unwrap_err();
+        assert!(error.to_string().contains("missing --class"));
+        let missing = translate(&[
+            "--model".into(),
+            directory.join("absent.mo").display().to_string(),
+            "--class".into(),
+            "Empty".into(),
+        ])
+        .unwrap_err();
+        assert!(missing.to_string().contains("not readable"));
+        std::fs::remove_dir_all(directory).ok();
     }
 }

@@ -112,6 +112,7 @@ pub(crate) fn run(args: &[String]) -> Result<String, BackendError> {
             stop_time: project.manifest.simulation.stop_time,
             start_time: None,
             number_of_intervals: None,
+            csv_output: None,
             tolerance: None,
             method: None,
             result: Some(&output),

@@ -44,12 +44,26 @@ pub enum BackendError {
     Cancelled,
 }
 
+/// Requested text result: `outputFormat="csv"` in OMC `simulate(...)`.
+///
+/// Dymola writes one text result file with a row per output interval. OMC's CSV
+/// writer produces the same shape when it is given `outputFormat="csv"`, so this is
+/// the mapping behind `Result file format: CSV` in the Simulation Setup dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CsvOutput<'a> {
+    /// `variableFilter=`; OMC's default keeps every variable, as Dymola's default does.
+    pub variable_filter: Option<&'a str>,
+}
+
 pub struct SimulationConfig<'a> {
     pub stop_time: f64,
     /// `startTime=` in `simulate(...)`; `None` keeps the OMC default.
     pub start_time: Option<f64>,
     /// `numberOfIntervals=` in `simulate(...)`; `None` keeps the OMC default.
     pub number_of_intervals: Option<u32>,
+    /// `outputFormat="csv"` plus `variableFilter` in `simulate(...)`: write one CSV row
+    /// per output interval. `None` writes OMC's default binary result.
+    pub csv_output: Option<CsvOutput<'a>>,
     /// `tolerance=` in `simulate(...)`; `None` keeps the OMC default.
     pub tolerance: Option<f64>,
     /// `method=` in `simulate(...)`; must be one of [`SIMULATION_METHODS`].
@@ -77,6 +91,75 @@ pub const SIMULATION_METHODS: &[&str] = &[
     "symSolverSsc",
     "qss",
 ];
+
+/// Dymola `__Dymola_Algorithm` names and the OMC `method` each one maps to.
+///
+/// The mapping is by solver family, which is what a script ported from Dymola
+/// expects: DASSL is OMC's `dassl`, CVODE its `cvode`, and the fixed-step explicit
+/// Euler, RK4 and Heun methods share OMC's `euler`, `rungekutta` and `rungekutta`.
+/// Every other name is an implicit or adaptive algorithm that OMC's `dassl` (the
+/// DASSL/IDA family) covers; `"auto"` lets OMC pick. A name that is not listed here
+/// is rejected instead of being guessed, because the integrators are not
+/// interchangeable. `none` is accepted only when nothing has to be integrated.
+pub const DYMOLA_METHOD_ALIASES: &[(&str, &str)] = &[
+    ("dassl", "dassl"),
+    ("dassl2", "dassl"),
+    ("dasslrt", "dassl"),
+    ("ida", "ida"),
+    ("cvode", "cvode"),
+    ("euler", "euler"),
+    ("heun", "rungekutta"),
+    ("rk4", "rungekutta"),
+    ("rungekutta", "rungekutta"),
+    ("rungekutta34", "rungekutta"),
+    ("radau", "dassl"),
+    ("radau2", "dassl"),
+    ("radau5", "dassl"),
+    ("lobatto", "dassl"),
+    ("dopri45", "dassl"),
+    ("dopri853", "dassl"),
+    ("dopri", "dassl"),
+    ("adams", "dassl"),
+    ("bdf", "dassl"),
+    ("implicitadams", "dassl"),
+    ("esdirk23a", "dassl"),
+    ("esdirk34a", "dassl"),
+    ("esdirk45a", "dassl"),
+    ("sdirk34", "dassl"),
+    ("trapezoid", "dassl"),
+    ("impeuler", "dassl"),
+    ("imprungekutta", "dassl"),
+    ("auto", "dassl"),
+];
+
+/// Translate a Dymola `__Dymola_Algorithm` value into an OMC `method`.
+///
+/// Names are matched case-insensitively and `_`/`-` are ignored, so `Dassl`,
+/// `dassl2` and `Radau5` all work. `none` returns `Ok(None)`: the caller then omits
+/// `method=` and OMC still starts the solver it needs, which is the only honest
+/// behaviour for a model with continuous states. Unknown names list the accepted set.
+pub fn dymola_method_alias(name: &str) -> Result<Option<&'static str>, BackendError> {
+    let key: String = name
+        .chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .flat_map(char::to_lowercase)
+        .collect();
+    if key == "none" {
+        return Ok(None);
+    }
+    DYMOLA_METHOD_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == key)
+        .map(|(_, method)| Some(*method))
+        .ok_or_else(|| {
+            let mut names: Vec<&str> = DYMOLA_METHOD_ALIASES.iter().map(|(a, _)| *a).collect();
+            names.push("none");
+            BackendError::InvalidInput(format!(
+                "unknown Dymola integration algorithm {name:?}; accepted names are {}",
+                names.join(", ")
+            ))
+        })
+}
 
 impl std::fmt::Display for BackendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -264,6 +347,7 @@ impl Omc {
                 stop_time,
                 start_time: None,
                 number_of_intervals: None,
+                csv_output: None,
                 tolerance: None,
                 method: None,
                 result,
@@ -319,6 +403,9 @@ impl Omc {
         } = config;
         validate_class(class)?;
         validate_parameter_overrides(parameters)?;
+        if let Some(csv) = config.csv_output {
+            validate_variable_filter(csv.variable_filter)?;
+        }
         let sources = sources
             .iter()
             .map(|path| readable_model(path))
@@ -337,8 +424,14 @@ impl Omc {
             Some(path) => absolute_output(path)?,
             None => env::current_dir()?.join(unique_name("result")),
         };
+        // OMC writes `<prefix>_res.mat`, or `<prefix>_res.csv` for `outputFormat="csv"`.
+        let extension = if config.csv_output.is_some() {
+            "csv"
+        } else {
+            "mat"
+        };
         let result_path = prefix.with_file_name(format!(
-            "{}_res.mat",
+            "{}_res.{extension}",
             prefix.file_name().unwrap_or_default().to_string_lossy()
         ));
         if prefix.exists() || result_path.exists() {
@@ -899,6 +992,55 @@ pub fn escape_modelica_string(s: &str) -> String {
     modelica_string(s)
 }
 
+/// OMC's `variableFilter` is a regular expression over the flattened variable names.
+///
+/// Only characters that cannot end the surrounding Modelica string literal or break
+/// out of the generated script are accepted; a filter with a quote, a backslash or a
+/// newline is rejected instead of being escaped into something OMC would misread.
+fn validate_variable_filter(filter: Option<&str>) -> Result<(), BackendError> {
+    let Some(filter) = filter else {
+        return Ok(());
+    };
+    if filter.is_empty() {
+        return Err(BackendError::InvalidInput(
+            "the variable filter must not be empty; omit it to keep every variable".into(),
+        ));
+    }
+    if filter.len() > 512
+        || !filter
+            .chars()
+            .all(|c| c.is_ascii_graphic() && c != '"' && c != '\\')
+    {
+        return Err(BackendError::InvalidInput(
+            "the variable filter may only use printable ASCII without quotes or backslashes".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Script that builds `class` in `directory` without running it.
+///
+/// `buildModel` returns `{"<executable>", "<init file>"}`; both entries are empty when
+/// the translation or the C compilation failed. The markers carry them back to the
+/// caller, which reports a failed build as a diagnostic instead of a success.
+pub fn translate_script(
+    source: &Path,
+    class: &str,
+    directory: &Path,
+) -> Result<String, BackendError> {
+    validate_class(class)?;
+    let source = readable_model(source)?;
+    let mut script = format!(
+        "clearMessages();\ncd(\"{}\");\n",
+        modelica_string(&directory.to_string_lossy())
+    );
+    script.push_str(&user_sources_script(&[source]));
+    script.push_str(&format!(
+        "omolaTranslate := buildModel({class});\nprint(\"OMOLA_TRANSLATE_EXECUTABLE:\" + omolaTranslate[1] + \"\\n\");\nprint(\"OMOLA_TRANSLATE_INIT:\" + omolaTranslate[2] + \"\\n\");\nif omolaTranslate[1] == \"\" then print(\"OMOLA_TRANSLATE_ERRORS\\n\" + getErrorString()); end if;\n"
+    ));
+    Ok(script)
+}
+
 fn validate_class(class: &str) -> Result<(), BackendError> {
     let valid = !class.is_empty()
         && class.split('.').all(|part| {
@@ -1018,6 +1160,13 @@ fn simulate_call(
         }
         call.push_str(&format!(", method=\"{}\"", modelica_string(method)));
     }
+    if let Some(csv) = config.csv_output {
+        validate_variable_filter(csv.variable_filter)?;
+        call.push_str(", outputFormat=\"csv\"");
+        if let Some(filter) = csv.variable_filter {
+            call.push_str(&format!(", variableFilter=\"{}\"", modelica_string(filter)));
+        }
+    }
     call.push_str(&format!(
         ", fileNamePrefix=\"{}\", simflags=\"{}\");\nprint(\"OMOLA_RESULT_FILE:\" + simulationResult.resultFile);\n",
         output_prefix,
@@ -1033,7 +1182,8 @@ fn absolute_output(path: &Path) -> Result<PathBuf, BackendError> {
         Ok(env::current_dir()?.join(path))
     }
 }
-fn unique_name(kind: &str) -> String {
+/// Unique name for a temporary file or folder; never reused across runs.
+pub fn unique_name(kind: &str) -> String {
     let n = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1267,6 +1417,7 @@ mod tests {
             stop_time: 2.0,
             start_time,
             number_of_intervals,
+            csv_output: None,
             tolerance,
             method,
             result: None,
@@ -1364,6 +1515,124 @@ mod tests {
                 "{method}"
             );
         }
+    }
+
+    #[test]
+    fn dymola_algorithm_names_map_to_the_omc_method_family() {
+        assert_eq!(dymola_method_alias("Dassl").unwrap(), Some("dassl"));
+        assert_eq!(dymola_method_alias("DASSL").unwrap(), Some("dassl"));
+        assert_eq!(dymola_method_alias("dassl2").unwrap(), Some("dassl"));
+        assert_eq!(dymola_method_alias("Radau5").unwrap(), Some("dassl"));
+        assert_eq!(dymola_method_alias("CVode").unwrap(), Some("cvode"));
+        assert_eq!(dymola_method_alias("Euler").unwrap(), Some("euler"));
+        assert_eq!(dymola_method_alias("Rk4").unwrap(), Some("rungekutta"));
+        assert_eq!(dymola_method_alias("Heun").unwrap(), Some("rungekutta"));
+        // `none` means "no integrator requested": OMC still picks the one the model needs.
+        assert_eq!(dymola_method_alias("None").unwrap(), None);
+        let error = dymola_method_alias("simpson").unwrap_err().to_string();
+        assert!(error.contains("unknown Dymola integration algorithm"));
+        assert!(error.contains("dassl"));
+    }
+
+    #[test]
+    fn every_alias_resolves_to_an_offered_method() {
+        for (alias, method) in DYMOLA_METHOD_ALIASES {
+            assert_eq!(
+                dymola_method_alias(alias).unwrap(),
+                Some(*method),
+                "{alias}"
+            );
+            assert!(SIMULATION_METHODS.contains(method), "{alias} -> {method}");
+        }
+    }
+
+    #[test]
+    fn csv_output_adds_the_format_and_the_filter() {
+        let mut config = simulate_config(None, None, None, None);
+        config.csv_output = Some(CsvOutput {
+            variable_filter: None,
+        });
+        assert!(simulate_call("M", "run", &config, "")
+            .unwrap()
+            .contains("outputFormat=\"csv\", fileNamePrefix"));
+
+        config.csv_output = Some(CsvOutput {
+            variable_filter: Some("height|velocity"),
+        });
+        assert!(simulate_call("M", "run", &config, "")
+            .unwrap()
+            .contains("outputFormat=\"csv\", variableFilter=\"height|velocity\", fileNamePrefix"));
+    }
+
+    #[test]
+    fn variable_filters_that_could_break_the_script_are_rejected() {
+        for filter in ["", "a\"b", "a\\b", "a\nb", "ünïcode"] {
+            let mut config = simulate_config(None, None, None, None);
+            config.csv_output = Some(CsvOutput {
+                variable_filter: Some(filter),
+            });
+            assert!(
+                simulate_call("M", "run", &config, "").is_err(),
+                "filter {filter:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn csv_trajectory_reader_keeps_event_rows_and_rejects_bad_values() {
+        let text = "\"time\",\"height\",\"velocity\"\n0,1,0\n0.45,0,3.1\n0.45,0,3.1\n1,0.1,-9.8\n";
+        let trajectory = mat::read_csv_trajectory(text).unwrap();
+        assert_eq!(trajectory.time, vec![0.0, 0.45, 0.45, 1.0]);
+        assert_eq!(
+            trajectory
+                .variables
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["height", "velocity"]
+        );
+        assert_eq!(
+            trajectory.series("velocity").unwrap(),
+            &[0.0, 3.1, 3.1, -9.8]
+        );
+        assert!(mat::read_csv_trajectory("t,x\n0,1\n").is_err());
+        assert!(mat::read_csv_trajectory("time,x\n0,1\n1\n").is_err());
+        assert!(mat::read_csv_trajectory("time,x\n0,1\n1,NaN\n").is_err());
+        assert!(mat::read_csv_trajectory("time\n0\n").is_err());
+    }
+
+    #[test]
+    fn csv_trajectory_reader_keeps_quoted_variable_names() {
+        // OpenModelica quotes names that contain a comma or a quote; splitting on
+        // commas would produce two columns and reject every data row as ragged.
+        let text = "\"time\",\"plant, output\",\"a\"\"b\"\r\n0,1.5,2\r\n1,3.5,4\r\n";
+        let trajectory = mat::read_csv_trajectory(text).unwrap();
+        assert_eq!(
+            trajectory
+                .variables
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["plant, output", "a\"b"]
+        );
+        assert_eq!(trajectory.series("plant, output").unwrap(), &[1.5, 3.5]);
+        assert_eq!(trajectory.series("a\"b").unwrap(), &[2.0, 4.0]);
+        // A record that ends inside a quote, or continues after the closing quote, is broken.
+        assert!(mat::read_csv_trajectory("time,\"a\n0,1\n").is_err());
+        assert!(mat::read_csv_trajectory("time,\"a\"x\n0,1\n").is_err());
+    }
+
+    #[test]
+    fn translate_script_builds_without_simulating() {
+        // Resolve the fixture from the crate root: `cargo test --workspace` runs the
+        // binary with the workspace root as cwd, where `examples/` does not exist.
+        let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/BouncingBall.mo");
+        let script = translate_script(&model, "BouncingBall", Path::new("/tmp/build")).unwrap();
+        assert!(script.contains("omolaTranslate := buildModel(BouncingBall);"));
+        assert!(script.contains("OMOLA_TRANSLATE_EXECUTABLE:"));
+        assert!(script.contains("OMOLA_TRANSLATE_INIT:"));
+        assert!(!script.contains("simulate("));
+        assert!(translate_script(&model, "Bad;Name", Path::new("/t")).is_err());
     }
 
     #[test]

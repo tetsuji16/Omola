@@ -394,6 +394,7 @@ fn separate_open_documents_with_real_omc() {
                 stop_time: 0.1,
                 start_time: None,
                 number_of_intervals: None,
+                csv_output: None,
                 tolerance: None,
                 method: None,
                 result: Some(&root.join("result")),
