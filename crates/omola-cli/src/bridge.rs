@@ -1,5 +1,14 @@
+//! `omola bridge` — a declared, measured subset of the Dymola scripting functions.
+//!
+//! Every mapping here names the Omola operation it stands for and the parameters it
+//! does *not* carry. A function or parameter that is not listed fails with a message
+//! naming the missing capability, so a ported script stops at the gap instead of
+//! silently running with different semantics.
+
 use omola_core::BackendError;
 use serde::Serialize;
+use std::collections::HashMap;
+
 #[derive(Serialize)]
 struct Mapping {
     dymola_function: &'static str,
@@ -13,22 +22,22 @@ const MAPPINGS: &[Mapping] = &[
     Mapping {
         dymola_function: "simulateModel",
         status: "partial",
-        omola_equivalent: Some("omola simulate --model FILE.mo --class Modelica.Class [--stop-time SECONDS] [--output PREFIX]"),
-        limitation: "Maps a file-backed model, stopTime, and an output prefix. Start time, solver selection, tolerances, output intervals, parameter overrides, exact Dymola resultFile naming, and Dymola session state are not mapped.",
+        omola_equivalent: Some("omola simulate --model FILE.mo --class Modelica.Class [--start-time] [--stop-time] [--number-of-intervals | --output-interval] [--tolerance] [--method] [--parameters] [--result-format]"),
+        limitation: "Maps the model file, class, startTime, stopTime, numberOfIntervals, outputInterval, tolerance, __Dymola_Algorithm, parameter overrides, resultFormat and variableFilter. Dymola session state (start values carried over from a previous translateModel) and the exact Dymola result-file naming are not mapped.",
         evidence_fixtures: &["bouncing-ball-simulate", "msl-first-order-blocks"],
     },
     Mapping {
         dymola_function: "translateModel",
-        status: "unsupported",
-        omola_equivalent: None,
-        limitation: "No standalone translation operation or generated simulation-code artifact is exposed; translation currently occurs only as part of simulation.",
-        evidence_fixtures: &[],
+        status: "partial",
+        omola_equivalent: Some("omola translate --model FILE.mo --class Modelica.Class --output DIRECTORY"),
+        limitation: "Runs OMC buildModel and reports the generated executable and init file. Dymola's in-memory translated state and the ability to change start values afterwards without re-translating are not mapped.",
+        evidence_fixtures: &["bouncing-ball-translate"],
     },
     Mapping {
         dymola_function: "plot",
         status: "unsupported",
         omola_equivalent: None,
-        limitation: "No interactive plotting or plot export capability is implemented.",
+        limitation: "No scriptable plotting or plot export capability is implemented; the GUI plots interactively but is not driven by scripts.",
         evidence_fixtures: &[],
     },
     Mapping {
@@ -38,6 +47,51 @@ const MAPPINGS: &[Mapping] = &[
         limitation: "Omola returns diagnostics on the operation that produced them; it has no persistent Dymola session or stateful last-error query.",
         evidence_fixtures: &[],
     },
+];
+
+/// Options forwarded to `omola simulate`, in the order they are passed on.
+const SIMULATE_OPTIONS: &[&str] = &[
+    "--model",
+    "--class",
+    "--start-time",
+    "--stop-time",
+    "--number-of-intervals",
+    "--output-interval",
+    "--tolerance",
+    "--method",
+    "--parameters",
+    "--result-format",
+    "--variable-filter",
+    "--output",
+];
+
+/// Options forwarded to `omola translate`.
+const TRANSLATE_OPTIONS: &[&str] = &["--model", "--class", "--output"];
+
+/// `simulateModel` parameters that exist in Dymola but cannot be honoured here.
+const UNMAPPED_SIMULATE_OPTIONS: &[(&str, &str, &str)] = &[
+    ("--problem", "problem", "a second model argument"),
+    (
+        "--initial-names",
+        "initialNames",
+        "start values carried over from translateModel",
+    ),
+    (
+        "--initial-values",
+        "initialValues",
+        "start values carried over from translateModel",
+    ),
+    (
+        "--simulator",
+        "simulator",
+        "choosing the simulator executable",
+    ),
+    (
+        "--result-file",
+        "resultFile",
+        "the exact Dymola result-file name",
+    ),
+    ("--log-level", "logLevel", "Dymola log-level control"),
 ];
 
 pub fn run(args: &[String]) -> Result<String, BackendError> {
@@ -106,36 +160,31 @@ fn call(args: &[String]) -> Result<String, BackendError> {
     })?;
     match function.as_str() {
         "simulateModel" | "Dymola.simulateModel" => {
-            for (option, parameter, capability) in [
-                ("--start-time", "startTime", "non-zero start-time control"),
-                ("--method", "method", "solver selection"),
-                ("--tolerance", "tolerance", "solver tolerance control"),
-                ("--intervals", "numberOfIntervals", "output interval count"),
-                ("--output-interval", "outputInterval", "output interval control"),
-                ("--fixed-step-size", "fixedstepsize", "fixed-step solver configuration"),
-            ] {
-                if values.contains_key(option) {
+            for (option, parameter, capability) in UNMAPPED_SIMULATE_OPTIONS {
+                if values.contains_key(*option) {
                     return Err(BackendError::InvalidInput(format!(
                         "unsupported Dymola.simulateModel parameter `{parameter}`: Omola does not map {capability}"
                     )));
                 }
             }
-            let mut forwarded = Vec::new();
-            for option in ["--model", "--class", "--stop-time", "--output"] {
-                if let Some(value) = values.get(option) {
-                    forwarded.push(option.to_owned());
-                    forwarded.push(value.clone());
-                }
-            }
-            let output = super::simulate(&forwarded)?;
+            let output = super::simulate(&forwarded(&values, SIMULATE_OPTIONS))?;
             Ok(format!(
-            "Partial mapping of Dymola.simulateModel through Omola simulate. Only model file, class, stopTime, and output prefix are mapped; this is not a Dymola implementation.\n{output}"
+                "Partial mapping of Dymola.simulateModel through Omola simulate. Model file, class, startTime, stopTime, numberOfIntervals/outputInterval, tolerance, __Dymola_Algorithm, parameter overrides, resultFormat and variableFilter are mapped; Dymola session state and the exact result-file name are not. This is not a Dymola implementation.\n{output}"
             ))
         }
-        "translateModel" | "Dymola.translateModel" => unsupported(
-            "translateModel",
-            "standalone translation and generated-code artifacts are unavailable",
-        ),
+        "translateModel" | "Dymola.translateModel" => {
+            for option in values.keys() {
+                if option != "--function" && !TRANSLATE_OPTIONS.contains(&option.as_str()) {
+                    return Err(BackendError::InvalidInput(format!(
+                        "unsupported Dymola.translateModel option `{option}`: Omola translate maps the model, class and output directory only"
+                    )));
+                }
+            }
+            let output = super::translate(&forwarded(&values, TRANSLATE_OPTIONS))?;
+            Ok(format!(
+                "Partial mapping of Dymola.translateModel through Omola translate. Only the generated code is reported; Dymola's in-memory translated state and start-value changes after translation are not mapped. This is not a Dymola implementation.\n{output}"
+            ))
+        }
         "plot" | "Dymola.plot" => unsupported(
             "plot",
             "interactive plotting and plot export are unavailable",
@@ -150,33 +199,46 @@ fn call(args: &[String]) -> Result<String, BackendError> {
     }
 }
 
+/// Re-emit the options a function maps, in a fixed order, as CLI arguments.
+fn forwarded(values: &HashMap<String, String>, options: &[&str]) -> Vec<String> {
+    let mut arguments = Vec::new();
+    for option in options {
+        if let Some(value) = values.get(*option) {
+            arguments.push((*option).to_owned());
+            arguments.push(value.clone());
+        }
+    }
+    arguments
+}
+
 fn unsupported<T>(function: &str, capability: &str) -> Result<T, BackendError> {
     Err(BackendError::InvalidInput(format!(
         "unsupported Dymola scripting capability `{function}`: {capability}"
     )))
 }
 
-fn parse_options(
-    args: &[String],
-) -> Result<std::collections::HashMap<String, String>, BackendError> {
-    let mut values = std::collections::HashMap::new();
+fn known_options() -> Vec<&'static str> {
+    let mut options = vec!["--function"];
+    for option in SIMULATE_OPTIONS {
+        options.push(option);
+    }
+    for option in TRANSLATE_OPTIONS {
+        if !options.contains(option) {
+            options.push(option);
+        }
+    }
+    for (option, _, _) in UNMAPPED_SIMULATE_OPTIONS {
+        options.push(option);
+    }
+    options
+}
+
+fn parse_options(args: &[String]) -> Result<HashMap<String, String>, BackendError> {
+    let mut values = HashMap::new();
     let mut index = 0;
     while index < args.len() {
         let key = &args[index];
-        if !matches!(
-            key.as_str(),
-            "--function"
-                | "--model"
-                | "--class"
-                | "--stop-time"
-                | "--output"
-                | "--start-time"
-                | "--method"
-                | "--tolerance"
-                | "--intervals"
-                | "--output-interval"
-                | "--fixed-step-size"
-        ) {
+        if !known_options().contains(&key.as_str()) {
             return Err(BackendError::InvalidInput(format!(
                 "unsupported bridge option: {key}"
             )));
@@ -197,7 +259,7 @@ fn parse_options(
 
 fn usage() -> BackendError {
     BackendError::InvalidInput(
-        "usage: bridge inventory [--format json|markdown] | bridge call --function Dymola.function [--model FILE.mo --class Modelica.Class --stop-time SECONDS]".into(),
+        "usage: bridge inventory [--format json|markdown] | bridge call --function Dymola.function [--model FILE.mo --class Modelica.Class] [--start-time S] [--stop-time S] [--number-of-intervals N | --output-interval S] [--tolerance T] [--method ALGORITHM] [--parameters name=value,...] [--result-format mat|csv] [--variable-filter REGEX] [--output PREFIX|DIRECTORY]".into(),
     )
 }
 
@@ -208,8 +270,8 @@ mod tests {
     #[test]
     fn inventory_counts_and_limits_are_explicit() {
         let report = inventory(&["--format".into(), "json".into()]).unwrap();
-        assert!(report.contains("\"partial\": 1"));
-        assert!(report.contains("\"unsupported\": 3"));
+        assert!(report.contains("\"partial\": 2"));
+        assert!(report.contains("\"unsupported\": 2"));
         assert!(report.contains("Dymola parity"));
     }
 
@@ -229,15 +291,47 @@ mod tests {
     }
 
     #[test]
-    fn unmapped_simulation_parameter_names_the_missing_capability() {
+    fn session_parameters_that_cannot_be_mapped_are_named() {
         let error = call(&[
             "--function".into(),
             "Dymola.simulateModel".into(),
-            "--method".into(),
-            "Dassl".into(),
+            "--initial-names".into(),
+            "x".into(),
         ])
         .unwrap_err();
-        assert!(error.to_string().contains("parameter `method`"));
-        assert!(error.to_string().contains("solver selection"));
+        assert!(error.to_string().contains("parameter `initialNames`"));
+        assert!(error.to_string().contains("translateModel"));
+    }
+
+    #[test]
+    fn translate_model_rejects_options_it_cannot_honour() {
+        let error = call(&[
+            "--function".into(),
+            "Dymola.translateModel".into(),
+            "--model".into(),
+            "missing.mo".into(),
+            "--class".into(),
+            "M".into(),
+            "--output".into(),
+            "out".into(),
+            "--tolerance".into(),
+            "1e-6".into(),
+        ])
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unsupported Dymola.translateModel option"));
+    }
+
+    #[test]
+    fn forwarded_arguments_follow_the_declared_order() {
+        let mut values = HashMap::new();
+        values.insert("--stop-time".to_owned(), "2".to_owned());
+        values.insert("--class".to_owned(), "M".to_owned());
+        values.insert("--model".to_owned(), "m.mo".to_owned());
+        assert_eq!(
+            forwarded(&values, SIMULATE_OPTIONS),
+            vec!["--model", "m.mo", "--class", "M", "--stop-time", "2"]
+        );
     }
 }

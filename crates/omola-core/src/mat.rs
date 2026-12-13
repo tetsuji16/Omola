@@ -59,6 +59,135 @@ pub fn read_trajectory_file(path: &Path) -> Result<TrajectoryResult, MatError> {
     read_trajectory(&bytes)
 }
 
+/// Read OMC's text result (`outputFormat="csv"`, Dymola's "text result file").
+///
+/// The first column is `time`; every other column becomes a time-varying variable.
+/// OpenModelica emits one row per output interval plus extra rows at events, so
+/// repeated timestamps are kept as they are — the plot code interpolates, and
+/// dropping a row would hide a discontinuity.
+pub fn read_csv_trajectory_file(path: &Path) -> Result<TrajectoryResult, MatError> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| MatError(format!("could not read {}: {e}", path.display())))?;
+    read_csv_trajectory(&text)
+}
+
+/// Decode a CSV result already loaded into memory.
+pub fn read_csv_trajectory(text: &str) -> Result<TrajectoryResult, MatError> {
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    let header = lines
+        .next()
+        .ok_or_else(|| MatError("CSV is empty".into()))?;
+    let headers = csv_fields(header)?;
+    if headers.first().map(String::as_str) != Some("time") || headers.len() < 2 {
+        return Err(MatError(
+            "the first CSV column must be `time` and at least one variable is required".into(),
+        ));
+    }
+    let mut time = Vec::new();
+    let mut values: Vec<Vec<f64>> = vec![Vec::new(); headers.len() - 1];
+    for (index, line) in lines.enumerate() {
+        let line_number = index + 2;
+        let fields = csv_fields(line)?;
+        if fields.len() != headers.len() {
+            return Err(MatError(format!(
+                "CSV line {line_number} has {} fields; expected {}",
+                fields.len(),
+                headers.len()
+            )));
+        }
+        let mut numbers = Vec::with_capacity(fields.len());
+        for (column, field) in fields.iter().enumerate() {
+            let number = field.trim().parse::<f64>().map_err(|_| {
+                MatError(format!(
+                    "CSV line {line_number} column `{}` is not a number",
+                    headers[column]
+                ))
+            })?;
+            if !number.is_finite() {
+                return Err(MatError(format!(
+                    "CSV line {line_number} column `{}` is not finite",
+                    headers[column]
+                )));
+            }
+            numbers.push(number);
+        }
+        time.push(numbers[0]);
+        for (column, value) in numbers.into_iter().skip(1).enumerate() {
+            values[column].push(value);
+        }
+    }
+    if time.is_empty() {
+        return Err(MatError("CSV has no data rows".into()));
+    }
+    let variables = headers
+        .into_iter()
+        .skip(1)
+        .map(|name| ResultVariable {
+            name,
+            description: String::new(),
+            is_parameter: false,
+        })
+        .collect();
+    Ok(TrajectoryResult {
+        variables,
+        time,
+        values,
+    })
+}
+
+/// Split one CSV record into fields, honouring the RFC 4180 quoting OpenModelica
+/// uses for names that contain a comma, a quote, or a newline (`"plant, output"`,
+/// `"a""b"`). A bare `split(',')` would turn such a name into two columns and make
+/// every following row look ragged.
+fn csv_fields(line: &str) -> Result<Vec<String>, MatError> {
+    let mut fields = Vec::new();
+    let mut field = String::new();
+    let mut chars = line.chars().peekable();
+    loop {
+        match chars.peek() {
+            None => {
+                fields.push(std::mem::take(&mut field));
+                return Ok(fields);
+            }
+            Some(',') => {
+                chars.next();
+                fields.push(std::mem::take(&mut field));
+            }
+            Some('"') => {
+                chars.next();
+                loop {
+                    match chars.next() {
+                        None => {
+                            return Err(MatError("CSV record ends inside a quoted field".into()))
+                        }
+                        Some('"') if chars.peek() == Some(&'"') => {
+                            chars.next();
+                            field.push('"');
+                        }
+                        Some('"') => break,
+                        Some(other) => field.push(other),
+                    }
+                }
+                match chars.next() {
+                    None => {
+                        fields.push(std::mem::take(&mut field));
+                        return Ok(fields);
+                    }
+                    Some(',') => fields.push(std::mem::take(&mut field)),
+                    Some(other) => {
+                        return Err(MatError(format!("CSV has `{other}` after a closing quote")))
+                    }
+                }
+            }
+            Some(_) => {
+                if let Some(character) = chars.next() {
+                    field.push(character);
+                }
+            }
+        }
+    }
+}
+
 /// Decode a result file already loaded into memory.
 pub fn read_trajectory(bytes: &[u8]) -> Result<TrajectoryResult, MatError> {
     let mut cursor = Cursor { bytes, pos: 0 };

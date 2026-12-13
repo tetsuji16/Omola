@@ -22,7 +22,8 @@ When building from source, use `cargo run --release -p omola-gui`; debug builds 
 
 - `omola doctor` locates OMC through `OMOLA_OMC` or `PATH` and reports its version. Missing OMC yields a setup diagnostic.
 - `omola check --model FILE.mo --class Qualified.Name` loads the file and calls OMC `checkModel`.
-- `omola simulate --model FILE.mo --class Qualified.Name [--stop-time SECONDS] [--parameters name=value,name=value] [--output PREFIX]` calls OMC `simulate`; numeric parameter overrides are validated and recorded in the run sidecar.
+- `omola simulate --model FILE.mo --class Qualified.Name [--stop-time SECONDS] [--start-time SECONDS] [--number-of-intervals N | --output-interval SECONDS] [--tolerance T] [--method ALGORITHM] [--parameters name=value,name=value] [--result-format mat|csv [--variable-filter REGEX]] [--output PREFIX]` calls OMC `simulate`; numeric parameter overrides are validated and recorded in the run sidecar. `--start-time`, `--tolerance` and `--method` (a Dymola algorithm name such as `Dassl`, `Cvode`, `Rk4`) map to OMC `startTime`, `tolerance` and `method`. `--output-interval` is Dymola's `OutputInterval`; it is converted to the interval count OMC needs and must agree with `--number-of-intervals` when both are given. `--result-format csv` asks OMC for a text result (`<PREFIX>_res.csv`) instead of the binary `.mat`, and `--variable-filter` is an OpenModelica regular expression over variable names.
+- `omola translate --model FILE.mo --class Qualified.Name [--output DIR]` runs OMC `buildModel` without simulating (the CLI side of Dymola `translateModel`) and reports the executable and init file it produced.
 - `omola project validate|simulate examples/project.toml` opens the versioned schema-1 manifest, validates relative package/source paths and exact dependency pins, then delegates checking/simulation to OMC. Modelica files remain user-owned and unchanged.
 - `omola project inspect MANIFEST.toml --format json` emits validated, canonical project paths and simulation settings in bridge format version 1 for the native OMEdit integration. It does not invoke OMC, launch a GUI, or change project files.
 - `omola results inspect FILE.csv|FILE.mat` inspects strict CSV or OpenModelica-generated MAT results; `omola results export-csv FILE.mat --variables x,y --output FILE.csv` uses OMC's scripting API to export selected scalar variables.
@@ -231,7 +232,7 @@ cargo run -p omola-gui --example demo_mat -- target/demo_res.mat
 OMOLA_FAKE_MAT="$PWD/target/demo_res.mat" OMOLA_OMC="$PWD/scripts/fake-omc.sh" cargo run -p omola-gui -- examples/BouncingBall.mo
 ```
 
-Implemented: package/component/documentation browsing, text and diagram editing (including Undo/Redo, clipboard commands, Go To Line and Replace), check/translate/simulate through OMC, Simulation Setup with Save in Model, single-parameter sweeps, result keep/close/load/export, plotting, diagram zoom/Fit and a collapsible ribbon.
+Implemented: package/component/documentation browsing, text and diagram editing (including Undo/Redo, clipboard commands, Go To Line and Replace), check/translate/simulate through OMC, Simulation Setup (start/stop time, interval length, tolerance, method, binary `.mat` or text `.csv` results with a variable filter) with Save in Model, single-parameter sweeps, result keep/close/load/export, plotting, diagram zoom/Fit and a collapsible ribbon.
 
 Not provided: animation and 3D visualisation, linearisation, continuing a simulation from its final state, and multi-parameter sweeps (Sweep Parameters varies one parameter). These are out of scope or unimplemented, not hidden behind disabled ribbon buttons. The issue index and completion status are in [`docs/issues/gui`](docs/issues/gui/README.md).
 

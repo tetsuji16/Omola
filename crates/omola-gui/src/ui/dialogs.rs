@@ -451,6 +451,7 @@ impl OmolaApp {
             self.setup.number_of_intervals,
             self.setup.tolerance,
             self.setup.method.clone(),
+            self.setup.result_format,
         );
         let keep_before = self.keep_results;
         egui::Window::new("Simulation Setup")
@@ -527,6 +528,36 @@ impl OmolaApp {
                                 }
                             });
                         ui.end_row();
+                        // Dymola's "Result file format": the binary `.mat` the Variable
+                        // Browser reads, or the text result a Dymola script expects.
+                        ui.label("Result file format");
+                        egui::ComboBox::from_id_salt("result_format")
+                            .selected_text(self.setup.result_format.label())
+                            .show_ui(ui, |ui| {
+                                for format in [
+                                    crate::backend::ResultFormat::Mat,
+                                    crate::backend::ResultFormat::Csv,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut self.setup.result_format,
+                                        format,
+                                        format.label(),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                        if self.setup.result_format == crate::backend::ResultFormat::Csv {
+                            ui.label("Variable filter");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.setup.variable_filter)
+                                    .desired_width(180.0)
+                                    .hint_text(".* (every variable)"),
+                            )
+                            .on_hover_text(
+                                "OpenModelica regular expression over variable names, for example `height|velocity`",
+                            );
+                            ui.end_row();
+                        }
                     });
                 ui.separator();
                 ui.strong("Output");
@@ -604,6 +635,7 @@ impl OmolaApp {
             self.setup.number_of_intervals,
             self.setup.tolerance,
             self.setup.method.clone(),
+            self.setup.result_format,
         );
         if after != before {
             self.setup_edited_by_user = true;

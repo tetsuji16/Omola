@@ -15,8 +15,8 @@ use std::{
 
 /// Settings from the Simulation Setup dialog.
 ///
-/// Only `stop_time` and `parameters` reach OMC today; see `docs/issues/gui/` for the
-/// issues that wire the remaining fields into `omola-core`.
+/// Every field reaches OMC through `omola_core::SimulationConfig`; `docs/issues/gui/`
+/// keeps the history of the issues that wired each one.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct SimulationSetup {
@@ -25,8 +25,30 @@ pub struct SimulationSetup {
     pub number_of_intervals: u32,
     pub tolerance: f64,
     pub method: String,
+    /// Dymola "Result file format": `mat` (binary) or `csv` (text, one row per interval).
+    pub result_format: ResultFormat,
+    /// OMC `variableFilter` for `csv`; empty keeps every variable.
+    pub variable_filter: String,
     /// Parameter overrides `name=value` applied with OMC `-override`.
     pub parameters: Vec<(String, String)>,
+}
+
+/// The two result shapes the Simulation Setup offers (Dymola: `Result file format`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResultFormat {
+    #[default]
+    Mat,
+    Csv,
+}
+
+impl ResultFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mat => "Binary (.mat)",
+            Self::Csv => "Text (.csv)",
+        }
+    }
 }
 
 impl SimulationSetup {
@@ -57,6 +79,19 @@ impl SimulationSetup {
                 omola_core::SIMULATION_METHODS.join(", ")
             ));
         }
+        if self.result_format == ResultFormat::Csv {
+            let filter = self.variable_filter.trim();
+            if filter.len() > 512
+                || !filter
+                    .chars()
+                    .all(|c| c.is_ascii_graphic() && c != '"' && c != '\\')
+            {
+                return Err(
+                    "The variable filter may only use printable ASCII without quotes or backslashes."
+                        .into(),
+                );
+            }
+        }
         Ok(())
     }
 }
@@ -73,8 +108,12 @@ pub fn result_class_from_path(path: &Path) -> String {
     let lower = name.to_ascii_lowercase();
     let stem = if lower.ends_with("_res.mat") {
         &name[..name.len() - "_res.mat".len()]
+    } else if lower.ends_with("_res.csv") {
+        &name[..name.len() - "_res.csv".len()]
     } else if lower.ends_with(".mat") {
         &name[..name.len() - ".mat".len()]
+    } else if lower.ends_with(".csv") {
+        &name[..name.len() - ".csv".len()]
     } else {
         name.as_str()
     };
@@ -90,7 +129,7 @@ pub fn result_class_from_path(path: &Path) -> String {
 /// Needs no OMC: the MAT v4 reader lives in `omola-core`.
 fn load_result(path: &Path, send: &dyn Fn(Event)) {
     let started = Instant::now();
-    match mat::read_trajectory_file(path) {
+    match read_result_file(path) {
         Ok(trajectory) => {
             send(Event::Log(
                 LogTab::Simulation,
@@ -128,6 +167,8 @@ impl Default for SimulationSetup {
             number_of_intervals: 500,
             tolerance: 1e-4,
             method: "dassl".into(),
+            result_format: ResultFormat::Mat,
+            variable_filter: String::new(),
             parameters: Vec::new(),
         }
     }
@@ -867,8 +908,13 @@ fn simulate(
         LogTab::Translation,
         LogLevel::Info,
         format!(
-            "Translating and simulating {class} (start {} s, stop {} s, {} intervals, tolerance {}, method {}) ...",
-            setup.start_time, setup.stop_time, setup.number_of_intervals, setup.tolerance, setup.method
+            "Translating and simulating {class} (start {} s, stop {} s, {} intervals, tolerance {}, method {}, {} result) ...",
+            setup.start_time,
+            setup.stop_time,
+            setup.number_of_intervals,
+            setup.tolerance,
+            setup.method,
+            setup.result_format.label()
         ),
     ));
     let started = Instant::now();
@@ -888,6 +934,15 @@ fn simulate(
             stop_time: setup.stop_time,
             start_time: Some(setup.start_time),
             number_of_intervals: Some(setup.number_of_intervals),
+            csv_output: match setup.result_format {
+                ResultFormat::Mat => None,
+                ResultFormat::Csv => {
+                    let filter = setup.variable_filter.trim();
+                    Some(omola_core::CsvOutput {
+                        variable_filter: (!filter.is_empty()).then_some(filter),
+                    })
+                }
+            },
             tolerance: Some(setup.tolerance),
             method: Some(setup.method.as_str()),
             result: Some(&prefix),
@@ -920,7 +975,7 @@ fn simulate(
             "OMC reported success but no result file.".into(),
         ));
     };
-    match mat::read_trajectory_file(&result_file) {
+    match read_result_file(&result_file) {
         Ok(trajectory) => {
             let elapsed_seconds = started.elapsed().as_secs_f64();
             send(Event::Log(
@@ -1092,6 +1147,21 @@ fn write_source(run_dir: &Path, class: &str, text: &str) -> Result<PathBuf, Stri
     let path = run_dir.join(format!("{}.mo", result_stem(class)));
     std::fs::write(&path, text).map_err(|e| format!("could not write {}: {e}", path.display()))?;
     Ok(path)
+}
+
+/// Read a `.mat` or `.csv` result into the plot data model.
+///
+/// The Simulation Setup can ask OMC for a text result (`Result file format: Text`),
+/// which arrives as `<class>_res.csv`; both shapes end up in the same `TrajectoryResult`.
+fn read_result_file(path: &Path) -> Result<mat::TrajectoryResult, mat::MatError> {
+    if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("csv"))
+    {
+        mat::read_csv_trajectory_file(path)
+    } else {
+        mat::read_trajectory_file(path)
+    }
 }
 
 fn result_stem(class: &str) -> String {
