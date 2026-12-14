@@ -946,9 +946,11 @@ fn simulate(
             tolerance: Some(setup.tolerance),
             method: Some(setup.method.as_str()),
             result: Some(&prefix),
+            result_file: None,
             libraries: &libraries,
             package_roots: &[],
             parameters: &setup.parameters,
+            initial: &[],
         },
     );
     let result = match outcome {

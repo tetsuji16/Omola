@@ -201,6 +201,13 @@ pub(crate) fn simulate(args: &[String]) -> Result<String, BackendError> {
     let (number_of_intervals, csv_output) = output_sampling(&values, start_time, stop_time)?;
     let parameters = parse_parameter_overrides(values.get("--parameters"))?;
     omola_core::validate_parameter_overrides(&parameters)?;
+    let initial = parse_named_overrides(values.get("--initial"), "--initial")?;
+    omola_core::validate_numeric_overrides(&initial, "start value")?;
+    omola_core::reject_duplicate_overrides(&parameters, &initial)?;
+    let result_file = values.get("--result-file").map(String::as_str);
+    if let Some(name) = result_file {
+        omola_core::validate_result_file_name(name)?;
+    }
     let output = values.get("--output").map(PathBuf::from);
     let result = Omc::discover()?.simulate_project_model_with_parameters(
         &model,
@@ -213,13 +220,21 @@ pub(crate) fn simulate(args: &[String]) -> Result<String, BackendError> {
             tolerance,
             method,
             result: output.as_deref(),
+            result_file,
             libraries: &[],
             package_roots: &[],
             parameters: &parameters,
+            initial: &initial,
         },
     )?;
-    let metadata =
-        results::write_run_metadata(&result, &model, &class, started_at_unix_ms, &parameters)?;
+    let metadata = results::write_run_metadata(
+        &result,
+        &model,
+        &class,
+        started_at_unix_ms,
+        &parameters,
+        &initial,
+    )?;
     Ok(format!(
         "{}\nResult: {}\nRun metadata: {}\n{}",
         result.omc_version,
@@ -425,12 +440,14 @@ fn required_with_values(
                     "--stop-time"
                         | "--output"
                         | "--parameters"
+                        | "--initial"
                         | "--start-time"
                         | "--tolerance"
                         | "--method"
                         | "--number-of-intervals"
                         | "--output-interval"
                         | "--result-format"
+                        | "--result-file"
                         | "--variable-filter"
                 ));
         if !allowed {
@@ -467,7 +484,7 @@ fn required_with_values(
 }
 
 fn usage() {
-    eprintln!("Omola 0.1 — OpenModelica-backed Modelica workflow\n\nUsage:\n  omola doctor\n  omola check --model FILE.mo --class Modelica.Class\n  omola simulate --model FILE.mo --class Modelica.Class [--stop-time SECONDS] [--start-time SECONDS] [--number-of-intervals N | --output-interval SECONDS] [--tolerance T] [--method ALGORITHM] [--parameters name=value,name=value] [--result-format mat|csv [--variable-filter REGEX]] [--output PREFIX]\n  omola translate --model FILE.mo --class Modelica.Class [--output DIR]\n  omola project inspect MANIFEST.toml --format json\n  omola project validate MANIFEST.toml\n  omola project simulate MANIFEST.toml [--output PREFIX]\n  omola project open MANIFEST.toml [--omedit PATH]\n  omola gui status [--format json|markdown]\n  omola omedit evidence verify --evidence FILE.json --manifest FILE.toml [--require-verified]\n  omola licenses check [--output REPORT.md]\n  omola results inspect FILE.csv|FILE.mat\n  omola results export-csv FILE.mat --variables x,y --output FILE.csv\n  omola compat run --manifest FILE.toml --format json|markdown\n  omola release verify --scorecard FILE.json --manifest FILE.toml --gates FILE.toml\n  omola bridge inventory [--format json|markdown]\n  omola bridge call --function Dymola.function [--model FILE.mo --class Modelica.Class --stop-time SECONDS]\n  omola mcp                                (Model Context Protocol server on stdin/stdout)\n\nRequires OpenModelica `omc` on PATH or OMOLA_OMC set to its executable path.");
+    eprintln!("Omola 0.1 — OpenModelica-backed Modelica workflow\n\nUsage:\n  omola doctor\n  omola check --model FILE.mo --class Modelica.Class\n  omola simulate --model FILE.mo --class Modelica.Class [--stop-time SECONDS] [--start-time SECONDS] [--number-of-intervals N | --output-interval SECONDS] [--tolerance T] [--method ALGORITHM] [--parameters name=value,name=value] [--initial name=value,name=value] [--result-format mat|csv [--variable-filter REGEX]] [--result-file NAME] [--output PREFIX]\n  omola translate --model FILE.mo --class Modelica.Class [--output DIR]\n  omola project inspect MANIFEST.toml --format json\n  omola project validate MANIFEST.toml\n  omola project simulate MANIFEST.toml [--output PREFIX]\n  omola project open MANIFEST.toml [--omedit PATH]\n  omola gui status [--format json|markdown]\n  omola omedit evidence verify --evidence FILE.json --manifest FILE.toml [--require-verified]\n  omola licenses check [--output REPORT.md]\n  omola results inspect FILE.csv|FILE.mat\n  omola results export-csv FILE.mat --variables x,y --output FILE.csv\n  omola compat run --manifest FILE.toml --format json|markdown\n  omola release verify --scorecard FILE.json --manifest FILE.toml --gates FILE.toml\n  omola bridge inventory [--format json|markdown]\n  omola bridge call --function Dymola.function [--model FILE.mo --class Modelica.Class --stop-time SECONDS]\n  omola mcp                                (Model Context Protocol server on stdin/stdout)\n\nRequires OpenModelica `omc` on PATH or OMOLA_OMC set to its executable path.");
 }
 
 fn parse_parameter_overrides(
@@ -491,6 +508,34 @@ fn parse_parameter_overrides(
         result.push((name.to_owned(), number.to_owned()));
     }
     omola_core::validate_parameter_overrides(&result)?;
+    Ok(result)
+}
+
+/// Parse `--initial x=1,y.start=2` into start-value overrides.
+///
+/// Values are not validated here: `validate_numeric_overrides` does that with the
+/// `start value` wording, so a bad entry is reported as a start value, not a parameter.
+fn parse_named_overrides(
+    value: Option<&String>,
+    flag: &str,
+) -> Result<Vec<(String, String)>, BackendError> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_empty() {
+        return Err(BackendError::InvalidInput(format!(
+            "{flag} must be a comma-separated list of name=value numeric overrides"
+        )));
+    }
+    let mut result = Vec::new();
+    for item in value.split(',') {
+        let (name, number) = item.split_once('=').ok_or_else(|| {
+            BackendError::InvalidInput(format!(
+                "invalid {flag} entry `{item}`; expected name=value"
+            ))
+        })?;
+        result.push((name.to_owned(), number.to_owned()));
+    }
     Ok(result)
 }
 
@@ -605,6 +650,92 @@ mod tests {
         ] {
             assert!(output_sampling(&invalid, None, 10.0).is_err());
         }
+    }
+
+    fn simulate_args(extra: &[&str]) -> Vec<String> {
+        let mut args = vec![
+            "--model".to_owned(),
+            "m.mo".to_owned(),
+            "--class".to_owned(),
+            "M".to_owned(),
+        ];
+        args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+        args
+    }
+
+    #[test]
+    fn simulate_accepts_initial_and_result_file_options() {
+        // Parsing happens before OMC is discovered, so valid options get past the
+        // argument checks (and only then fail on the missing model file).
+        for extra in [
+            &["--initial", "height=1.5,velocity=3"][..],
+            &["--result-file", "run1"][..],
+            &["--result-file", "run1", "--result-format", "csv"][..],
+            &[
+                "--parameters",
+                "restitution=0.6",
+                "--initial",
+                "height=2",
+                "--result-file",
+                "run1",
+            ][..],
+        ] {
+            let error = simulate(&simulate_args(extra)).unwrap_err().to_string();
+            assert!(
+                error.contains("not readable"),
+                "{extra:?} must be accepted by option parsing, got: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn simulate_rejects_bad_initial_values_and_result_file_names() {
+        let directory =
+            std::env::temp_dir().join(format!("omola-simulate-options-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let model = directory.join("Empty.mo");
+        std::fs::write(&model, "model Empty end Empty;").unwrap();
+        let run = |extra: &[&str]| {
+            let mut args = vec![
+                "--model".to_owned(),
+                model.display().to_string(),
+                "--class".to_owned(),
+                "Empty".to_owned(),
+            ];
+            args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+            simulate(&args).unwrap_err().to_string()
+        };
+        for invalid in ["../x", "a/b", "", "<undefined>", "run1.mat"] {
+            let error = run(&["--result-file", invalid]);
+            assert!(error.contains("result file name"), "{invalid:?}: {error}");
+        }
+        for invalid in [
+            "",
+            "height",
+            "height=abc",
+            "height=NaN",
+            "height=inf",
+            "x;print(1)=2",
+            "<undefined>=1",
+            "height=1,height=2",
+        ] {
+            let error = run(&["--initial", invalid]);
+            assert!(
+                error.contains("--initial") || error.contains("start value"),
+                "{invalid:?}: {error}"
+            );
+        }
+        let both = run(&[
+            "--parameters",
+            "restitution=0.6",
+            "--initial",
+            "restitution=0.5",
+        ]);
+        assert!(
+            both.contains("both as a parameter and as a start value"),
+            "{both}"
+        );
+        std::fs::remove_dir_all(directory).ok();
     }
 
     #[test]

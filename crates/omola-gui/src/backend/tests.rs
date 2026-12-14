@@ -398,9 +398,11 @@ fn separate_open_documents_with_real_omc() {
                 tolerance: None,
                 method: None,
                 result: Some(&root.join("result")),
+                result_file: None,
                 libraries: &[],
                 package_roots: &[],
                 parameters: &[],
+                initial: &[],
             },
         )
         .unwrap();

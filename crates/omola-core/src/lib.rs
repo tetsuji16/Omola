@@ -69,9 +69,19 @@ pub struct SimulationConfig<'a> {
     /// `method=` in `simulate(...)`; must be one of [`SIMULATION_METHODS`].
     pub method: Option<&'a str>,
     pub result: Option<&'a Path>,
+    /// Dymola `resultFile`: the exact name of the result file, without an extension.
+    ///
+    /// `None` keeps Omola's `<result prefix>_res` naming. When set, the file is written
+    /// next to the result prefix as `<name>.mat` or `<name>.csv`, so a ported script
+    /// that reads `run1.mat` afterwards finds it under the name it expects.
+    pub result_file: Option<&'a str>,
     pub libraries: &'a [(String, String)],
     pub package_roots: &'a [PathBuf],
     pub parameters: &'a [(String, String)],
+    /// Dymola `initialNames`/`initialValues`: start values applied as `-override` in
+    /// the same run as the parameters, which is what a script that translated and then
+    /// changed start values expects.
+    pub initial: &'a [(String, String)],
 }
 
 /// Integration methods accepted by OpenModelica 1.27.1.
@@ -351,9 +361,11 @@ impl Omc {
                 tolerance: None,
                 method: None,
                 result,
+                result_file: None,
                 libraries,
                 package_roots,
                 parameters: &[],
+                initial: &[],
             },
         )
     }
@@ -396,13 +408,20 @@ impl Omc {
         let SimulationConfig {
             stop_time,
             result,
+            result_file,
             libraries,
             package_roots,
             parameters,
+            initial,
             ..
         } = config;
         validate_class(class)?;
         validate_parameter_overrides(parameters)?;
+        validate_numeric_overrides(initial, "start value")?;
+        reject_duplicate_overrides(parameters, initial)?;
+        if let Some(name) = result_file {
+            validate_result_file_name(name)?;
+        }
         if let Some(csv) = config.csv_output {
             validate_variable_filter(csv.variable_filter)?;
         }
@@ -425,16 +444,20 @@ impl Omc {
             None => env::current_dir()?.join(unique_name("result")),
         };
         // OMC writes `<prefix>_res.mat`, or `<prefix>_res.csv` for `outputFormat="csv"`.
+        // A Dymola `resultFile` replaces the `<prefix>_res` part but keeps the directory.
         let extension = if config.csv_output.is_some() {
             "csv"
         } else {
             "mat"
         };
-        let result_path = prefix.with_file_name(format!(
-            "{}_res.{extension}",
-            prefix.file_name().unwrap_or_default().to_string_lossy()
-        ));
-        if prefix.exists() || result_path.exists() {
+        let result_path = prefix.with_file_name(result_file_path(&prefix, result_file, extension));
+        // With a Dymola `resultFile` the `<prefix>_res` file is never written, so only
+        // the result file actually produced (and its run sidecar) counts as existing.
+        let taken = match result_file {
+            Some(_) => result_path.exists() || result_path.with_extension("json").exists(),
+            None => prefix.exists() || result_path.exists(),
+        };
+        if taken {
             return Err(BackendError::InvalidInput(format!(
                 "simulation output already exists for prefix: {}",
                 prefix.display()
@@ -455,17 +478,17 @@ impl Omc {
         let mut script = self.package_path_script(package_roots)?;
         script.push_str("clearMessages();\n");
         script.push_str(&load_libraries_script(libraries)?);
-        let simflags = if parameters.is_empty() {
+        // Parameters and start values share one `-override` list; `reject_duplicate_overrides`
+        // has already ruled out a name appearing in both.
+        let overrides = parameters
+            .iter()
+            .chain(initial.iter())
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>();
+        let simflags = if overrides.is_empty() {
             String::new()
         } else {
-            format!(
-                "-override={}",
-                parameters
-                    .iter()
-                    .map(|(name, value)| format!("{name}={value}"))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            )
+            format!("-override={}", overrides.join(","))
         };
         script.push_str(&user_sources_script(&sources));
         script.push_str(&simulate_call(class, &output_prefix, &config, &simflags)?);
@@ -1057,25 +1080,98 @@ fn validate_class(class: &str) -> Result<(), BackendError> {
     }
 }
 
+/// Result file written for a simulation prefix.
+///
+/// Without a Dymola `resultFile` this is Omola's `<prefix>_res.<ext>`. With one it is
+/// `<name>.<ext>` in the prefix's directory, where `<ext>` follows the result format
+/// (`mat` or `csv`).
+fn result_file_path(prefix: &Path, result_file: Option<&str>, extension: &str) -> String {
+    let stem = match result_file {
+        Some(name) => name.to_owned(),
+        None => format!(
+            "{}_res",
+            prefix.file_name().unwrap_or_default().to_string_lossy()
+        ),
+    };
+    format!("{stem}.{extension}")
+}
+
+/// Validate a Dymola `resultFile` name.
+///
+/// Dymola treats the name as a file name, not a path: the directory comes from the
+/// session. Accepting a separator would let a script write outside the output
+/// directory, so only a single portable file-name segment is allowed.
+pub fn validate_result_file_name(name: &str) -> Result<(), BackendError> {
+    let invalid = || {
+        BackendError::InvalidInput(format!(
+            "result file name {name:?} must be a single file name without a path, an extension, or a reserved character"
+        ))
+    };
+    if name.is_empty()
+        || name.len() > 120
+        || name == "."
+        || name == ".."
+        || name == "<undefined>"
+        || name.starts_with('.')
+        || name
+            .chars()
+            .any(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-' && c != '.' && c != '+')
+        || name.ends_with(".mat")
+        || name.ends_with(".csv")
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 pub fn validate_parameter_overrides(parameters: &[(String, String)]) -> Result<(), BackendError> {
+    validate_numeric_overrides(parameters, "parameter")
+}
+
+/// Validate `name=value` pairs sent to OMC as `-override`.
+///
+/// `kind` names the caller's concept in diagnostics: `parameter` for `--parameters`,
+/// `start value` for `--initial`. Both end up in the same `-override` list, so a name
+/// may appear once across the two.
+pub fn validate_numeric_overrides(
+    overrides: &[(String, String)],
+    kind: &str,
+) -> Result<(), BackendError> {
     let mut seen = std::collections::HashSet::new();
-    for (name, value) in parameters {
+    for (name, value) in overrides {
         validate_class(name).map_err(|_| {
-            BackendError::InvalidInput(format!("invalid Modelica parameter name: {name}"))
+            BackendError::InvalidInput(format!("invalid Modelica {kind} name: {name}"))
         })?;
         let number = value.parse::<f64>().map_err(|_| {
-            BackendError::InvalidInput(format!(
-                "parameter `{name}` must have a finite numeric value"
-            ))
+            BackendError::InvalidInput(format!("{kind} `{name}` must have a finite numeric value"))
         })?;
         if !number.is_finite() {
             return Err(BackendError::InvalidInput(format!(
-                "parameter `{name}` must have a finite numeric value"
+                "{kind} `{name}` must have a finite numeric value"
             )));
         }
         if !seen.insert(name) {
             return Err(BackendError::InvalidInput(format!(
-                "parameter override repeated: {name}"
+                "{kind} override repeated: {name}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Reject a name that is both a parameter override and a start value.
+///
+/// OMC's `-override` is a single list; two entries for one name would silently keep
+/// the last, which is exactly the Dymola session-state ambiguity this mapping exists
+/// to remove.
+pub fn reject_duplicate_overrides(
+    parameters: &[(String, String)],
+    initial: &[(String, String)],
+) -> Result<(), BackendError> {
+    for (name, _) in initial {
+        if parameters.iter().any(|(parameter, _)| parameter == name) {
+            return Err(BackendError::InvalidInput(format!(
+                "`{name}` is set both as a parameter and as a start value; keep one"
             )));
         }
     }
@@ -1421,10 +1517,100 @@ mod tests {
             tolerance,
             method,
             result: None,
+            result_file: None,
             libraries: &[],
             package_roots: &[],
             parameters: &[],
+            initial: &[],
         }
+    }
+
+    #[test]
+    fn result_file_names_are_a_single_safe_segment() {
+        for valid in ["run1", "BouncingBall", "case-01", "v1.2", "a+b"] {
+            assert!(
+                validate_result_file_name(valid).is_ok(),
+                "{valid:?} must be accepted"
+            );
+        }
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "<undefined>",
+            "../run1",
+            "dir/run1",
+            "dir\\run1",
+            ".hidden",
+            "run1.mat",
+            "run1.csv",
+            "run 1",
+            "run;1",
+            "a\"b",
+            &"x".repeat(121),
+        ] {
+            assert!(
+                validate_result_file_name(invalid).is_err(),
+                "{invalid:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn result_file_name_replaces_the_prefix_res_name_and_keeps_the_directory() {
+        let dir = Path::new("out dir");
+        let prefix = dir.join("Ball");
+        assert_eq!(
+            result_file_path(&prefix, None, "mat"),
+            "Ball_res.mat",
+            "the default name stays <prefix>_res"
+        );
+        assert_eq!(result_file_path(&prefix, None, "csv"), "Ball_res.csv");
+        assert_eq!(result_file_path(&prefix, Some("run1"), "mat"), "run1.mat");
+        assert_eq!(result_file_path(&prefix, Some("run1"), "csv"), "run1.csv");
+        assert_eq!(
+            prefix.with_file_name(result_file_path(&prefix, Some("run1"), "mat")),
+            dir.join("run1.mat")
+        );
+    }
+
+    #[test]
+    fn initial_values_are_numeric_unique_and_do_not_repeat_a_parameter() {
+        assert!(
+            validate_numeric_overrides(&[("height".into(), "1.5".into())], "start value").is_ok()
+        );
+        assert!(
+            validate_numeric_overrides(&[("Demo.x.start".into(), "-2".into())], "start value")
+                .is_ok()
+        );
+        let text = validate_numeric_overrides(&[("x".into(), "NaN".into())], "start value")
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("start value `x`"), "{text}");
+        let name = validate_numeric_overrides(&[("x;print(1)".into(), "2".into())], "start value")
+            .unwrap_err()
+            .to_string();
+        assert!(name.contains("invalid Modelica start value name"), "{name}");
+        let repeated = validate_numeric_overrides(
+            &[("x".into(), "1".into()), ("x".into(), "2".into())],
+            "start value",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            repeated.contains("start value override repeated: x"),
+            "{repeated}"
+        );
+        let parameters = [("restitution".to_owned(), "0.6".to_owned())];
+        let initial = [("restitution".to_owned(), "0.5".to_owned())];
+        let both = reject_duplicate_overrides(&parameters, &initial)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            both.contains("both as a parameter and as a start value"),
+            "{both}"
+        );
+        assert!(reject_duplicate_overrides(&parameters, &[("height".into(), "2".into())]).is_ok());
     }
 
     #[test]

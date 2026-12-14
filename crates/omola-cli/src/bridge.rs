@@ -22,15 +22,15 @@ const MAPPINGS: &[Mapping] = &[
     Mapping {
         dymola_function: "simulateModel",
         status: "partial",
-        omola_equivalent: Some("omola simulate --model FILE.mo --class Modelica.Class [--start-time] [--stop-time] [--number-of-intervals | --output-interval] [--tolerance] [--method] [--parameters] [--result-format]"),
-        limitation: "Maps the model file, class, startTime, stopTime, numberOfIntervals, outputInterval, tolerance, __Dymola_Algorithm, parameter overrides, resultFormat and variableFilter. Dymola session state (start values carried over from a previous translateModel) and the exact Dymola result-file naming are not mapped.",
+        omola_equivalent: Some("omola simulate --model FILE.mo --class Modelica.Class [--start-time] [--stop-time] [--number-of-intervals | --output-interval] [--tolerance] [--method] [--parameters] [--initial] [--result-format] [--variable-filter] [--result-file] [--output]"),
+        limitation: "Maps the model file, class, startTime, stopTime, numberOfIntervals, outputInterval, tolerance, __Dymola_Algorithm, parameter overrides, initialNames/initialValues (applied as OMC -override in this run), resultFormat, variableFilter and resultFile (the file name only; the directory comes from --output). Values changed inside the Dymola session, such as x.start = 2 after translateModel, must be passed explicitly as initialNames/initialValues; the session itself is not reproduced.",
         evidence_fixtures: &["bouncing-ball-simulate", "msl-first-order-blocks"],
     },
     Mapping {
         dymola_function: "translateModel",
         status: "partial",
         omola_equivalent: Some("omola translate --model FILE.mo --class Modelica.Class --output DIRECTORY"),
-        limitation: "Runs OMC buildModel and reports the generated executable and init file. Dymola's in-memory translated state and the ability to change start values afterwards without re-translating are not mapped.",
+        limitation: "Runs OMC buildModel and reports the generated executable and init file. translateModel keeps no start values: each buildModel is a separate OMC process, so a later x.start = ... change must be passed to Dymola.simulateModel explicitly through initialNames/initialValues (omola simulate --initial). Dymola's in-memory translated state and changing start values afterwards without re-translating are not mapped.",
         evidence_fixtures: &["bouncing-ball-translate"],
     },
     Mapping {
@@ -62,6 +62,7 @@ const SIMULATE_OPTIONS: &[&str] = &[
     "--parameters",
     "--result-format",
     "--variable-filter",
+    "--result-file",
     "--output",
 ];
 
@@ -72,27 +73,87 @@ const TRANSLATE_OPTIONS: &[&str] = &["--model", "--class", "--output"];
 const UNMAPPED_SIMULATE_OPTIONS: &[(&str, &str, &str)] = &[
     ("--problem", "problem", "a second model argument"),
     (
-        "--initial-names",
-        "initialNames",
-        "start values carried over from translateModel",
-    ),
-    (
-        "--initial-values",
-        "initialValues",
-        "start values carried over from translateModel",
-    ),
-    (
         "--simulator",
         "simulator",
         "choosing the simulator executable",
     ),
-    (
-        "--result-file",
-        "resultFile",
-        "the exact Dymola result-file name",
-    ),
     ("--log-level", "logLevel", "Dymola log-level control"),
 ];
+
+/// Dymola `initialNames` / `initialValues`, which name start values to apply in this run.
+const INITIAL_OPTIONS: &[&str] = &["--initial-names", "--initial-values"];
+
+/// Turn Dymola `initialNames={"x","y"}` and `initialValues={1,2}` into `--initial x=1,y=2`.
+///
+/// Dymola accepts both arguments together and they must have the same length; either
+/// one alone is a script error, so it is reported instead of being ignored.
+fn initial_overrides(values: &HashMap<String, String>) -> Result<Option<String>, BackendError> {
+    let names = values
+        .get("--initial-names")
+        .map(|names| comma_list(names))
+        .transpose()?;
+    let numbers = values
+        .get("--initial-values")
+        .map(|numbers| comma_list(numbers))
+        .transpose()?;
+    match (names, numbers) {
+        (None, None) => Ok(None),
+        (Some(names), Some(numbers)) => {
+            if names.len() != numbers.len() {
+                return Err(BackendError::InvalidInput(format!(
+                    "initialNames has {} names but initialValues has {} values",
+                    names.len(),
+                    numbers.len()
+                )));
+            }
+            if names.is_empty() {
+                return Err(BackendError::InvalidInput(
+                    "initialNames and initialValues must not be empty".into(),
+                ));
+            }
+            let pairs = names
+                .iter()
+                .zip(&numbers)
+                .map(|(name, number)| format!("{name}={number}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            Ok(Some(pairs))
+        }
+        (Some(_), None) => Err(BackendError::InvalidInput(
+            "initialNames requires initialValues in the same call".into(),
+        )),
+        (None, Some(_)) => Err(BackendError::InvalidInput(
+            "initialValues requires initialNames in the same call".into(),
+        )),
+    }
+}
+
+/// Split a Dymola list argument, accepting `{a,b}`, `(a,b)`, or a bare `a,b`.
+///
+/// An empty item such as `{a,,b}` is rejected: dropping it would shift the values
+/// onto the wrong names instead of reporting the bad list.
+fn comma_list(value: &str) -> Result<Vec<String>, BackendError> {
+    let trimmed = value
+        .trim()
+        .trim_start_matches(['{', '(', '['])
+        .trim_end_matches(['}', ')', ']']);
+    if trimmed.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    trimmed
+        .split(',')
+        .map(|item| {
+            let item = item.trim().trim_matches('"').trim_matches('\'').trim();
+            if item.is_empty() {
+                Err(BackendError::InvalidInput(format!(
+                    "Dymola list argument {value:?} has an empty item"
+                )))
+            } else {
+                Ok(item.to_owned())
+            }
+        })
+        .collect()
+}
 
 pub fn run(args: &[String]) -> Result<String, BackendError> {
     let Some(subcommand) = args.first().map(String::as_str) else {
@@ -167,9 +228,14 @@ fn call(args: &[String]) -> Result<String, BackendError> {
                     )));
                 }
             }
-            let output = super::simulate(&forwarded(&values, SIMULATE_OPTIONS))?;
+            let mut arguments = forwarded(&values, SIMULATE_OPTIONS);
+            if let Some(initial) = initial_overrides(&values)? {
+                arguments.push("--initial".to_owned());
+                arguments.push(initial);
+            }
+            let output = super::simulate(&arguments)?;
             Ok(format!(
-                "Partial mapping of Dymola.simulateModel through Omola simulate. Model file, class, startTime, stopTime, numberOfIntervals/outputInterval, tolerance, __Dymola_Algorithm, parameter overrides, resultFormat and variableFilter are mapped; Dymola session state and the exact result-file name are not. This is not a Dymola implementation.\n{output}"
+                "Partial mapping of Dymola.simulateModel through Omola simulate. Model file, class, startTime, stopTime, numberOfIntervals/outputInterval, tolerance, __Dymola_Algorithm, parameter overrides, initialNames/initialValues, resultFormat, variableFilter and resultFile are mapped; the translateModel session itself is not. This is not a Dymola implementation.\n{output}"
             ))
         }
         "translateModel" | "Dymola.translateModel" => {
@@ -230,6 +296,9 @@ fn known_options() -> Vec<&'static str> {
     for (option, _, _) in UNMAPPED_SIMULATE_OPTIONS {
         options.push(option);
     }
+    for option in INITIAL_OPTIONS {
+        options.push(option);
+    }
     options
 }
 
@@ -259,7 +328,7 @@ fn parse_options(args: &[String]) -> Result<HashMap<String, String>, BackendErro
 
 fn usage() -> BackendError {
     BackendError::InvalidInput(
-        "usage: bridge inventory [--format json|markdown] | bridge call --function Dymola.function [--model FILE.mo --class Modelica.Class] [--start-time S] [--stop-time S] [--number-of-intervals N | --output-interval S] [--tolerance T] [--method ALGORITHM] [--parameters name=value,...] [--result-format mat|csv] [--variable-filter REGEX] [--output PREFIX|DIRECTORY]".into(),
+        "usage: bridge inventory [--format json|markdown] | bridge call --function Dymola.function [--model FILE.mo --class Modelica.Class] [--start-time S] [--stop-time S] [--number-of-intervals N | --output-interval S] [--tolerance T] [--method ALGORITHM] [--parameters name=value,...] [--result-format mat|csv] [--variable-filter REGEX] [--result-file NAME] [--initial-names a,b --initial-values 1,2] [--output PREFIX|DIRECTORY]".into(),
     )
 }
 
@@ -291,16 +360,110 @@ mod tests {
     }
 
     #[test]
-    fn session_parameters_that_cannot_be_mapped_are_named() {
-        let error = call(&[
+    fn inventory_lists_the_result_file_and_initial_value_mappings() {
+        let report = inventory(&["--format".into(), "json".into()]).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&report).unwrap();
+        let functions = json["functions"].as_array().unwrap();
+        let simulate = functions
+            .iter()
+            .find(|entry| entry["dymola_function"] == "simulateModel")
+            .unwrap();
+        let limitation = simulate["limitation"].as_str().unwrap();
+        assert!(!limitation.contains("exact result-file"));
+        assert!(!limitation.contains("start values carried over"));
+        assert!(limitation.contains("resultFile"));
+        assert!(limitation.contains("initialNames"));
+        assert!(simulate["omola_equivalent"]
+            .as_str()
+            .unwrap()
+            .contains("--result-file"));
+        assert!(!report.contains("exact result-file name"));
+        assert!(!report.contains("start values carried over"));
+        // translateModel keeps no start values, and says how to pass them instead.
+        let translate = functions
+            .iter()
+            .find(|entry| entry["dymola_function"] == "translateModel")
+            .unwrap();
+        let limitation = translate["limitation"].as_str().unwrap();
+        assert!(limitation.contains("keeps no start values"));
+        assert!(limitation.contains("initialNames/initialValues"));
+    }
+
+    #[test]
+    fn initial_names_and_values_must_be_paired_and_the_same_length() {
+        let only_names = call(&[
             "--function".into(),
             "Dymola.simulateModel".into(),
             "--initial-names".into(),
             "x".into(),
         ])
         .unwrap_err();
-        assert!(error.to_string().contains("parameter `initialNames`"));
-        assert!(error.to_string().contains("translateModel"));
+        assert!(only_names
+            .to_string()
+            .contains("initialNames requires initialValues"));
+        let only_values = call(&[
+            "--function".into(),
+            "Dymola.simulateModel".into(),
+            "--initial-values".into(),
+            "1".into(),
+        ])
+        .unwrap_err();
+        assert!(only_values
+            .to_string()
+            .contains("initialValues requires initialNames"));
+        let mismatch = call(&[
+            "--function".into(),
+            "Dymola.simulateModel".into(),
+            "--initial-names".into(),
+            "a,b".into(),
+            "--initial-values".into(),
+            "1".into(),
+        ])
+        .unwrap_err();
+        assert!(mismatch
+            .to_string()
+            .contains("2 names but initialValues has 1"));
+        let empty_item = call(&[
+            "--function".into(),
+            "Dymola.simulateModel".into(),
+            "--initial-names".into(),
+            "a,,b".into(),
+            "--initial-values".into(),
+            "1,2,3".into(),
+        ])
+        .unwrap_err();
+        assert!(empty_item.to_string().contains("empty item"));
+        let empty = call(&[
+            "--function".into(),
+            "Dymola.simulateModel".into(),
+            "--initial-names".into(),
+            "{}".into(),
+            "--initial-values".into(),
+            "{}".into(),
+        ])
+        .unwrap_err();
+        assert!(empty.to_string().contains("must not be empty"));
+    }
+
+    #[test]
+    fn initial_names_and_values_become_cli_overrides() {
+        let mut values = HashMap::new();
+        values.insert(
+            "--initial-names".to_owned(),
+            "{\"height\",\"velocity\"}".to_owned(),
+        );
+        values.insert("--initial-values".to_owned(), "{1.5,3}".to_owned());
+        assert_eq!(
+            initial_overrides(&values).unwrap().as_deref(),
+            Some("height=1.5,velocity=3")
+        );
+        let mut values = HashMap::new();
+        values.insert("--initial-names".to_owned(), "[a, b.start]".to_owned());
+        values.insert("--initial-values".to_owned(), "(1, 2)".to_owned());
+        assert_eq!(
+            initial_overrides(&values).unwrap().as_deref(),
+            Some("a=1,b.start=2")
+        );
     }
 
     #[test]
@@ -325,6 +488,7 @@ mod tests {
 
     #[test]
     fn forwarded_arguments_follow_the_declared_order() {
+        // --result-file and --initial are forwarded to `omola simulate` like the others.
         let mut values = HashMap::new();
         values.insert("--stop-time".to_owned(), "2".to_owned());
         values.insert("--class".to_owned(), "M".to_owned());
