@@ -722,11 +722,17 @@ impl Omc {
         let mut script = String::from("clearMessages();\n");
         script.push_str(&load_libraries_script(libraries)?);
         script.push_str(&user_sources_script(&sources));
+        // The source loader echoes `false` for its bookkeeping assignments, so success is
+        // read from an explicit marker: checkModel returns an empty string on failure.
         script.push_str(&format!(
-            "result := checkModel({class}); print(result); print(getErrorString());\n"
+            "omolaCheck := checkModel({class});\nprint(omolaCheck + \"\\n\");\nif omolaCheck == \"\" then print(\"OMOLA_CHECK_FAILED\\n\" + getErrorString()); else print(\"OMOLA_CHECK_OK\\n\"); end if;\n"
         ));
         let result = self.run_script(&script)?;
-        if contains_false(&result.output) {
+        if !result
+            .output
+            .lines()
+            .any(|line| line.trim() == "OMOLA_CHECK_OK")
+        {
             return Err(BackendError::CompilerDiagnostic {
                 version: result.omc_version,
                 output: result.output,
