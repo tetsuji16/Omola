@@ -694,6 +694,53 @@ impl Omc {
         parse_translation(result, directory)
     }
 
+    /// Translate `class` after loading every file in `sources` and the pinned `libraries`.
+    pub fn translate_with_sources(
+        &self,
+        sources: &[PathBuf],
+        libraries: &[(String, String)],
+        class: &str,
+        directory: &Path,
+    ) -> Result<Translation, BackendError> {
+        let script = translate_sources_script(sources, libraries, class, directory)?;
+        let result = self.run_query_script(&script)?;
+        parse_translation(result, directory)
+    }
+
+    /// `checkModel(class)` after loading every file in `sources` and the pinned `libraries`.
+    pub fn check_with_sources(
+        &self,
+        sources: &[PathBuf],
+        libraries: &[(String, String)],
+        class: &str,
+    ) -> Result<CommandResult, BackendError> {
+        validate_class(class)?;
+        let sources = sources
+            .iter()
+            .map(|path| readable_model(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut script = String::from("clearMessages();\n");
+        script.push_str(&load_libraries_script(libraries)?);
+        script.push_str(&user_sources_script(&sources));
+        // The source loader echoes `false` for its bookkeeping assignments, so success is
+        // read from an explicit marker: checkModel returns an empty string on failure.
+        script.push_str(&format!(
+            "omolaCheck := checkModel({class});\nprint(omolaCheck + \"\\n\");\nif omolaCheck == \"\" then print(\"OMOLA_CHECK_FAILED\\n\" + getErrorString()); else print(\"OMOLA_CHECK_OK\\n\"); end if;\n"
+        ));
+        let result = self.run_script(&script)?;
+        if !result
+            .output
+            .lines()
+            .any(|line| line.trim() == "OMOLA_CHECK_OK")
+        {
+            return Err(BackendError::CompilerDiagnostic {
+                version: result.omc_version,
+                output: result.output,
+            });
+        }
+        Ok(result)
+    }
+
     pub fn run_script(&self, script: &str) -> Result<CommandResult, BackendError> {
         self.run_script_in_temp(script).map(|(result, _, _)| result)
     }
@@ -1109,13 +1156,30 @@ pub fn translate_script(
     class: &str,
     directory: &Path,
 ) -> Result<String, BackendError> {
+    translate_sources_script(&[source.to_path_buf()], &[], class, directory)
+}
+
+/// [`translate_script`] for several user files plus pinned libraries.
+///
+/// Every file is loaded (in dependency order, as for simulation) before `class` is built,
+/// so a script that opened a package and a model using it can translate either.
+pub fn translate_sources_script(
+    sources: &[PathBuf],
+    libraries: &[(String, String)],
+    class: &str,
+    directory: &Path,
+) -> Result<String, BackendError> {
     validate_class(class)?;
-    let source = readable_model(source)?;
+    let sources = sources
+        .iter()
+        .map(|path| readable_model(path))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut script = format!(
         "clearMessages();\ncd(\"{}\");\n",
         modelica_string(&directory.to_string_lossy())
     );
-    script.push_str(&user_sources_script(&[source]));
+    script.push_str(&load_libraries_script(libraries)?);
+    script.push_str(&user_sources_script(&sources));
     script.push_str(&format!(
         "omolaTranslate := buildModel({class});\nprint(\"OMOLA_TRANSLATE_EXECUTABLE:\" + omolaTranslate[1] + \"\\n\");\nprint(\"OMOLA_TRANSLATE_INIT:\" + omolaTranslate[2] + \"\\n\");\nif omolaTranslate[1] == \"\" then print(\"OMOLA_TRANSLATE_ERRORS\\n\" + getErrorString()); end if;\n"
     ));

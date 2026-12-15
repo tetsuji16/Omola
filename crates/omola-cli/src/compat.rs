@@ -33,6 +33,8 @@ struct Fixture {
     skip_reason: Option<String>,
     stop_time: Option<f64>,
     comparison: Option<Comparison>,
+    /// `run-script` fixtures: the Dymola `.mos` script, relative to the manifest.
+    script: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -167,6 +169,12 @@ pub fn run(args: &[String]) -> Result<(String, bool), BackendError> {
                 }
                 Some("translate") => translate_fixture(omc, &source, class)
                     .map(|(command, temp)| (command, Some(temp))),
+                Some("run-script") => run_script_fixture(
+                    omc,
+                    &source,
+                    &manifest_dir.join(fixture.script.as_deref().unwrap_or_default()),
+                )
+                .map(|(command, temp)| (command, Some(temp))),
                 _ => unreachable!("operation validated"),
             };
             result.omc_version = omc_version.clone();
@@ -369,11 +377,22 @@ fn validate_manifest(manifest: &Manifest, path: &Path) -> Result<(), BackendErro
             }
             if !matches!(
                 fixture.operation.as_deref(),
-                Some("check" | "simulate" | "translate")
+                Some("check" | "simulate" | "translate" | "run-script")
             ) {
                 return Err(invalid(
                     &field("operation"),
-                    "must be check, simulate or translate",
+                    "must be check, simulate, translate or run-script",
+                ));
+            }
+            if (fixture.operation.as_deref() == Some("run-script"))
+                != fixture
+                    .script
+                    .as_deref()
+                    .is_some_and(|script| !script.trim().is_empty())
+            {
+                return Err(invalid(
+                    &field("script"),
+                    "is required for run-script fixtures and only allowed there",
                 ));
             }
             if fixture.operation.as_deref() == Some("simulate")
@@ -506,6 +525,57 @@ fn simulate_fixture(
         Some(&temp.directory.join("result")),
     )?;
     Ok((result, temp))
+}
+
+/// Run a Dymola `.mos` script with `omola run-script` semantics in a fresh directory that
+/// holds a copy of the fixture model, so the script opens it by file name and every file
+/// it writes stays in the temporary directory. Passes when every command returns true.
+fn run_script_fixture(
+    omc: &Omc,
+    source: &Path,
+    script: &Path,
+) -> Result<(CommandResult, TempResult), BackendError> {
+    let temp = temp_result()?;
+    let file_name = source
+        .file_name()
+        .ok_or_else(|| BackendError::InvalidInput("fixture model has no file name".into()))?;
+    fs::copy(source, temp.directory.join(file_name))?;
+    let text = fs::read_to_string(script).map_err(|error| {
+        BackendError::InvalidInput(format!(
+            "could not read fixture script {}: {error}",
+            script.display()
+        ))
+    })?;
+    let label = script.display().to_string();
+    let statements = crate::script::parse(&label, &text)?;
+    let mut session = crate::script::Session::new(temp.directory.clone());
+    let mut backend = || Ok(omc.clone());
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let succeeded = crate::script::run_statements(
+        &label,
+        &statements,
+        &mut session,
+        &mut backend,
+        &mut out,
+        &mut err,
+    )?;
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(&err)
+    );
+    if !succeeded {
+        return Err(BackendError::InvalidInput(output));
+    }
+    Ok((
+        CommandResult {
+            omc_version: omc.version()?,
+            output,
+            result_file: session.last_result,
+        },
+        temp,
+    ))
 }
 
 struct TempResult {

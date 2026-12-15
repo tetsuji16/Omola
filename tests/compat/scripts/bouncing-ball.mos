@@ -1,0 +1,12 @@
+// Omola run-script fixture (original, MIT). Runs in a temporary directory that holds a
+// copy of examples/BouncingBall.mo, and uses every command run-script supports.
+cd(".");
+openModel("BouncingBall.mo", changeDirectory=false);
+checkModel("BouncingBall");
+/* Translate first, as Dymola scripts usually do, then simulate with a modifier,
+   a start value and a named result file. */
+translateModel("BouncingBall");
+simulateModel("BouncingBall(restitution=0.6)", 0, 3, 300, 0, "Dassl", 1e-6, 0, "BouncingBall",
+  initialNames={"velocity"}, initialValues={0});
+simulateModel("BouncingBall", stopTime=1);
+exit();
