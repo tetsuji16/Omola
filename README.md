@@ -4,6 +4,8 @@
 
 The first slice delegates Modelica parsing, checking, translation, and solving to an installed `omc`. Omola is intended to build on the upstream OMEdit C++/Qt application and add Omola project workflows to its existing modeling UI; a native OMEdit source build and in-application project integration are in progress. Until those changes are built and tested, the existing `omola project open` command remains only an external launcher. Omola's backend behavior remains limited by the selected OMC version, its library support, and external tools used by each model.
 
+**[Website and user guide (日本語)](https://o-server.main.jp/omola/)** · [Download](https://github.com/tetsuji16/Omola/releases/latest) · [Report a bug](https://github.com/tetsuji16/Omola/issues)
+
 ## Quick start: install OpenModelica, the Modelica Standard Library and Omola
 
 One command per platform installs the OpenModelica compiler (`omc`) from its official sources, the Modelica Standard Library 4.1.0, builds Omola, and runs a smoke simulation ([details and options](docs/install.md)):
@@ -265,3 +267,9 @@ This project uses MIT for original Rust code. OpenModelica is a separate depende
 - [Dassault Systèmes Dymola product description](https://www.3ds.com/products/catia/dymola)
 - [Dymola latest release notes](https://www.3ds.com/products/catia/dymola/latest-release/)
 - [Dymola program terms](https://www.3ds.com/terms/ost/licensed-programs/)
+
+## More from the author / 作者のほかの公開物
+
+The author's other free tools and open-source software are collected at [御サーバー (o-server.main.jp)](https://o-server.main.jp/), including [Markda](https://o-server.main.jp/markda/) (a source-preserving Markdown editor for VS Code), [simpylink](https://o-server.main.jp/simpylink/) (a block-diagram simulator that generates Python), [avese](https://o-server.main.jp/avese/) (3D data plots), and [microProject](https://o-server.main.jp/micro-project/) (a Gantt-chart project planner).
+
+作者が無料で公開しているツールとオープンソースソフトは [御サーバー](https://o-server.main.jp/) にまとめています。
