@@ -259,6 +259,14 @@ impl Omc {
         })
     }
 
+    /// Use `executable` as the compiler, without the discovery that [`Omc::discover`] does.
+    pub fn with_executable(executable: PathBuf) -> Self {
+        Self {
+            executable,
+            cancel: None,
+        }
+    }
+
     pub fn executable(&self) -> &Path {
         &self.executable
     }

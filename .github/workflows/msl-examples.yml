@@ -1,0 +1,47 @@
+name: MSL examples
+
+# Checks and simulates every Modelica Standard Library 4.1.0 example with OMC and
+# publishes the counts. It takes too long for every pull request, so it runs weekly and
+# on demand.
+on:
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: Regular expression for the classes to run (empty runs all)
+        required: false
+        default: ""
+  schedule:
+    - cron: "0 18 * * 0"
+
+permissions:
+  contents: read
+
+jobs:
+  msl-examples:
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build OpenModelica development image
+        run: docker build -f .devcontainer/Dockerfile -t omola-dev .
+      - name: Check and simulate the MSL examples
+        env:
+          FILTER: ${{ github.event.inputs.filter }}
+        run: |
+          mkdir -p target/msl-examples
+          set -o pipefail
+          docker run --rm -e FILTER -v "$PWD:/workspaces/Omola" -w /workspaces/Omola omola-dev sh -lc '
+            omc tests/compat/install-msl.mos &&
+            cargo build -q -p omola &&
+            if [ -n "$FILTER" ]; then set -- --filter "$FILTER"; else set --; fi &&
+            target/debug/omola compat msl-examples "$@" --jobs 4 --timeout 120 --budget-minutes 280 --format markdown --output-dir target/msl-examples
+          ' 2>&1 | tee target/msl-examples/run.log
+      - name: Summary
+        if: always()
+        run: cat target/msl-examples/msl-examples.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: msl-examples
+          path: target/msl-examples
+          if-no-files-found: ignore

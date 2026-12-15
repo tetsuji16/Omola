@@ -12,4 +12,5 @@ sha2 = "0.10"
 toml = "0.8"
 quick-xml = "0.38"
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
+regex = { version = "1", default-features = false, features = ["std", "unicode-perl"] }
 

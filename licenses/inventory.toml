@@ -2682,3 +2682,27 @@ name = "wayland-protocols-misc"
 version = "0.3.12"
 license = "MIT"
 source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[cargo_packages]]
+name = "aho-corasick"
+version = "1.1.5"
+license = "Unlicense OR MIT"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[cargo_packages]]
+name = "regex"
+version = "1.13.2"
+license = "MIT OR Apache-2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[cargo_packages]]
+name = "regex-automata"
+version = "0.4.19"
+license = "MIT OR Apache-2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[cargo_packages]]
+name = "regex-syntax"
+version = "0.8.12"
+license = "MIT OR Apache-2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
