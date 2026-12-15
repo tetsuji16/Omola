@@ -70,10 +70,17 @@ const MAPPINGS: &[Mapping] = &[
     },
     Mapping {
         dymola_function: "plot",
-        status: "unsupported",
-        omola_equivalent: None,
-        limitation: "No scriptable plotting or plot export capability is implemented; the GUI plots interactively but is not driven by scripts.",
-        evidence_fixtures: &[],
+        status: "partial",
+        omola_equivalent: Some("plot(y) inside omola run-script; omola results plot FILE.mat|FILE.csv --variables x,y --output FILE.svg"),
+        limitation: "Plots the y variables of the last simulation result against time. Only the y argument is mapped; legends, colors, patterns, markers, thicknesses, subplots, plotInAll and x-axis selection are not. There is no interactive plot window: the plot is drawn when exportPlotAsImage is called.",
+        evidence_fixtures: &["bouncing-ball-run-script"],
+    },
+    Mapping {
+        dymola_function: "exportPlotAsImage",
+        status: "partial",
+        omola_equivalent: Some("exportPlotAsImage(fileName) inside omola run-script; omola results plot ... --output FILE.svg"),
+        limitation: "Writes the current plot as a 640x400 SVG, replacing an existing file. Only fileName and id=-1 are mapped; PNG and other formats, includeInfo, includeVariables and onlyActiveSubwindow are not.",
+        evidence_fixtures: &["bouncing-ball-run-script"],
     },
     Mapping {
         dymola_function: "getLastError",
@@ -114,6 +121,9 @@ const UNMAPPED_SIMULATE_OPTIONS: &[(&str, &str, &str)] = &[
     ),
     ("--log-level", "logLevel", "Dymola log-level control"),
 ];
+
+/// Options of `Dymola.plot` / `Dymola.exportPlotAsImage`, which draw a result file to SVG.
+const PLOT_OPTIONS: &[&str] = &["--result", "--y", "--output", "--width", "--height"];
 
 /// Dymola `initialNames` / `initialValues`, which name start values to apply in this run.
 const INITIAL_OPTIONS: &[&str] = &["--initial-names", "--initial-values"];
@@ -286,10 +296,42 @@ fn call(args: &[String]) -> Result<String, BackendError> {
                 "Partial mapping of Dymola.translateModel through Omola translate. Only the generated code is reported; Dymola's in-memory translated state and start-value changes after translation are not mapped. This is not a Dymola implementation.\n{output}"
             ))
         }
-        "plot" | "Dymola.plot" => unsupported(
-            "plot",
-            "interactive plotting and plot export are unavailable",
-        ),
+        "plot" | "Dymola.plot" | "exportPlotAsImage" | "Dymola.exportPlotAsImage" => {
+            for option in values.keys() {
+                if option != "--function" && !PLOT_OPTIONS.contains(&option.as_str()) {
+                    return Err(BackendError::InvalidInput(format!(
+                        "unsupported Dymola plot option `{option}`: Omola maps --result, --y, --output, --width and --height only"
+                    )));
+                }
+            }
+            let (Some(result), Some(y), Some(output)) = (
+                values.get("--result"),
+                values.get("--y"),
+                values.get("--output"),
+            ) else {
+                return Err(BackendError::InvalidInput(
+                    "Dymola.plot and Dymola.exportPlotAsImage need --result FILE.mat|FILE.csv, --y x,y and --output FILE.svg: Omola has no plot window or session, so the result file is named explicitly".into(),
+                ));
+            };
+            let mut arguments = vec![
+                "plot".to_owned(),
+                result.clone(),
+                "--variables".to_owned(),
+                y.clone(),
+                "--output".to_owned(),
+                output.clone(),
+            ];
+            for option in ["--width", "--height"] {
+                if let Some(value) = values.get(option) {
+                    arguments.push(option.to_owned());
+                    arguments.push(value.clone());
+                }
+            }
+            let output = super::results::run(&arguments)?;
+            Ok(format!(
+                "Partial mapping of Dymola.plot/exportPlotAsImage through Omola results plot. The y variables are drawn against time into an SVG; plot styling arguments and PNG export are not mapped. This is not a Dymola implementation.\n{output}"
+            ))
+        }
         "getLastError" | "Dymola.getLastError" => unsupported(
             "getLastError",
             "persistent Dymola session state is unavailable; inspect the diagnostics from the failed Omola operation",
@@ -334,6 +376,11 @@ fn known_options() -> Vec<&'static str> {
     for option in INITIAL_OPTIONS {
         options.push(option);
     }
+    for option in PLOT_OPTIONS {
+        if !options.contains(option) {
+            options.push(option);
+        }
+    }
     options
 }
 
@@ -363,7 +410,7 @@ fn parse_options(args: &[String]) -> Result<HashMap<String, String>, BackendErro
 
 fn usage() -> BackendError {
     BackendError::InvalidInput(
-        "usage: bridge inventory [--format json|markdown] | bridge call --function Dymola.function [--model FILE.mo --class Modelica.Class] [--start-time S] [--stop-time S] [--number-of-intervals N | --output-interval S] [--tolerance T] [--method ALGORITHM] [--parameters name=value,...] [--result-format mat|csv] [--variable-filter REGEX] [--result-file NAME] [--initial-names a,b --initial-values 1,2] [--output PREFIX|DIRECTORY]".into(),
+        "usage: bridge inventory [--format json|markdown] | bridge call --function Dymola.function [--model FILE.mo --class Modelica.Class] [--start-time S] [--stop-time S] [--number-of-intervals N | --output-interval S] [--tolerance T] [--method ALGORITHM] [--parameters name=value,...] [--result-format mat|csv] [--variable-filter REGEX] [--result-file NAME] [--initial-names a,b --initial-values 1,2] [--output PREFIX|DIRECTORY] | bridge call --function Dymola.plot|Dymola.exportPlotAsImage --result FILE.mat|FILE.csv --y x,y --output FILE.svg [--width PX] [--height PX]".into(),
     )
 }
 
@@ -399,18 +446,31 @@ mod tests {
     #[test]
     fn inventory_counts_and_limits_are_explicit() {
         let report = inventory(&["--format".into(), "json".into()]).unwrap();
-        assert!(report.contains("\"partial\": 7"));
-        assert!(report.contains("\"unsupported\": 2"));
+        assert!(report.contains("\"partial\": 9"));
+        assert!(report.contains("\"unsupported\": 1"));
         assert!(report.contains("Dymola parity"));
     }
 
     #[test]
     fn unsupported_function_names_the_missing_capability() {
-        let error = call(&["--function".into(), "plot".into()]).unwrap_err();
+        let error = call(&["--function".into(), "getLastError".into()]).unwrap_err();
         assert!(error
             .to_string()
-            .contains("Dymola scripting capability `plot`"));
-        assert!(error.to_string().contains("interactive plotting"));
+            .contains("Dymola scripting capability `getLastError`"));
+    }
+
+    #[test]
+    fn plot_needs_an_explicit_result_and_rejects_styling() {
+        let error = call(&["--function".into(), "Dymola.plot".into()]).unwrap_err();
+        assert!(error.to_string().contains("no plot window or session"));
+        let error = call(&[
+            "--function".into(),
+            "Dymola.plot".into(),
+            "--colors".into(),
+            "red".into(),
+        ])
+        .unwrap_err();
+        assert!(error.to_string().contains("unsupported bridge option"));
     }
 
     #[test]

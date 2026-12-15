@@ -8,6 +8,7 @@ use crate::text_editor::{draw_readonly_text_editor, draw_text_editor, lines_for_
 use crate::theme;
 use egui::{Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Vec2};
 use egui_material_icons::icons::*;
+pub use omola_core::plot::{format_tick, minor_step, nice_range, nice_step, ticks};
 
 /// Curve colours in plot order.
 pub const CURVE_COLORS: [Color32; 6] = [
@@ -1243,79 +1244,6 @@ fn data_bounds<'a>(curves: impl Iterator<Item = &'a Curve<'a>>) -> Option<(f64, 
         }
     }
     bounds
-}
-
-/// A "nice" step (1, 2, 2.5, 4, 5 x 10^k) not smaller than `raw`.
-pub fn nice_step(raw: f64) -> f64 {
-    if raw.is_nan() || raw <= 0.0 || !raw.is_finite() {
-        return 1.0;
-    }
-    let exp = raw.log10().floor();
-    let base = 10f64.powf(exp);
-    for m in [1.0, 2.0, 2.5, 4.0, 5.0, 10.0] {
-        if m * base >= raw * (1.0 - 1e-9) {
-            return m * base;
-        }
-    }
-    10.0 * base
-}
-
-/// Minor grid step for a major step: 1/5 of 1, 2.5 and 5 mantissas, 1/2 of 2 and 4.
-pub fn minor_step(major: f64) -> f64 {
-    let mantissa = major / 10f64.powf(major.log10().floor());
-    if (mantissa - 2.0).abs() < 1e-6 || (mantissa - 4.0).abs() < 1e-6 {
-        major / 2.0
-    } else {
-        major / 5.0
-    }
-}
-
-/// Expand `[lo, hi]` to multiples of a nice step chosen for about `intervals` intervals.
-pub fn nice_range(lo: f64, hi: f64, intervals: f32) -> (f64, f64, f64) {
-    let (lo, hi) = if hi > lo {
-        (lo, hi)
-    } else {
-        (lo - 1.0, lo + 1.0)
-    };
-    let step = nice_step((hi - lo) / intervals.max(1.0) as f64);
-    let a = (lo / step - 1e-9).floor() * step;
-    let b = (hi / step + 1e-9).ceil() * step;
-    (a, b, step)
-}
-
-fn ticks(lo: f64, hi: f64, step: f64) -> Vec<f64> {
-    if step.is_nan() || step <= 0.0 {
-        return Vec::new();
-    }
-    let first = (lo / step - 1e-9).ceil() as i64;
-    let last = (hi / step + 1e-9).floor() as i64;
-    if last - first > 2000 {
-        return Vec::new();
-    }
-    (first..=last).map(|k| k as f64 * step).collect()
-}
-
-/// Tick label with just enough decimals for the grid step (`0.0`, `2.5`, `-0.04`).
-pub fn format_tick(value: f64, step: f64) -> String {
-    let step = step.abs();
-    let mut decimals = 0usize;
-    while decimals < 8 {
-        let scaled = step * 10f64.powi(decimals as i32);
-        if (scaled - scaled.round()).abs() < 1e-6 * scaled.max(1.0) {
-            break;
-        }
-        decimals += 1;
-    }
-    // Integer steps still show one decimal on small axes (0.0, 2.0, 4.0).
-    if decimals == 0 && step < 10.0 {
-        decimals = 1;
-    }
-    let v = if value.abs() < step * 1e-9 {
-        0.0
-    } else {
-        value
-    };
-    format!("{v:.decimals$}")
 }
 
 fn empty_canvas(ui: &mut egui::Ui, message: &str) {

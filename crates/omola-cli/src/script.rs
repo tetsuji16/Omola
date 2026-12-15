@@ -530,6 +530,16 @@ const SIGNATURES: &[Signature] = &[
         named_only: &["initialNames", "initialValues"],
     },
     Signature {
+        name: "plot",
+        positional: &["y"],
+        named_only: &[],
+    },
+    Signature {
+        name: "exportPlotAsImage",
+        positional: &["fileName", "id"],
+        named_only: &[],
+    },
+    Signature {
         name: "exit",
         positional: &[],
         named_only: &[],
@@ -854,6 +864,8 @@ pub struct Session {
     pub opened: Vec<PathBuf>,
     /// The result file of the last successful `simulateModel`.
     pub last_result: Option<PathBuf>,
+    /// The result and variables of the last successful `plot`.
+    pub plot: Option<(PathBuf, Vec<String>)>,
 }
 
 impl Session {
@@ -862,6 +874,7 @@ impl Session {
             cwd,
             opened: Vec::new(),
             last_result: None,
+            plot: None,
         }
     }
 
@@ -1026,6 +1039,107 @@ fn execute(
                 return Ok(Outcome::Done(false, vec![message]));
             }
             Ok(simulate(session, &request, omc))
+        }
+        "plot" => {
+            let names = match bound.get("y") {
+                Some(Value::Array(items)) => items
+                    .iter()
+                    .map(|item| match item {
+                        Value::Str(name) => Ok(name.clone()),
+                        other => Err(format!("`y` must hold strings, not {}", other.kind())),
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(invalid)?,
+                Some(Value::Str(name)) => vec![name.clone()],
+                Some(other) => {
+                    return Err(Refusal::Invalid(format!(
+                        "`y` must be an array of variable names, not {}",
+                        other.kind()
+                    )))
+                }
+                None => Vec::new(),
+            };
+            if names.is_empty() {
+                return Err(Refusal::Invalid(
+                    "plot needs at least one variable name in y".into(),
+                ));
+            }
+            let Some(result) = session.last_result.clone() else {
+                return Ok(Outcome::Done(
+                    false,
+                    vec!["there is no simulation result to plot; run simulateModel first".into()],
+                ));
+            };
+            let read = match result.extension().and_then(|value| value.to_str()) {
+                Some("csv") => omola_core::mat::read_csv_trajectory_file(&result),
+                _ => omola_core::mat::read_trajectory_file(&result),
+            };
+            let trajectory = match read {
+                Ok(trajectory) => trajectory,
+                Err(error) => return Ok(Outcome::Done(false, vec![error.to_string()])),
+            };
+            let missing: Vec<String> = names
+                .iter()
+                .filter(|name| trajectory.series(name).is_none())
+                .map(|name| format!("`{name}`"))
+                .collect();
+            if !missing.is_empty() {
+                return Ok(Outcome::Done(
+                    false,
+                    vec![format!(
+                        "{} has no variable {}",
+                        result.display(),
+                        missing.join(", ")
+                    )],
+                ));
+            }
+            let message = format!("plotting {} from {}", names.join(", "), result.display());
+            session.plot = Some((result, names));
+            Ok(Outcome::Done(true, vec![message]))
+        }
+        "exportPlotAsImage" => {
+            let file = bound
+                .string("fileName")
+                .map_err(invalid)?
+                .ok_or_else(|| Refusal::Invalid("exportPlotAsImage needs a file name".into()))?
+                .to_owned();
+            if let Some(id) = bound.number("id").map_err(invalid)? {
+                if id != -1.0 {
+                    return Err(Refusal::Unsupported(
+                        "unsupported argument `id` of Dymola command `exportPlotAsImage`: only the current plot (id=-1) is exported".into(),
+                    ));
+                }
+            }
+            let path = session.resolve(&file);
+            if !path
+                .extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value.eq_ignore_ascii_case("svg"))
+            {
+                return Err(Refusal::Unsupported(format!(
+                    "unsupported image format for `exportPlotAsImage(\"{file}\")`: only .svg is written"
+                )));
+            }
+            // Like Dymola's plot window, the plot follows the newest simulation result.
+            let Some((plotted, names)) = session.plot.clone() else {
+                return Ok(Outcome::Done(
+                    false,
+                    vec!["there is no plot to export; call plot first".into()],
+                ));
+            };
+            Ok(
+                match crate::results::plot_to_svg(
+                    session.last_result.as_deref().unwrap_or(&plotted),
+                    &names,
+                    &path,
+                    omola_core::plot::DEFAULT_SIZE,
+                ) {
+                    Ok(_) => {
+                        Outcome::Done(true, vec![format!("exported plot to {}", path.display())])
+                    }
+                    Err(error) => Outcome::Done(false, vec![error.to_string()]),
+                },
+            )
         }
         other => Err(Refusal::Unsupported(format!(
             "unsupported Dymola command `{other}`"
@@ -1502,8 +1616,56 @@ exit()
                 "checkModel",
                 "translateModel",
                 "simulateModel",
+                "plot",
+                "exportPlotAsImage",
                 "exit"
             ]
         );
+    }
+
+    #[test]
+    fn plot_and_export_use_the_last_result() {
+        let dir = temp_dir("plot");
+        std::fs::write(dir.join("r.csv"), "time,x,y\n0,1,2\n1,0.5,1\n").unwrap();
+        let mut session = Session::new(dir.clone());
+
+        let (result, out, err) = run_text("plot({\"x\"});", &mut session);
+        assert!(!result.unwrap());
+        assert_eq!(out, "false\n");
+        assert!(err.contains("run simulateModel first"), "{err}");
+
+        session.last_result = Some(dir.join("r.csv"));
+        let (result, out, err) = run_text(
+            "plot({\"x\", \"y\"});\nexportPlotAsImage(\"plots/xy.svg\");",
+            &mut session,
+        );
+        assert!(result.unwrap(), "{err}");
+        assert_eq!(out, "true\ntrue\n");
+        let svg = std::fs::read_to_string(dir.join("plots/xy.svg")).unwrap();
+        assert_eq!(svg.matches("<polyline").count(), 2);
+
+        let (result, _, err) = run_text("plot({\"x\", \"nope\"});", &mut session);
+        assert!(!result.unwrap());
+        assert!(err.contains("has no variable `nope`"), "{err}");
+
+        for (script, text) in [
+            ("exportPlotAsImage(\"xy.png\");", "only .svg is written"),
+            ("exportPlotAsImage(\"xy.svg\", 2);", "only the current plot"),
+            (
+                "plot({\"x\"}, legends={\"a\"});",
+                "unsupported argument `legends`",
+            ),
+        ] {
+            let (result, _, err) = run_text(script, &mut session);
+            let message = match result {
+                Err(error) => error.to_string(),
+                Ok(passed) => {
+                    assert!(!passed, "{script}");
+                    err
+                }
+            };
+            assert!(message.contains(text), "{script}: {message}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
