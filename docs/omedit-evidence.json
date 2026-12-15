@@ -2,7 +2,7 @@
   "schema_version": 1,
   "hash_format": "utf-8-crlf-to-lf-v1",
   "manifest": "Omola Modelica 3.6 / MSL 4.1.0 bounded corpus",
-  "manifest_sha256": "29ebbf2aab8ebd14dbee983d28f15350deeeade21e355fad9e4c19018b1b380c",
+  "manifest_sha256": "0dc58205e26f78730556c1b2b2f51ad77fd8e0bb82931fc05d5ff1f138073a20",
   "environment": {
     "os": "Ubuntu 22.04 amd64 OpenModelica container baseline (not the current CI runner)",
     "omc_version": "1.27.1",
@@ -18,6 +18,14 @@
       "model_sha256": "cde4ea95978d555644967ccaacbde5903cd8cc553ff8fce3f165cb59a4d49522",
       "evidence_kind": "manual",
       "note": "OMEdit process launch was observed; visible project-open success and rendered editor content were not visually inspected."
+    },
+    {
+      "id": "bouncing-ball-translate",
+      "status": "UNVERIFIED",
+      "model": "../../examples/BouncingBall.mo",
+      "model_sha256": "cde4ea95978d555644967ccaacbde5903cd8cc553ff8fce3f165cb59a4d49522",
+      "evidence_kind": "manual",
+      "note": "Headless buildModel fixture for the translateModel bridge mapping; OMEdit translation was not visually inspected."
     },
     {
       "id": "msl-first-order-blocks",
