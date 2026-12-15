@@ -113,6 +113,10 @@ struct NumericComparison {
 }
 
 pub fn run(args: &[String]) -> Result<(String, bool), BackendError> {
+    if args.first().map(String::as_str) == Some("msl-examples") {
+        // A measurement: failing examples are counted in the report, not a command error.
+        return crate::msl::run(&args[1..]).map(|text| (text, false));
+    }
     let (manifest_path, format) = parse_args(args)?;
     let manifest_text = fs::read_to_string(&manifest_path).map_err(|error| {
         BackendError::InvalidInput(format!(
