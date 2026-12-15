@@ -26,7 +26,12 @@ environment variable; `--category` may be given more than once.
 The corpus fixture `modelica-compliance-connections-declarations` runs the
 `Connections.Declarations` category (specification sections 9.1 and 9.2). It passes when at
 most `compliance_max_fail` tests are not as expected; the limit was set from the first
-measured run, so the gate catches a regression without claiming full compliance. Without a
+measured run, so the gate catches a regression without claiming full compliance.
+
+The first run, with OpenModelica 1.27.1 on 2026-12-15, had 12 of the 16 tests as expected.
+OMC accepted four tests that must be rejected: `OperatorRecordMissingAddition`,
+`OperatorRecordMissingNegation`, `OperatorRecordMissingZero` and `UnconnectedInsideFlow`.
+The limit is therefore 4. Without a
 checkout (`OMOLA_MODELICA_COMPLIANCE` unset) the fixture is skipped. CI checks the suite out
 at the pinned commit; it is under the Modelica License 2 and is not copied into this
 repository. The pull-request OMC job also uploads the category report.

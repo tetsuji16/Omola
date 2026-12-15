@@ -127,7 +127,7 @@ license = "Modelica License 2 (upstream LICENSE); source not redistributed, CI c
 omc_version_prefix = "OpenModelica 1.27."
 libraries = ["ModelicaCompliance @ 9734eb101c1adf3bc59ee2ec999e53fffbc13f4b"]
 compliance_category = "Connections.Declarations"
-compliance_max_fail = 16
+compliance_max_fail = 4
 
 [[fixtures]]
 id = "excluded-vendor-library-example"
