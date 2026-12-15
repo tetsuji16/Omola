@@ -33,7 +33,7 @@ impl OmolaApp {
         let Some(class) = self.active.clone() else {
             return self.error(LogTab::Translation, "No model is open.".into());
         };
-        self.submit_simulation(class, None);
+        self.submit_simulation(class, Vec::new());
     }
 
     /// Validate the setup and queue one simulation of `class`. `extra_override` (a sweep
@@ -42,7 +42,7 @@ impl OmolaApp {
     pub(super) fn submit_simulation(
         &mut self,
         class: String,
-        extra_override: Option<(String, String)>,
+        extra_overrides: Vec<(String, String)>,
     ) -> bool {
         if self.restriction_of(&class).as_deref() == Some("package") {
             self.error(
@@ -53,7 +53,7 @@ impl OmolaApp {
         }
         let mut setup = self.setup.clone();
         setup.parameters = merge_overrides(&setup.parameters, &self.pending_overrides);
-        if let Some((name, value)) = extra_override {
+        for (name, value) in extra_overrides {
             setup.parameters.retain(|(n, _)| n != &name);
             setup.parameters.push((name, value));
         }

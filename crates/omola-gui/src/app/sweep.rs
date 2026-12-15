@@ -1,27 +1,36 @@
-//! Parameter sweep: the same model simulated once per value of one parameter (G49).
+//! Parameter sweep: the same model simulated once per combination of parameter values
+//! (G49, issue #162).
 //!
+//! Each parameter has a list of values (`1, 2, 3` or `from:to:points`); the runs are
+//! every combination, the last parameter changing fastest, as `omola sweep` runs them.
 //! The runs are submitted one after another, so `Stop` ends the whole sweep and a failed
 //! run does not start the remaining ones. Every finished run is kept and plotted next to
 //! the earlier ones, which gives a family of curves.
 
 use super::*;
 
-/// A running sweep. `next` is the index of the value that is submitted next.
+/// A running sweep. `runs[i][j]` is the value of `parameters[j]` in run `i`; `next` is
+/// the index of the run that is submitted next.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SweepPlan {
     pub class: String,
-    pub parameter: String,
-    pub values: Vec<f64>,
+    pub parameters: Vec<String>,
+    pub runs: Vec<Vec<f64>>,
     pub next: usize,
+}
+
+/// One row of the "Sweep Parameters" dialog: a parameter and its values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SweepRow {
+    pub parameter: String,
+    /// `1, 2, 3` or `from:to:points`.
+    pub values: String,
 }
 
 /// Text fields of the "Sweep Parameters" dialog.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SweepDialog {
-    pub parameter: String,
-    pub from: String,
-    pub to: String,
-    pub points: String,
+    pub rows: Vec<SweepRow>,
     pub error: Option<String>,
 }
 
@@ -37,56 +46,71 @@ pub fn sweep_value_text(value: f64) -> String {
 }
 
 impl OmolaApp {
-    /// Open the "Sweep Parameters" dialog, pre-filled with an edited parameter if any.
+    /// Open the "Sweep Parameters" dialog, pre-filled with the edited parameters if any.
     pub fn open_sweep_dialog(&mut self) {
-        let parameter = self
+        let mut rows: Vec<SweepRow> = self
             .pending_overrides
             .keys()
-            .next()
-            .cloned()
-            .unwrap_or_default();
-        self.sweep_dialog = Some(SweepDialog {
-            parameter,
-            points: "5".to_owned(),
-            ..SweepDialog::default()
-        });
+            .take(4)
+            .map(|parameter| SweepRow {
+                parameter: parameter.clone(),
+                values: String::new(),
+            })
+            .collect();
+        if rows.is_empty() {
+            rows.push(SweepRow::default());
+        }
+        self.sweep_dialog = Some(SweepDialog { rows, error: None });
     }
 
-    /// Validate the dialog input and start the first run.
-    pub fn start_sweep(
-        &mut self,
-        parameter: &str,
-        from: &str,
-        to: &str,
-        points: &str,
-    ) -> Result<(), String> {
+    /// Start a sweep from the dialog rows; rows with no parameter name are ignored.
+    pub fn start_sweep_rows(&mut self, rows: &[SweepRow]) -> Result<(), String> {
+        let mut parameters = Vec::new();
+        for row in rows {
+            let name = row.parameter.trim();
+            if name.is_empty() && row.values.trim().is_empty() {
+                continue;
+            }
+            if name.is_empty() {
+                return Err("Enter the name of each parameter.".to_owned());
+            }
+            let values = omola_core::sweep::parse_values(&row.values)
+                .map_err(|error| format!("{name}: {error}"))?;
+            parameters.push((name.to_owned(), values));
+        }
+        self.start_sweep_values(&parameters)
+    }
+
+    fn start_sweep_values(&mut self, parameters: &[(String, Vec<f64>)]) -> Result<(), String> {
         if self.busy || self.sweep.is_some() {
             return Err("Wait for the running job to finish.".to_owned());
         }
         let class = self.active.clone().ok_or("No model is open.")?;
-        let parameter = parameter.trim();
-        if parameter.is_empty() {
+        let parameters: Vec<(String, Vec<f64>)> = parameters
+            .iter()
+            .map(|(name, values)| (name.trim().to_owned(), values.clone()))
+            .collect();
+        if parameters.is_empty() || parameters.iter().any(|(name, _)| name.is_empty()) {
             return Err("Enter the name of a parameter.".to_owned());
         }
-        omola_core::validate_parameter_overrides(&[(parameter.to_owned(), "0".to_owned())])
-            .map_err(|e| e.to_string())?;
-        let from: f64 = from
-            .trim()
-            .parse()
-            .map_err(|_| "From must be a number.".to_owned())?;
-        let to: f64 = to
-            .trim()
-            .parse()
-            .map_err(|_| "To must be a number.".to_owned())?;
-        let points: usize = points
-            .trim()
-            .parse()
-            .map_err(|_| "Points must be a whole number.".to_owned())?;
-        let values = crate::backend::sweep_values(from, to, points)?;
+        let probe: Vec<(String, String)> = parameters
+            .iter()
+            .map(|(name, _)| (name.clone(), "0".to_owned()))
+            .collect();
+        omola_core::validate_parameter_overrides(&probe).map_err(|e| e.to_string())?;
+        let combinations =
+            omola_core::sweep::combinations(&parameters, omola_core::sweep::DEFAULT_RUN_LIMIT)
+                .map_err(|e| e.to_string())?;
+        if combinations.len() < 2 {
+            return Err("A sweep needs at least two runs.".to_owned());
+        }
         self.sweep = Some(SweepPlan {
             class,
-            parameter: parameter.to_owned(),
-            values,
+            parameters: parameters.iter().map(|(name, _)| name.clone()).collect(),
+            runs: combinations
+                .into_iter()
+                .map(|run| run.into_iter().map(|(_, value)| value).collect())
+                .collect(),
             next: 0,
         });
         self.submit_next_sweep_run();
@@ -96,22 +120,41 @@ impl OmolaApp {
         Ok(())
     }
 
+    fn run_text(plan: &SweepPlan, index: usize) -> Option<String> {
+        let values = plan.runs.get(index)?;
+        Some(
+            plan.parameters
+                .iter()
+                .zip(values)
+                .map(|(name, value)| format!("{name}={}", sweep_value_text(*value)))
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    }
+
     fn submit_next_sweep_run(&mut self) {
         let Some(plan) = self.sweep.as_mut() else {
             return;
         };
-        let Some(&value) = plan.values.get(plan.next) else {
+        let Some(values) = plan.runs.get(plan.next).cloned() else {
             self.sweep = None;
             return;
         };
         plan.next += 1;
-        let (class, parameter) = (plan.class.clone(), plan.parameter.clone());
-        let (number, total) = (plan.next, plan.values.len());
+        let plan = plan.clone();
+        let (number, total) = (plan.next, plan.runs.len());
+        let text = Self::run_text(&plan, number - 1).unwrap_or_default();
         self.info(
             LogTab::Simulation,
-            format!("Sweep run {number} of {total}: {parameter} = {value}"),
+            format!("Sweep run {number} of {total}: {text}"),
         );
-        if !self.submit_simulation(class, Some((parameter, format!("{value}")))) {
+        let overrides = plan
+            .parameters
+            .iter()
+            .zip(values)
+            .map(|(name, value)| (name.clone(), format!("{value}")))
+            .collect();
+        if !self.submit_simulation(plan.class.clone(), overrides) {
             self.sweep = None;
         }
     }
@@ -121,11 +164,7 @@ impl OmolaApp {
     pub(super) fn sweep_run_tag(&self) -> Option<(String, bool)> {
         let plan = self.sweep.as_ref()?;
         let index = plan.next.checked_sub(1)?;
-        let value = *plan.values.get(index)?;
-        Some((
-            format!(" [{}={}]", plan.parameter, sweep_value_text(value)),
-            index > 0,
-        ))
+        Some((format!(" [{}]", Self::run_text(plan, index)?), index > 0))
     }
 
     /// A sweep run finished: start the next one or report the end of the sweep.
@@ -133,16 +172,16 @@ impl OmolaApp {
         let Some(plan) = self.sweep.as_ref() else {
             return;
         };
-        if plan.next < plan.values.len() {
+        if plan.next < plan.runs.len() {
             self.submit_next_sweep_run();
         } else {
-            let total = plan.values.len();
+            let total = plan.runs.len();
             self.sweep = None;
             self.info(LogTab::Simulation, format!("Sweep finished: {total} runs."));
         }
     }
 
-    /// A sweep run failed or was stopped: the remaining values are not simulated.
+    /// A sweep run failed or was stopped: the remaining runs are not simulated.
     pub(super) fn sweep_run_failed(&mut self, class: &str) {
         let Some(plan) = self.sweep.take() else {
             return;
@@ -152,7 +191,7 @@ impl OmolaApp {
             LogTab::Simulation,
             format!(
                 "Sweep of {class} stopped after {done} of {} runs.",
-                plan.values.len()
+                plan.runs.len()
             ),
         );
     }

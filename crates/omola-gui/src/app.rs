@@ -28,7 +28,7 @@ mod simulation;
 mod sweep;
 mod text_tools;
 
-pub use sweep::{SweepDialog, SweepPlan};
+pub use sweep::{SweepDialog, SweepPlan, SweepRow};
 pub use text_tools::ReplaceDialog;
 
 /// Ribbon tabs (File is a menu button left of the tabs).

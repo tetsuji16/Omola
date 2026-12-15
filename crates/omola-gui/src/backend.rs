@@ -1065,31 +1065,6 @@ fn translate(omc: &Omc, run_dir: &Path, class: &str, context: &ClassContext, sen
     }
 }
 
-/// Values of a parameter sweep (G49): `points` evenly spaced values from `from` to `to`.
-///
-/// The last value is exactly `to`, so rounding never produces `0.30000000000000004`
-/// where the user typed `0.3` as the end.
-pub fn sweep_values(from: f64, to: f64, points: usize) -> Result<Vec<f64>, String> {
-    if !from.is_finite() || !to.is_finite() {
-        return Err("From and To must be finite numbers.".into());
-    }
-    if from == to {
-        return Err("From and To must differ.".into());
-    }
-    if !(2..=MAX_SWEEP_POINTS).contains(&points) {
-        return Err(format!(
-            "The number of runs must be between 2 and {MAX_SWEEP_POINTS}."
-        ));
-    }
-    let step = (to - from) / (points - 1) as f64;
-    let mut values: Vec<f64> = (0..points).map(|i| from + step * i as f64).collect();
-    values[points - 1] = to;
-    Ok(values)
-}
-
-/// Upper bound of [`sweep_values`]; every run is kept in memory.
-pub const MAX_SWEEP_POINTS: usize = 50;
-
 /// Copy a result file for `Save result as...` (G14).
 ///
 /// Without `replace` an existing destination is never opened for writing (`create_new`).

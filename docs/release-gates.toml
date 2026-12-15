@@ -1,6 +1,6 @@
 # Required, measured corpus for the current 0.x release gate.
 # Update this policy only with corresponding fixture and evidence review.
-minimum_pass = 7
+minimum_pass = 8
 maximum_fail = 0
 maximum_skip = 2
 required_fixtures = [
@@ -10,5 +10,6 @@ required_fixtures = [
   "msl-first-order-blocks",
   "first-order-numerical-golden",
   "first-order-linearize",
+  "first-order-sweep",
   "invalid-syntax-diagnostic",
 ]

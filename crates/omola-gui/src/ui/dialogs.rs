@@ -130,29 +130,44 @@ impl OmolaApp {
                     "Model: {}",
                     self.active.clone().unwrap_or_else(|| "-".into())
                 ));
+                let mut remove = None;
                 egui::Grid::new("sweep_fields")
-                    .num_columns(2)
+                    .num_columns(3)
                     .show(ui, |ui| {
-                        ui.label("Parameter");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut dialog.parameter)
-                                .desired_width(180.0)
-                                .hint_text("for example e"),
-                        );
+                        ui.strong("Parameter");
+                        ui.strong("Values");
+                        ui.label("");
                         ui.end_row();
-                        ui.label("From");
-                        ui.add(egui::TextEdit::singleline(&mut dialog.from).desired_width(90.0));
-                        ui.end_row();
-                        ui.label("To");
-                        ui.add(egui::TextEdit::singleline(&mut dialog.to).desired_width(90.0));
-                        ui.end_row();
-                        ui.label("Points");
-                        ui.add(egui::TextEdit::singleline(&mut dialog.points).desired_width(90.0));
-                        ui.end_row();
+                        let removable = dialog.rows.len() > 1;
+                        for (index, row) in dialog.rows.iter_mut().enumerate() {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut row.parameter)
+                                    .desired_width(150.0)
+                                    .hint_text("for example e"),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut row.values)
+                                    .desired_width(180.0)
+                                    .hint_text("0.5, 0.7, 0.9 or 0.5:0.9:3"),
+                            );
+                            if ui
+                                .add_enabled(removable, egui::Button::new("Remove"))
+                                .clicked()
+                            {
+                                remove = Some(index);
+                            }
+                            ui.end_row();
+                        }
                     });
+                if let Some(index) = remove {
+                    dialog.rows.remove(index);
+                }
+                if dialog.rows.len() < 8 && ui.button("Add Parameter").clicked() {
+                    dialog.rows.push(crate::app::SweepRow::default());
+                }
                 ui.label(format!(
-                    "2 to {} runs. Each run is kept until you close it.",
-                    crate::backend::MAX_SWEEP_POINTS
+                    "One run per combination of values, at most {} runs. Each run is kept until you close it.",
+                    omola_core::sweep::DEFAULT_RUN_LIMIT
                 ));
                 if let Some(message) = &dialog.error {
                     ui.colored_label(egui::Color32::RED, message);
@@ -173,7 +188,7 @@ impl OmolaApp {
         if cancel || !open {
             self.sweep_dialog = None;
         } else if start {
-            match self.start_sweep(&dialog.parameter, &dialog.from, &dialog.to, &dialog.points) {
+            match self.start_sweep_rows(&dialog.rows) {
                 Ok(()) => self.sweep_dialog = None,
                 Err(message) => {
                     dialog.error = Some(message);
