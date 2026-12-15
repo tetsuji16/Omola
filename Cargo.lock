@@ -2249,7 +2249,7 @@ dependencies = [
 
 [[package]]
 name = "omola"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "omola-core",
  "quick-xml 0.38.4",
@@ -2263,7 +2263,7 @@ dependencies = [
 
 [[package]]
 name = "omola-core"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "libc",
  "windows-sys 0.59.0",
@@ -2271,7 +2271,7 @@ dependencies = [
 
 [[package]]
 name = "omola-gui"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "eframe",
  "egui",
