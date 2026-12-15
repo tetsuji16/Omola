@@ -40,5 +40,23 @@ not installed) does.
 - The pull-request OMC job runs two examples (`Modelica.Blocks.Examples.PID_Controller`
   and `Modelica.Blocks.Examples.Filter`) to keep the command working.
 
+## Latest full run
+
+The workflow's run on 2026-12-15 (OpenModelica 1.27.1, MSL 4.1.0, 4 jobs, 120-second
+timeout) listed 534 examples: **523 passed (97.9%)**, 11 failed and none was skipped.
+
+- Timeout: `Electrical.Machines.Examples.InductionMachines.IMC_YDarc`,
+  `Electrical.PowerConverters.Examples.ACAC.SoftStarter` and
+  `Electrical.PowerConverters.Examples.ACDC.RectifierBridge2mPulse.ThyristorBridge2mPulse_DC_Drive`.
+- Simulation failed: `Electrical.Machines.Examples.InductionMachines.IMC_DCBraking`,
+  `Electrical.Machines.Examples.InductionMachines.IMC_InverterDrive`,
+  `Electrical.Spice3.Examples.Spice3BenchmarkDifferentialPair`,
+  `Electrical.Spice3.Examples.Spice3BenchmarkFourBitBinaryAdder`,
+  `Fluid.Examples.HeatExchanger.HeatExchangerSimulation`, `Fluid.Examples.HeatingSystem`,
+  `Media.Examples.SolveOneNonlinearEquation.InverseIncompressible_sh_T` and
+  `StateGraph.Examples.ControlledTanks`.
+
+No example failed at `load` or `check`. The weekly run's report is the current number.
+
 A pass means that OpenModelica checks and simulates the example. It says nothing about
 whether the results match Dymola's.

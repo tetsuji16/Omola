@@ -250,11 +250,22 @@ fn classify(output: &str) -> (&'static str, Option<&'static str>, Option<String>
         Some((_, Some(file))) if !file.is_empty() && marker("OMOLA_CHECK_OK").is_some() => {
             ("pass", None, None)
         }
-        Some((at, _)) => (
-            "fail",
-            Some("simulate"),
-            Some(first_error(&lines[at + 1..])),
-        ),
+        Some((at, _)) => {
+            // Leave out the record's own lines so a run that failed without an error line
+            // reports its `messages` text, not "record SimulationResult".
+            let detail: Vec<&str> = lines[at + 1..]
+                .iter()
+                .filter(|line| {
+                    !line.starts_with("record SimulationResult")
+                        && !line.starts_with("end SimulationResult")
+                        && !line.starts_with("resultFile =")
+                        && !line.starts_with("simulationOptions =")
+                        && !line.starts_with("timeFrontend =")
+                })
+                .map(|line| line.strip_prefix("messages = \"").unwrap_or(line))
+                .collect();
+            ("fail", Some("simulate"), Some(first_error(&detail)))
+        }
         None => (
             "fail",
             Some("omc"),
@@ -493,6 +504,11 @@ mod tests {
         );
         assert_eq!(stage, Some("simulate"));
         assert_eq!(message.unwrap(), "LOG_ASSERT | error | Division by zero");
+        let (_, stage, message) = classify(
+            "OMOLA_CHECK_OK\nOMOLA_SIMULATE\nrecord SimulationResult\n    resultFile = \"\",\n    simulationOptions = \"startTime = 0.0\",\n    messages = \"Simulation execution failed for model: M\n\"\nend SimulationResult;\n",
+        );
+        assert_eq!(stage, Some("simulate"));
+        assert_eq!(message.unwrap(), "Simulation execution failed for model: M");
         assert_eq!(classify("garbage\n").1, Some("omc"));
     }
 
