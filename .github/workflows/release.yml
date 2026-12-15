@@ -1,19 +1,78 @@
 name: Release
 
 # Build omola + omola-gui for Windows, Linux and macOS and package them with the setup
-# scripts, examples and license notices. Runs manually (artifacts only) or on a `v*` tag
-# (also attaches the archives to a GitHub release). OpenModelica is not bundled: the setup
-# scripts install it from the official OpenModelica sources.
+# scripts, examples and license notices. OpenModelica is not bundled: the setup scripts
+# install it from the official OpenModelica sources.
+#
+# A release is published for:
+# - a push to main whose workspace version (Cargo.toml) has release notes in
+#   docs/releases/v<version>.md and no tag yet: the job tags that commit and publishes it,
+#   so merging the release PR is the whole release;
+# - a pushed `v*` tag;
+# - Run workflow with "publish" ticked: the selected branch's version, under the same
+#   conditions as a push to main.
+# Run workflow without "publish" only builds the archives as artifacts.
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Tag and publish the Cargo.toml version if it has release notes and no tag yet
+        type: boolean
+        default: false
   push:
+    branches: [main]
     tags: ["v*"]
 
 permissions:
   contents: write
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      build: ${{ steps.plan.outputs.build }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Decide whether this run releases
+        id: plan
+        env:
+          PUBLISH_INPUT: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+            build=true
+            publish=true
+          else
+            version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+            tag="v${version}"
+            publish=false
+            if [ "${GITHUB_EVENT_NAME}" = "push" ] || [ "${PUBLISH_INPUT}" = "true" ]; then
+              if [ ! -f "docs/releases/${tag}.md" ]; then
+                echo "No docs/releases/${tag}.md: not releasing ${tag}."
+              elif git ls-remote --exit-code --tags origin "refs/tags/${tag}" > /dev/null; then
+                echo "Tag ${tag} already exists: not releasing it again."
+              else
+                publish=true
+              fi
+            fi
+            # A manual run always builds; a push to main builds only when it releases.
+            if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] || [ "${publish}" = "true" ]; then
+              build=true
+            else
+              build=false
+            fi
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "build=${build}" >> "$GITHUB_OUTPUT"
+          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag} build=${build} publish=${publish}"
+
   build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -61,8 +120,8 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [plan, build]
+    if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -73,12 +132,15 @@ jobs:
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
         # docs/releases/<tag>.md, when present, is the release text; otherwise a short default.
+        # --target creates the tag on this commit when it does not exist yet.
         run: |
-          notes="docs/releases/${GITHUB_REF_NAME}.md"
+          set -euo pipefail
+          notes="docs/releases/${TAG}.md"
           if [ -f "$notes" ]; then
-            gh release create "${GITHUB_REF_NAME}" dist/* --title "Omola ${GITHUB_REF_NAME}" --notes-file "$notes"
+            gh release create "${TAG}" dist/* --target "${GITHUB_SHA}" --title "Omola ${TAG}" --notes-file "$notes"
           else
-            gh release create "${GITHUB_REF_NAME}" dist/* --title "Omola ${GITHUB_REF_NAME}" \
+            gh release create "${TAG}" dist/* --target "${GITHUB_SHA}" --title "Omola ${TAG}" \
               --notes "Desktop workbench and CLI. Install OpenModelica and the Modelica Standard Library with scripts/setup-* (see docs/install.md). Not affiliated with Dassault Systemes; no Dymola compatibility claim."
           fi
