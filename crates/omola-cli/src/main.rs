@@ -155,6 +155,7 @@ fn main() -> ExitCode {
         Some("check") => check(&args[1..]),
         Some("simulate") => simulate(&args[1..]),
         Some("translate") => translate(&args[1..]),
+        Some("linearize") => linearize(&args[1..]),
         _ => {
             usage();
             return ExitCode::from(2);
@@ -312,6 +313,94 @@ pub(crate) fn translate(args: &[String]) -> Result<String, BackendError> {
         built.init_file.display(),
         directory.display()
     ))
+}
+
+/// `omola linearize --model FILE.mo --class C [--time T] [--output DIR]`.
+pub(crate) fn linearize(args: &[String]) -> Result<String, BackendError> {
+    let mut values = std::collections::HashMap::new();
+    let mut index = 0;
+    while index < args.len() {
+        let key = &args[index];
+        if !matches!(key.as_str(), "--model" | "--class" | "--time" | "--output") {
+            return Err(BackendError::InvalidInput(format!(
+                "unknown or unsupported option: {key}"
+            )));
+        }
+        let value = args
+            .get(index + 1)
+            .ok_or_else(|| BackendError::InvalidInput(format!("missing value for {key}")))?;
+        if values.insert(key.clone(), value.clone()).is_some() {
+            return Err(BackendError::InvalidInput(format!(
+                "option repeated: {key}"
+            )));
+        }
+        index += 2;
+    }
+    let model = values
+        .get("--model")
+        .map(PathBuf::from)
+        .ok_or_else(|| BackendError::InvalidInput("missing --model PATH".into()))?;
+    let class = values
+        .get("--class")
+        .cloned()
+        .ok_or_else(|| BackendError::InvalidInput("missing --class Modelica.Class".into()))?;
+    let time = parse_finite_option(&values, "--time")?.unwrap_or(0.0);
+    if !model.is_file() {
+        return Err(BackendError::InvalidInput(format!(
+            "model file is not readable: {}",
+            model.display()
+        )));
+    }
+    let directory = match values.get("--output") {
+        Some(path) => std::path::absolute(PathBuf::from(path))?,
+        None => std::env::current_dir()?.join(omola_core::unique_name("linearize")),
+    };
+    let libraries = if std::fs::read_to_string(&model).is_ok_and(|text| text.contains("Modelica."))
+        || class.starts_with("Modelica.")
+    {
+        vec![("Modelica".to_owned(), "4.1.0".to_owned())]
+    } else {
+        Vec::new()
+    };
+    let linear =
+        Omc::discover()?.linearize_with_sources(&[model], &libraries, &class, time, &directory)?;
+    Ok(linearization_report(&linear, time))
+}
+
+/// Dimensions, matrices and file of a linearization, one fact per line.
+pub(crate) fn linearization_report(linear: &omola_core::Linearization, time: f64) -> String {
+    use omola_core::linear::format_matrix;
+    let model = &linear.model;
+    let names = |names: &[String]| {
+        if names.is_empty() {
+            "(none)".to_owned()
+        } else {
+            names.join(", ")
+        }
+    };
+    format!(
+        "{}\nLinearization: succeeded at time {time}\nStates (n={}): {}\nInputs (m={}): {}\nOutputs (p={}): {}\nA ({}x{}) = {}\nB ({}x{}) = {}\nC ({}x{}) = {}\nD ({}x{}) = {}\nLinear model: {}\n",
+        linear.omc_version,
+        model.n,
+        names(&model.states),
+        model.m,
+        names(&model.inputs),
+        model.p,
+        names(&model.outputs),
+        model.n,
+        model.n,
+        format_matrix(&model.a),
+        model.n,
+        model.m,
+        format_matrix(&model.b),
+        model.p,
+        model.n,
+        format_matrix(&model.c),
+        model.p,
+        model.m,
+        format_matrix(&model.d),
+        linear.file.display()
+    )
 }
 
 /// Parse an optional numeric flag, rejecting a value that is not a finite number.
@@ -479,7 +568,7 @@ fn required_with_values(
 }
 
 fn usage() {
-    eprintln!("Omola 0.1 — OpenModelica-backed Modelica workflow\n\nUsage:\n  omola doctor\n  omola check --model FILE.mo --class Modelica.Class\n  omola simulate --model FILE.mo --class Modelica.Class [--stop-time SECONDS] [--start-time SECONDS] [--number-of-intervals N | --output-interval SECONDS] [--tolerance T] [--method ALGORITHM] [--parameters name=value,name=value] [--initial name=value,name=value] [--result-format mat|csv [--variable-filter REGEX]] [--result-file NAME] [--output PREFIX]\n  omola translate --model FILE.mo --class Modelica.Class [--output DIR]\n  omola project inspect MANIFEST.toml --format json\n  omola project validate MANIFEST.toml\n  omola project simulate MANIFEST.toml [--output PREFIX]\n  omola project open MANIFEST.toml [--omedit PATH]\n  omola gui status [--format json|markdown]\n  omola omedit evidence verify --evidence FILE.json --manifest FILE.toml [--require-verified]\n  omola licenses check [--output REPORT.md]\n  omola results inspect FILE.csv|FILE.mat\n  omola results export-csv FILE.mat --variables x,y --output FILE.csv\n  omola compat run --manifest FILE.toml --format json|markdown\n  omola release verify --scorecard FILE.json --manifest FILE.toml --gates FILE.toml\n  omola run-script FILE.mos [--work-dir DIR]   (Dymola script subset: cd, openModel, checkModel, translateModel, simulateModel, exit)\n  omola bridge inventory [--format json|markdown]\n  omola bridge call --function Dymola.function [--model FILE.mo --class Modelica.Class --stop-time SECONDS]\n  omola mcp                                (Model Context Protocol server on stdin/stdout)\n\nRequires OpenModelica `omc` on PATH or OMOLA_OMC set to its executable path.");
+    eprintln!("Omola 0.1 — OpenModelica-backed Modelica workflow\n\nUsage:\n  omola doctor\n  omola check --model FILE.mo --class Modelica.Class\n  omola simulate --model FILE.mo --class Modelica.Class [--stop-time SECONDS] [--start-time SECONDS] [--number-of-intervals N | --output-interval SECONDS] [--tolerance T] [--method ALGORITHM] [--parameters name=value,name=value] [--initial name=value,name=value] [--result-format mat|csv [--variable-filter REGEX]] [--result-file NAME] [--output PREFIX]\n  omola translate --model FILE.mo --class Modelica.Class [--output DIR]\n  omola linearize --model FILE.mo --class Modelica.Class [--time SECONDS] [--output DIR]\n  omola project inspect MANIFEST.toml --format json\n  omola project validate MANIFEST.toml\n  omola project simulate MANIFEST.toml [--output PREFIX]\n  omola project open MANIFEST.toml [--omedit PATH]\n  omola gui status [--format json|markdown]\n  omola omedit evidence verify --evidence FILE.json --manifest FILE.toml [--require-verified]\n  omola licenses check [--output REPORT.md]\n  omola results inspect FILE.csv|FILE.mat\n  omola results export-csv FILE.mat --variables x,y --output FILE.csv\n  omola results plot FILE.mat|FILE.csv --variables x,y --output FILE.svg [--width PX] [--height PX]\n  omola compat run --manifest FILE.toml --format json|markdown\n  omola release verify --scorecard FILE.json --manifest FILE.toml --gates FILE.toml\n  omola run-script FILE.mos [--work-dir DIR]   (Dymola script subset; see docs/dymola-scripting-bridge.md)\n  omola bridge inventory [--format json|markdown]\n  omola bridge call --function Dymola.function [--model FILE.mo --class Modelica.Class --stop-time SECONDS]\n  omola mcp                                (Model Context Protocol server on stdin/stdout)\n\nRequires OpenModelica `omc` on PATH or OMOLA_OMC set to its executable path.");
 }
 
 fn parse_parameter_overrides(

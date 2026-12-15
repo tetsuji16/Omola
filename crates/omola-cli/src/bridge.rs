@@ -83,6 +83,13 @@ const MAPPINGS: &[Mapping] = &[
         evidence_fixtures: &["bouncing-ball-run-script"],
     },
     Mapping {
+        dymola_function: "linearizeModel",
+        status: "partial",
+        omola_equivalent: Some("omola linearize --model FILE.mo --class Modelica.Class [--time SECONDS] [--output DIR]"),
+        limitation: "Runs OMC linearize and reports the dimensions and the A, B, C and D matrices read from OMC's linear_<Class>.mo. The model file and class are mapped, and Omola's --time sets where OMC linearizes (default 0). Dymola's startTime, stopTime, method, tolerance and resultFile arguments are not mapped, and no dslin.mat is written.",
+        evidence_fixtures: &["first-order-linearize"],
+    },
+    Mapping {
         dymola_function: "getLastError",
         status: "unsupported",
         omola_equivalent: None,
@@ -124,6 +131,9 @@ const UNMAPPED_SIMULATE_OPTIONS: &[(&str, &str, &str)] = &[
 
 /// Options of `Dymola.plot` / `Dymola.exportPlotAsImage`, which draw a result file to SVG.
 const PLOT_OPTIONS: &[&str] = &["--result", "--y", "--output", "--width", "--height"];
+
+/// Options of `Dymola.linearizeModel`, forwarded to `omola linearize`.
+const LINEARIZE_OPTIONS: &[&str] = &["--model", "--class", "--time", "--output"];
 
 /// Dymola `initialNames` / `initialValues`, which name start values to apply in this run.
 const INITIAL_OPTIONS: &[&str] = &["--initial-names", "--initial-values"];
@@ -332,6 +342,19 @@ fn call(args: &[String]) -> Result<String, BackendError> {
                 "Partial mapping of Dymola.plot/exportPlotAsImage through Omola results plot. The y variables are drawn against time into an SVG; plot styling arguments and PNG export are not mapped. This is not a Dymola implementation.\n{output}"
             ))
         }
+        "linearizeModel" | "Dymola.linearizeModel" => {
+            for option in values.keys() {
+                if option != "--function" && !LINEARIZE_OPTIONS.contains(&option.as_str()) {
+                    return Err(BackendError::InvalidInput(format!(
+                        "unsupported Dymola.linearizeModel option `{option}`: Omola linearize maps the model, class, linearization --time and output directory only"
+                    )));
+                }
+            }
+            let output = super::linearize(&forwarded(&values, LINEARIZE_OPTIONS))?;
+            Ok(format!(
+                "Partial mapping of Dymola.linearizeModel through Omola linearize (OMC linearize). The A, B, C and D matrices come from OMC's linear model file; Dymola's dslin.mat and time arguments are not mapped. This is not a Dymola implementation.\n{output}"
+            ))
+        }
         "getLastError" | "Dymola.getLastError" => unsupported(
             "getLastError",
             "persistent Dymola session state is unavailable; inspect the diagnostics from the failed Omola operation",
@@ -376,7 +399,7 @@ fn known_options() -> Vec<&'static str> {
     for option in INITIAL_OPTIONS {
         options.push(option);
     }
-    for option in PLOT_OPTIONS {
+    for option in LINEARIZE_OPTIONS.iter().chain(PLOT_OPTIONS) {
         if !options.contains(option) {
             options.push(option);
         }
@@ -410,7 +433,7 @@ fn parse_options(args: &[String]) -> Result<HashMap<String, String>, BackendErro
 
 fn usage() -> BackendError {
     BackendError::InvalidInput(
-        "usage: bridge inventory [--format json|markdown] | bridge call --function Dymola.function [--model FILE.mo --class Modelica.Class] [--start-time S] [--stop-time S] [--number-of-intervals N | --output-interval S] [--tolerance T] [--method ALGORITHM] [--parameters name=value,...] [--result-format mat|csv] [--variable-filter REGEX] [--result-file NAME] [--initial-names a,b --initial-values 1,2] [--output PREFIX|DIRECTORY] | bridge call --function Dymola.plot|Dymola.exportPlotAsImage --result FILE.mat|FILE.csv --y x,y --output FILE.svg [--width PX] [--height PX]".into(),
+        "usage: bridge inventory [--format json|markdown] | bridge call --function Dymola.function [--model FILE.mo --class Modelica.Class] [--start-time S] [--stop-time S] [--number-of-intervals N | --output-interval S] [--tolerance T] [--method ALGORITHM] [--parameters name=value,...] [--result-format mat|csv] [--variable-filter REGEX] [--result-file NAME] [--initial-names a,b --initial-values 1,2] [--output PREFIX|DIRECTORY] | bridge call --function Dymola.linearizeModel --model FILE.mo --class Modelica.Class [--time SECONDS] [--output DIR] | bridge call --function Dymola.plot|Dymola.exportPlotAsImage --result FILE.mat|FILE.csv --y x,y --output FILE.svg [--width PX] [--height PX]".into(),
     )
 }
 
@@ -446,7 +469,7 @@ mod tests {
     #[test]
     fn inventory_counts_and_limits_are_explicit() {
         let report = inventory(&["--format".into(), "json".into()]).unwrap();
-        assert!(report.contains("\"partial\": 9"));
+        assert!(report.contains("\"partial\": 10"));
         assert!(report.contains("\"unsupported\": 1"));
         assert!(report.contains("Dymola parity"));
     }
@@ -457,6 +480,20 @@ mod tests {
         assert!(error
             .to_string()
             .contains("Dymola scripting capability `getLastError`"));
+    }
+
+    #[test]
+    fn linearize_refuses_dymola_time_arguments() {
+        let error = call(&[
+            "--function".into(),
+            "Dymola.linearizeModel".into(),
+            "--stop-time".into(),
+            "1".into(),
+        ])
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unsupported Dymola.linearizeModel option `--stop-time`"));
     }
 
     #[test]

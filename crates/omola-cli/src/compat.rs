@@ -35,7 +35,13 @@ struct Fixture {
     comparison: Option<Comparison>,
     /// `run-script` fixtures: the Dymola `.mos` script, relative to the manifest.
     script: Option<String>,
+    /// `linearize` fixtures: the expected A matrix, compared with an absolute tolerance
+    /// of [`LINEAR_TOLERANCE`]. `stop_time` is the linearization time (default 0).
+    linearize_a: Option<Vec<Vec<f64>>>,
 }
+
+/// Absolute tolerance for comparing a linearized A matrix with the manifest.
+const LINEAR_TOLERANCE: f64 = 1e-6;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Comparison {
@@ -169,6 +175,14 @@ pub fn run(args: &[String]) -> Result<(String, bool), BackendError> {
                 }
                 Some("translate") => translate_fixture(omc, &source, class)
                     .map(|(command, temp)| (command, Some(temp))),
+                Some("linearize") => linearize_fixture(
+                    omc,
+                    &source,
+                    class,
+                    fixture.stop_time.unwrap_or(0.0),
+                    fixture.linearize_a.as_deref(),
+                )
+                .map(|(command, temp)| (command, Some(temp))),
                 Some("run-script") => run_script_fixture(
                     omc,
                     &source,
@@ -377,11 +391,17 @@ fn validate_manifest(manifest: &Manifest, path: &Path) -> Result<(), BackendErro
             }
             if !matches!(
                 fixture.operation.as_deref(),
-                Some("check" | "simulate" | "translate" | "run-script")
+                Some("check" | "simulate" | "translate" | "run-script" | "linearize")
             ) {
                 return Err(invalid(
                     &field("operation"),
-                    "must be check, simulate, translate or run-script",
+                    "must be check, simulate, translate, run-script or linearize",
+                ));
+            }
+            if fixture.linearize_a.is_some() && fixture.operation.as_deref() != Some("linearize") {
+                return Err(invalid(
+                    &field("linearize_a"),
+                    "is only allowed for linearize fixtures",
                 ));
             }
             if (fixture.operation.as_deref() == Some("run-script"))
@@ -395,7 +415,7 @@ fn validate_manifest(manifest: &Manifest, path: &Path) -> Result<(), BackendErro
                     "is required for run-script fixtures and only allowed there",
                 ));
             }
-            if fixture.operation.as_deref() == Some("simulate")
+            if matches!(fixture.operation.as_deref(), Some("simulate" | "linearize"))
                 && (!fixture.stop_time.unwrap_or(1.0).is_finite()
                     || fixture.stop_time.unwrap_or(1.0) < 0.0)
             {
@@ -525,6 +545,46 @@ fn simulate_fixture(
         Some(&temp.directory.join("result")),
     )?;
     Ok((result, temp))
+}
+
+/// Linearize the fixture with OMC at `time` and, when the manifest gives one, compare the
+/// A matrix entry by entry.
+fn linearize_fixture(
+    omc: &Omc,
+    source: &Path,
+    class: &str,
+    time: f64,
+    expected_a: Option<&[Vec<f64>]>,
+) -> Result<(CommandResult, TempResult), BackendError> {
+    let temp = temp_result()?;
+    let linear =
+        omc.linearize_with_sources(&[source.to_path_buf()], &[], class, time, &temp.directory)?;
+    if let Some(expected) = expected_a {
+        let actual = &linear.model.a;
+        let matches = actual.len() == expected.len()
+            && actual.iter().zip(expected).all(|(row, want)| {
+                row.len() == want.len()
+                    && row
+                        .iter()
+                        .zip(want)
+                        .all(|(a, b)| (a - b).abs() <= LINEAR_TOLERANCE)
+            });
+        if !matches {
+            return Err(BackendError::InvalidInput(format!(
+                "linearized A = {} differs from the expected {}",
+                omola_core::linear::format_matrix(actual),
+                omola_core::linear::format_matrix(expected)
+            )));
+        }
+    }
+    Ok((
+        CommandResult {
+            omc_version: linear.omc_version,
+            output: linear.output,
+            result_file: None,
+        },
+        temp,
+    ))
 }
 
 /// Run a Dymola `.mos` script with `omola run-script` semantics in a fresh directory that

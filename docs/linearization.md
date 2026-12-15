@@ -1,0 +1,29 @@
+# Linearization
+
+`omola linearize --model FILE.mo --class Modelica.Class [--time SECONDS] [--output DIR]` linearizes a model with OpenModelica's `linearize` and reports the state-space form
+
+```
+der(x) = A*x + B*u
+     y = C*x + D*u
+```
+
+OMC simulates the model from 0 to `--time` (default 0, the initial values), linearizes it there and writes the linear model into the output directory. OMC 1.27.1 names the file `linearized_model.mo`; other OMC versions use `linear_<Class>.mo` (dots in a qualified class name become underscores), and Omola reads whichever is there. Omola reads `n`, `m`, `p` and the `A`, `B`, `C` and `D` parameters from that file and prints them as `[a, b; c, d]`, together with the state, input and output names OMC lists (`Real 'x_height' = x[1];`). The file is kept, so it can be loaded and simulated as an ordinary model. An earlier linear model of the same class in the output directory is removed first, so the report always comes from this run.
+
+Example for `tests/compat/fixtures/FirstOrder.mo` (`der(x) = -x`):
+
+```
+$ omola linearize --model tests/compat/fixtures/FirstOrder.mo --class FirstOrder --output target/linearize
+OpenModelica 1.27.1 ...
+Linearization: succeeded at time 0
+States (n=1): x
+Inputs (m=0): (none)
+Outputs (p=0): (none)
+A (1x1) = [-1]
+...
+```
+
+Measured behaviour: the `omc-integration` job runs this command on the fixture above and on `examples/BouncingBall.mo` at 0.1 s with OMC 1.27.1, prints the generated `linear_*.mo` files in its log, and the `first-order-linearize` compatibility fixture checks that `A = [-1]` within 1e-6. If OMC writes no linear model file, the command fails and lists the model, script and result files OMC did write.
+
+## Dymola `linearizeModel`
+
+`omola bridge call --function Dymola.linearizeModel --model FILE.mo --class Modelica.Class [--time SECONDS] [--output DIR]` maps to the command above. Dymola's `startTime`, `stopTime`, `method`, `tolerance` and `resultFile` arguments are refused with a diagnostic: OMC's `linearize` is a different procedure, and Omola does not write Dymola's `dslin.mat`. Inputs and outputs are the model's top-level `input` and `output` connectors, as in OMC.

@@ -79,6 +79,20 @@ absolute_tolerance = 1e-5
 relative_tolerance = 1e-5
 
 [[fixtures]]
+id = "first-order-linearize"
+model = "fixtures/FirstOrder.mo"
+class = "FirstOrder"
+operation = "linearize"
+expected = "pass"
+feature_tags = ["omc.linearize", "dymola-bridge.linearize-model"]
+provenance = "Original first-order fixture authored for Omola"
+license = "MIT"
+omc_version_prefix = "OpenModelica 1.27."
+libraries = []
+stop_time = 0.0
+linearize_a = [[-1.0]]
+
+[[fixtures]]
 id = "invalid-syntax-diagnostic"
 model = "fixtures/InvalidSyntax.mo"
 class = "InvalidSyntax"
