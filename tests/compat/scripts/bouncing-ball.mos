@@ -8,5 +8,9 @@ checkModel("BouncingBall");
 translateModel("BouncingBall");
 simulateModel("BouncingBall(restitution=0.6)", 0, 3, 300, 0, "Dassl", 1e-6, 0, "BouncingBall",
   initialNames={"velocity"}, initialValues={0});
+plot({"height", "velocity"});
+exportPlotAsImage("BouncingBall.svg");
+// The plot follows the newest result, as Dymola's plot window does.
 simulateModel("BouncingBall", stopTime=1);
+exportPlotAsImage("dsres.svg");
 exit();

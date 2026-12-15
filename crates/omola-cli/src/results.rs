@@ -105,6 +105,7 @@ pub fn run(args: &[String]) -> Result<String, BackendError> {
     match command {
         "inspect" if args.len() == 2 => inspect(Path::new(&args[1])),
         "export-csv" => export_csv(&args[1..]),
+        "plot" => plot(&args[1..]),
         _ => Err(usage()),
     }
 }
@@ -499,6 +500,119 @@ fn extract_simulation_options(output: &str) -> Option<String> {
     Some(output[start..end].to_owned())
 }
 
+/// `results plot FILE --variables x,y --output FILE.svg [--width PX] [--height PX]`.
+fn plot(args: &[String]) -> Result<String, BackendError> {
+    let Some(source) = args.first() else {
+        return Err(usage());
+    };
+    let (mut variables, mut output, mut width, mut height) = (None, None, None, None);
+    let mut index = 1;
+    while index < args.len() {
+        let option = args[index].as_str();
+        let value = args
+            .get(index + 1)
+            .ok_or_else(|| BackendError::InvalidInput(format!("missing value for {option}")))?;
+        let slot = match option {
+            "--variables" => &mut variables,
+            "--output" => &mut output,
+            "--width" => &mut width,
+            "--height" => &mut height,
+            _ => return Err(usage()),
+        };
+        if slot.replace(value.clone()).is_some() {
+            return Err(BackendError::InvalidInput(format!(
+                "option repeated: {option}"
+            )));
+        }
+        index += 2;
+    }
+    let (Some(variables), Some(output)) = (variables, output) else {
+        return Err(usage());
+    };
+    let size = |value: Option<String>, default: u32, name: &str| -> Result<u32, BackendError> {
+        value.map_or(Ok(default), |value| {
+            value.parse().map_err(|_| {
+                BackendError::InvalidInput(format!("--{name} must be a whole number of pixels"))
+            })
+        })
+    };
+    let (default_width, default_height) = omola_core::plot::DEFAULT_SIZE;
+    let size = (
+        size(width, default_width, "width")?,
+        size(height, default_height, "height")?,
+    );
+    let variables: Vec<String> = variables
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let output = PathBuf::from(output);
+    if output.exists() {
+        return Err(BackendError::InvalidInput(format!(
+            "refusing to overwrite existing plot: {}",
+            output.display()
+        )));
+    }
+    plot_to_svg(Path::new(source), &variables, &output, size)
+}
+
+/// Draw `variables` from a `.mat` or `.csv` result into an SVG file, replacing it if present.
+pub(crate) fn plot_to_svg(
+    source: &Path,
+    variables: &[String],
+    output: &Path,
+    (width, height): (u32, u32),
+) -> Result<String, BackendError> {
+    if extension(output).as_deref() != Some("svg") {
+        return Err(BackendError::InvalidInput(format!(
+            "plot output {} must use the .svg extension; PNG and other image formats are not supported",
+            output.display()
+        )));
+    }
+    if !source.is_file() {
+        return Err(BackendError::InvalidInput(format!(
+            "result file does not exist: {}",
+            source.display()
+        )));
+    }
+    let result = match extension(source).as_deref() {
+        Some("mat") => omola_core::mat::read_trajectory_file(source),
+        Some("csv") => omola_core::mat::read_csv_trajectory_file(source),
+        _ => return Err(BackendError::InvalidInput(format!(
+            "cannot plot {}: supported results are .mat (OpenModelica or Dymola dsres) and .csv",
+            source.display()
+        ))),
+    }
+    .map_err(|error| BackendError::InvalidInput(error.to_string()))?;
+    let svg = omola_core::plot::render_svg(&result, variables, width, height).map_err(|error| {
+        BackendError::InvalidInput(format!("cannot plot {}: {error}", source.display()))
+    })?;
+    if let Some(parent) = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        fs::create_dir_all(parent).map_err(|error| {
+            BackendError::InvalidInput(format!(
+                "could not create plot output directory {}: {error}",
+                parent.display()
+            ))
+        })?;
+    }
+    fs::write(output, svg).map_err(|error| {
+        BackendError::InvalidInput(format!(
+            "could not write plot {}: {error}",
+            output.display()
+        ))
+    })?;
+    Ok(format!(
+        "Plotted {} against time from {} to {} ({width}x{height} SVG)\n",
+        variables.join(", "),
+        source.display(),
+        output.display()
+    ))
+}
+
 fn extension(path: &Path) -> Option<String> {
     path.extension()
         .and_then(|value| value.to_str())
@@ -532,7 +646,7 @@ fn now_unix_ms() -> u128 {
 
 fn usage() -> BackendError {
     BackendError::InvalidInput(
-        "usage: results inspect FILE.csv|FILE.mat | results export-csv FILE.mat --variables x,y --output FILE.csv".into(),
+        "usage: results inspect FILE.csv|FILE.mat | results export-csv FILE.mat --variables x,y --output FILE.csv | results plot FILE.mat|FILE.csv --variables x,y --output FILE.svg [--width PX] [--height PX]".into(),
     )
 }
 
@@ -604,5 +718,46 @@ mod tests {
         assert_eq!(json["initial"][0], "height=1.5");
         assert_eq!(json["result_file_name"], "sample_res.mat");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn plot_writes_svg_from_csv_and_names_missing_variables() {
+        let dir = std::env::temp_dir().join(format!("omola-plot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let csv = dir.join("result.csv");
+        fs::write(&csv, "time,x,y\n0,1,0\n0.5,0.5,0.25\n1,0.25,1\n").unwrap();
+        let svg = dir.join("out/plot.svg");
+        let arg = |text: &str| text.to_owned();
+        let message = plot(&[
+            arg(csv.to_str().unwrap()),
+            arg("--variables"),
+            arg("x,y"),
+            arg("--output"),
+            arg(svg.to_str().unwrap()),
+            arg("--width"),
+            arg("800"),
+        ])
+        .unwrap();
+        assert!(message.contains("800x400 SVG"));
+        let text = fs::read_to_string(&svg).unwrap();
+        assert_eq!(text.matches("<polyline").count(), 2);
+
+        let again = plot(&[
+            arg(csv.to_str().unwrap()),
+            arg("--variables"),
+            arg("x"),
+            arg("--output"),
+            arg(svg.to_str().unwrap()),
+        ])
+        .unwrap_err();
+        assert!(again.to_string().contains("refusing to overwrite"));
+
+        let missing =
+            plot_to_svg(&csv, &[arg("x"), arg("z")], &dir.join("m.svg"), (640, 400)).unwrap_err();
+        assert!(missing.to_string().contains("result has no variable `z`"));
+        let png = plot_to_svg(&csv, &[arg("x")], &dir.join("m.png"), (640, 400)).unwrap_err();
+        assert!(png.to_string().contains("must use the .svg extension"));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
