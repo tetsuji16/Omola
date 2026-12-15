@@ -121,7 +121,10 @@ jobs:
 
   publish:
     needs: [plan, build]
-    if: needs.plan.outputs.publish == 'true'
+    # Runs even when one platform's build failed (for example no macOS runner was free), so
+    # the other archives are not held back; re-running the failed build later re-runs this
+    # job, which then adds the missing archive to the existing release.
+    if: ${{ !cancelled() && needs.plan.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -137,10 +140,27 @@ jobs:
         # --target creates the tag on this commit when it does not exist yet.
         run: |
           set -euo pipefail
+          shopt -s nullglob
+          archives=(dist/*.zip dist/*.tar.gz)
+          if [ "${#archives[@]}" -eq 0 ]; then
+            echo "No archive was built; nothing to publish." >&2
+            exit 1
+          fi
+          if gh release view "${TAG}" > /dev/null 2>&1; then
+            gh release upload "${TAG}" "${archives[@]}" --clobber
+            exit 0
+          fi
           notes="docs/releases/${TAG}.md"
           if [ -f "$notes" ]; then
-            gh release create "${TAG}" dist/* --target "${GITHUB_SHA}" --title "Omola ${TAG}" --notes-file "$notes"
+            gh release create "${TAG}" "${archives[@]}" --target "${GITHUB_SHA}" --title "Omola ${TAG}" --notes-file "$notes"
           else
-            gh release create "${TAG}" dist/* --target "${GITHUB_SHA}" --title "Omola ${TAG}" \
+            gh release create "${TAG}" "${archives[@]}" --target "${GITHUB_SHA}" --title "Omola ${TAG}" \
               --notes "Desktop workbench and CLI. Install OpenModelica and the Modelica Standard Library with scripts/setup-* (see docs/install.md). Not affiliated with Dassault Systemes; no Dymola compatibility claim."
+          fi
+          missing=""
+          for name in windows-x86_64 linux-x86_64 macos-arm64; do
+            ls dist/omola-"$name".* > /dev/null 2>&1 || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::warning::Published ${TAG} without:${missing}. Re-run the failed build job to add it."
           fi
