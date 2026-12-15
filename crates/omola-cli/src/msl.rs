@@ -215,9 +215,11 @@ fn examples_from_listing(output: &str) -> Vec<String> {
 fn class_script(class: &str) -> String {
     // Only top-level statements and one-line `if`s, the forms the rest of Omola already
     // runs through OMC: a `checkModel` or `simulate` assignment inside a multi-line `if`
-    // block made OMC reject the whole script ("Error processing file").
+    // block made OMC reject the whole script ("Error processing file"), and the record a
+    // `simulate` assignment returns has no readable fields. A bare `simulate` prints its
+    // `SimulationResult` record, whose `resultFile` is empty when the run failed.
     format!(
-        "clearMessages();\nomolaLoaded := loadModel({LIBRARY}, {{\"{LIBRARY_VERSION}\"}});\nif not omolaLoaded then print(\"OMOLA_LOAD_FAILED\\n\" + getErrorString()); end if;\nomolaCheck := checkModel({class});\nif omolaCheck == \"\" then print(\"OMOLA_CHECK_FAILED\\n\" + getErrorString()); else print(\"OMOLA_CHECK_OK\\n\"); end if;\nomolaSim := simulate({class});\nprint(\"OMOLA_SIMULATE_RESULT:\" + omolaSim.resultFile + \"\\n\");\nprint(omolaSim.messages + \"\\n\");\nprint(getErrorString());\n"
+        "clearMessages();\nomolaLoaded := loadModel({LIBRARY}, {{\"{LIBRARY_VERSION}\"}});\nif not omolaLoaded then print(\"OMOLA_LOAD_FAILED\\n\" + getErrorString()); end if;\nomolaCheck := checkModel({class});\nif omolaCheck == \"\" then print(\"OMOLA_CHECK_FAILED\\n\" + getErrorString()); else print(\"OMOLA_CHECK_OK\\n\"); end if;\nprint(\"OMOLA_SIMULATE\\n\");\nsimulate({class});\nprint(getErrorString());\n"
     )
 }
 
@@ -233,12 +235,15 @@ fn classify(output: &str) -> (&'static str, Option<&'static str>, Option<String>
             return ("fail", Some(stage), Some(first_error(&lines[at + 1..])));
         }
     }
-    let simulated = lines.iter().enumerate().find_map(|(at, line)| {
-        line.strip_prefix("OMOLA_SIMULATE_RESULT:")
-            .map(|file| (at, file.trim().trim_matches('"')))
+    let simulated = marker("OMOLA_SIMULATE").map(|at| {
+        let file = lines[at + 1..].iter().find_map(|line| {
+            line.split_once("resultFile =")
+                .map(|(_, value)| value.trim().trim_end_matches(',').trim_matches('"'))
+        });
+        (at, file)
     });
     match simulated {
-        Some((_, file)) if !file.is_empty() && marker("OMOLA_CHECK_OK").is_some() => {
+        Some((_, Some(file))) if !file.is_empty() && marker("OMOLA_CHECK_OK").is_some() => {
             ("pass", None, None)
         }
         Some((at, _)) => (
@@ -467,7 +472,7 @@ mod tests {
     #[test]
     fn outcomes_come_from_the_markers() {
         assert_eq!(
-            classify("true\nOMOLA_CHECK_OK\nOMOLA_SIMULATE_RESULT:/tmp/M_res.mat\n\n\n"),
+            classify("true\nOMOLA_CHECK_OK\nOMOLA_SIMULATE\nrecord SimulationResult\n    resultFile = \"/tmp/M_res.mat\",\n    messages = \"\"\nend SimulationResult;\n"),
             ("pass", None, None)
         );
         let (outcome, stage, message) = classify(
@@ -479,7 +484,7 @@ mod tests {
             "[a.mo:3:1-3:9:writable] Error: Variable x not found in scope M."
         );
         let (_, stage, message) = classify(
-            "OMOLA_CHECK_OK\nOMOLA_SIMULATE_RESULT:\nSimulation execution failed for model: M\nLOG_ASSERT | error | Division by zero\n",
+            "OMOLA_CHECK_OK\nOMOLA_SIMULATE\nrecord SimulationResult\n    resultFile = \"\",\n    messages = \"Simulation execution failed for model: M\nLOG_ASSERT | error | Division by zero\n\"\nend SimulationResult;\n",
         );
         assert_eq!(stage, Some("simulate"));
         assert_eq!(message.unwrap(), "LOG_ASSERT | error | Division by zero");
@@ -565,7 +570,10 @@ if grep -q 'checkModel(A.Examples.Broken)' \"$1\"; then
   exit 0
 fi
 echo OMOLA_CHECK_OK
-echo OMOLA_SIMULATE_RESULT:/tmp/Good_res.mat
+echo OMOLA_SIMULATE
+echo 'record SimulationResult'
+echo '    resultFile = \"/tmp/Good_res.mat\",'
+echo 'end SimulationResult;'
 ",
         )
         .unwrap();
