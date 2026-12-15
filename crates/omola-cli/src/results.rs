@@ -576,15 +576,18 @@ pub(crate) fn plot_to_svg(
             source.display()
         )));
     }
-    let result = match extension(source).as_deref() {
-        Some("mat") => omola_core::mat::read_trajectory_file(source),
-        Some("csv") => omola_core::mat::read_csv_trajectory_file(source),
-        _ => return Err(BackendError::InvalidInput(format!(
-            "cannot plot {}: supported results are .mat (OpenModelica or Dymola dsres) and .csv",
-            source.display()
-        ))),
-    }
-    .map_err(|error| BackendError::InvalidInput(error.to_string()))?;
+    let read = match extension(source).as_deref() {
+        Some("mat") => omola_core::mat::read_trajectory_file,
+        Some("csv") => omola_core::mat::read_csv_trajectory_file,
+        _ => {
+            let message = format!(
+                "cannot plot {}: supported results are .mat (OpenModelica or Dymola dsres) and .csv",
+                source.display()
+            );
+            return Err(BackendError::InvalidInput(message));
+        }
+    };
+    let result = read(source).map_err(|error| BackendError::InvalidInput(error.to_string()))?;
     let svg = omola_core::plot::render_svg(&result, variables, width, height).map_err(|error| {
         BackendError::InvalidInput(format!("cannot plot {}: {error}", source.display()))
     })?;
