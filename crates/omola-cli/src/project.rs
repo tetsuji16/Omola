@@ -116,9 +116,11 @@ pub(crate) fn run(args: &[String]) -> Result<String, BackendError> {
             tolerance: None,
             method: None,
             result: Some(&output),
+            result_file: None,
             libraries: &project.libraries,
             package_roots: &project.package_roots,
             parameters: &parameters,
+            initial: &[],
         },
     )?;
     let metadata = crate::results::write_run_metadata(
@@ -127,6 +129,7 @@ pub(crate) fn run(args: &[String]) -> Result<String, BackendError> {
         &project.manifest.entry_model,
         started_at_unix_ms,
         &parameters,
+        &[],
     )?;
     Ok(format!(
         "{}\nRun metadata: {}",

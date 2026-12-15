@@ -20,7 +20,11 @@ pub struct RunMetadata {
     model: String,
     class: String,
     parameters: Vec<String>,
+    /// Dymola `initialNames`/`initialValues` start values applied with `-override`.
+    initial: Vec<String>,
     output_result_file: String,
+    /// File name of `output_result_file`, which is `NAME.mat`/`NAME.csv` for `--result-file`.
+    result_file_name: String,
     solver_settings: String,
     units: String,
 }
@@ -31,6 +35,7 @@ pub fn write_run_metadata(
     class: &str,
     started_at_unix_ms: u128,
     parameters: &[(String, String)],
+    initial: &[(String, String)],
 ) -> Result<PathBuf, BackendError> {
     let result_path =
         result
@@ -62,7 +67,16 @@ pub fn write_run_metadata(
             .iter()
             .map(|(name, value)| format!("{name}={value}"))
             .collect(),
+        initial: initial
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect(),
         output_result_file: result_path.display().to_string(),
+        result_file_name: result_path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string(),
         solver_settings: settings,
         units: "Not reported by the OMC result metadata used by this adapter".into(),
     };
@@ -582,10 +596,13 @@ mod tests {
             "Demo",
             now_unix_ms(),
             &[("gravity".into(), "9.81".into())],
+            &[("height".into(), "1.5".into())],
         )
         .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(json["parameters"][0], "gravity=9.81");
+        assert_eq!(json["initial"][0], "height=1.5");
+        assert_eq!(json["result_file_name"], "sample_res.mat");
         fs::remove_dir_all(dir).unwrap();
     }
 }
