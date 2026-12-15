@@ -29,6 +29,20 @@ omc_version_prefix = "OpenModelica 1.27."
 libraries = []
 
 [[fixtures]]
+id = "bouncing-ball-run-script"
+model = "../../examples/BouncingBall.mo"
+class = "BouncingBall"
+operation = "run-script"
+script = "scripts/bouncing-ball.mos"
+expected = "pass"
+feature_tags = ["dymola-bridge.run-script", "dymola-bridge.simulate-model", "dymola-bridge.translate-model", "omc.simulate"]
+provenance = "Original Omola example and script"
+license = "MIT"
+omc_version_prefix = "OpenModelica 1.27."
+libraries = []
+solver = "dassl"
+
+[[fixtures]]
 id = "msl-first-order-blocks"
 model = "fixtures/MSLFirstOrder.mo"
 class = "MSLFirstOrder"

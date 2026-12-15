@@ -24,14 +24,49 @@ const MAPPINGS: &[Mapping] = &[
         status: "partial",
         omola_equivalent: Some("omola simulate --model FILE.mo --class Modelica.Class [--start-time] [--stop-time] [--number-of-intervals | --output-interval] [--tolerance] [--method] [--parameters] [--initial] [--result-format] [--variable-filter] [--result-file] [--output]"),
         limitation: "Maps the model file, class, startTime, stopTime, numberOfIntervals, outputInterval, tolerance, __Dymola_Algorithm, parameter overrides, initialNames/initialValues (applied as OMC -override in this run), resultFormat, variableFilter and resultFile (the file name only; the directory comes from --output). Values changed inside the Dymola session, such as x.start = 2 after translateModel, must be passed explicitly as initialNames/initialValues; the session itself is not reproduced.",
-        evidence_fixtures: &["bouncing-ball-simulate", "msl-first-order-blocks"],
+        evidence_fixtures: &["bouncing-ball-simulate", "msl-first-order-blocks", "bouncing-ball-run-script"],
     },
     Mapping {
         dymola_function: "translateModel",
         status: "partial",
         omola_equivalent: Some("omola translate --model FILE.mo --class Modelica.Class --output DIRECTORY"),
         limitation: "Runs OMC buildModel and reports the generated executable and init file. translateModel keeps no start values: each buildModel is a separate OMC process, so a later x.start = ... change must be passed to Dymola.simulateModel explicitly through initialNames/initialValues (omola simulate --initial). Dymola's in-memory translated state and changing start values afterwards without re-translating are not mapped.",
-        evidence_fixtures: &["bouncing-ball-translate"],
+        evidence_fixtures: &["bouncing-ball-translate", "bouncing-ball-run-script"],
+    },
+    Mapping {
+        dymola_function: "RunScript",
+        status: "partial",
+        omola_equivalent: Some("omola run-script FILE.mos [--work-dir DIR]"),
+        limitation: "Runs a Dymola .mos script with Omola's own parser (the script is never passed to OMC). Supported commands: cd, openModel, checkModel, translateModel, simulateModel and exit, with literal arguments (strings, numbers, true/false, {...} arrays), positional and named arguments, // and /* */ comments. Each command prints true or false; the script stops at the first false. Any other command, assignment (such as Advanced.* settings) or argument stops the script with FILE:LINE: unsupported Dymola command. simulateModel overwrites its result file as Dymola does.",
+        evidence_fixtures: &["bouncing-ball-run-script"],
+    },
+    Mapping {
+        dymola_function: "openModel",
+        status: "partial",
+        omola_equivalent: Some("openModel(path, mustRead, changeDirectory) inside omola run-script"),
+        limitation: "Records the file for the commands that follow and, with changeDirectory=true (the default), changes the script's working directory to the file's folder. The file is parsed by OMC only when a later check, translate or simulate command loads it, so a syntax error is reported there. mustRead is accepted and has no effect, because every command reloads the opened files.",
+        evidence_fixtures: &["bouncing-ball-run-script"],
+    },
+    Mapping {
+        dymola_function: "cd",
+        status: "partial",
+        omola_equivalent: Some("cd(dir) inside omola run-script"),
+        limitation: "Changes the script's working directory, which relative paths, translateModel output and simulateModel result files use. It does not change the directory of the omola process. A directory that does not exist returns false.",
+        evidence_fixtures: &["bouncing-ball-run-script"],
+    },
+    Mapping {
+        dymola_function: "checkModel",
+        status: "partial",
+        omola_equivalent: Some("checkModel(problem) inside omola run-script; omola check --model FILE.mo --class Modelica.Class"),
+        limitation: "Runs OMC checkModel on the class after loading every opened file. simulate=true (check by translating) is not mapped; use translateModel.",
+        evidence_fixtures: &["bouncing-ball-run-script"],
+    },
+    Mapping {
+        dymola_function: "exit",
+        status: "partial",
+        omola_equivalent: Some("exit() inside omola run-script"),
+        limitation: "Ends the script successfully. An exit status argument is not mapped.",
+        evidence_fixtures: &["bouncing-ball-run-script"],
     },
     Mapping {
         dymola_function: "plot",
@@ -364,7 +399,7 @@ mod tests {
     #[test]
     fn inventory_counts_and_limits_are_explicit() {
         let report = inventory(&["--format".into(), "json".into()]).unwrap();
-        assert!(report.contains("\"partial\": 2"));
+        assert!(report.contains("\"partial\": 7"));
         assert!(report.contains("\"unsupported\": 2"));
         assert!(report.contains("Dymola parity"));
     }
