@@ -1,6 +1,7 @@
 //! Process boundary around an installed OpenModelica Compiler (OMC).
 //! Modelica parsing, translation, and simulation remain the external backend's job.
 
+pub mod linear;
 pub mod mat;
 pub mod plot;
 pub mod session;
@@ -708,6 +709,88 @@ impl Omc {
         parse_translation(result, directory)
     }
 
+    /// Linearise `class` at `time` with OMC `linearize`, writing into `directory`.
+    ///
+    /// OMC simulates from 0 to `time`, linearises there and writes `linear_<Class>.mo`
+    /// into the working directory. The matrices are read back from that file.
+    pub fn linearize_with_sources(
+        &self,
+        sources: &[PathBuf],
+        libraries: &[(String, String)],
+        class: &str,
+        time: f64,
+        directory: &Path,
+    ) -> Result<Linearization, BackendError> {
+        validate_class(class)?;
+        if !time.is_finite() || time < 0.0 {
+            return Err(BackendError::InvalidInput(
+                "linearization time must be a finite number of seconds, 0 or later".into(),
+            ));
+        }
+        let sources = sources
+            .iter()
+            .map(|path| readable_model(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        fs::create_dir_all(directory)?;
+        let directory = directory.canonicalize()?;
+        for stale in linear::candidate_files(&directory, class) {
+            if stale.is_file() {
+                fs::remove_file(&stale)?;
+            }
+        }
+        let mut script = format!(
+            "clearMessages();\ncd(\"{}\");\n",
+            modelica_string(&directory.to_string_lossy())
+        );
+        script.push_str(&load_libraries_script(libraries)?);
+        script.push_str(&user_sources_script(&sources));
+        script.push_str(&format!(
+            "omolaLinear := linearize({class}, stopTime={time:?});\nprint(\"OMOLA_LINEARIZE_RESULT:\" + omolaLinear.resultFile + \"\\n\");\nprint(\"OMOLA_LINEARIZE_MESSAGES:\" + omolaLinear.messages + \"\\n\");\nprint(getErrorString());\n"
+        ));
+        let result = self.run_query_script(&script)?;
+        let Some(file) = linear::candidate_files(&directory, class)
+            .into_iter()
+            .find(|path| path.is_file())
+        else {
+            let mut written: Vec<String> = fs::read_dir(&directory)?
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| {
+                    name.ends_with(".mo") || name.ends_with(".m") || name.ends_with(".mat")
+                })
+                .collect();
+            written.sort();
+            return Err(BackendError::CompilerDiagnostic {
+                version: result.omc_version,
+                output: format!(
+                    "{}\nOMC wrote no linear model file ({}) in {}; model, script and result files there: {}",
+                    result.output,
+                    linear::candidate_files(&directory, class)
+                        .iter()
+                        .filter_map(|path| path.file_name())
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join(" or "),
+                    directory.display(),
+                    if written.is_empty() { "none".to_owned() } else { written.join(", ") }
+                ),
+            });
+        };
+        let text = fs::read_to_string(&file)?;
+        let model = linear::parse_linear_model(&text).map_err(|message| {
+            BackendError::InvalidCompilerResponse {
+                version: result.omc_version.clone(),
+                output: format!("{}: {message}\n{}", file.display(), result.output),
+            }
+        })?;
+        Ok(Linearization {
+            omc_version: result.omc_version,
+            output: result.output,
+            file,
+            model,
+        })
+    }
+
     /// `checkModel(class)` after loading every file in `sources` and the pinned `libraries`.
     pub fn check_with_sources(
         &self,
@@ -1114,6 +1197,16 @@ pub struct Translation {
     pub executable: PathBuf,
     /// The generated `_init.xml` start-value file, inside the build directory.
     pub init_file: PathBuf,
+}
+
+/// What [`Omc::linearize_with_sources`] produced.
+#[derive(Debug, Clone)]
+pub struct Linearization {
+    pub omc_version: String,
+    pub output: String,
+    /// OMC's linear model file (`linear_<Class>.mo`).
+    pub file: PathBuf,
+    pub model: linear::LinearModel,
 }
 
 /// Read the `OMOLA_TRANSLATE_*` markers printed by [`translate_script`].
