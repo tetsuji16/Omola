@@ -4,8 +4,16 @@
 //! The file contains six matrices in this order: `Aclass`, `name`,
 //! `description`, `dataInfo`, `data_1` (parameters / constants) and `data_2`
 //! (time-varying values). This module uses only the Rust standard library and
-//! never invokes OMC. Dymola DSRES files use a related but different layout and
-//! are intentionally rejected unless they are a measured, supported case.
+//! never invokes OMC.
+//!
+//! Dymola's default result file `dsres.mat` uses the same published `Atrajectory`
+//! version 1.1 layout. The reader therefore also accepts the variants that layout
+//! allows and Dymola is documented to use: single-precision `data_1`/`data_2`,
+//! `binNormal` as well as `binTrans`, `time` in column 1 of both data sets, and
+//! negative `dataInfo` indices for sign-inverted aliases. This is tested with files
+//! generated from the format description only; no file written by Dymola itself has
+//! been measured. The older version 1.0 layout (no `description`/`dataInfo`) and the
+//! `.dsres` extension are not read.
 
 use std::{fmt, fs, path::Path};
 
@@ -43,7 +51,7 @@ pub struct MatError(pub String);
 
 impl fmt::Display for MatError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "invalid OpenModelica MAT result: {}", self.0)
+        write!(f, "invalid MAT trajectory result: {}", self.0)
     }
 }
 impl std::error::Error for MatError {}
@@ -195,6 +203,15 @@ pub fn read_trajectory(bytes: &[u8]) -> Result<TrajectoryResult, MatError> {
     let class_rows = aclass.text_rows(false)?;
     if class_rows.first().map(String::as_str) != Some("Atrajectory") {
         return err("Aclass[0] is not `Atrajectory`");
+    }
+    match class_rows.get(1).map(String::as_str) {
+        Some("1.1") => {}
+        Some(version) => {
+            return err(format!(
+                "Atrajectory version `{version}` is not supported; only the version 1.1 layout (name, description, dataInfo, data_1, data_2) is read"
+            ))
+        }
+        None => return err("Aclass has no version row"),
     }
     let transposed = match class_rows.get(3).map(String::as_str) {
         Some("binTrans") => true,
@@ -632,6 +649,143 @@ pub(crate) mod tests {
         let original = read_trajectory(&sample_file()).unwrap();
         let bytes = write_trajectory(&original).unwrap();
         assert_eq!(read_trajectory(&bytes).unwrap(), original);
+    }
+
+    /// Build a result laid out the way the published `Atrajectory` 1.1 description and
+    /// Dymola's `dsres.mat` documentation describe it, written from that description only
+    /// (no Dymola output is used): `time` is column 1 of both `data_1` and `data_2`,
+    /// parameters follow it in `data_1`, and the data sets may be single precision.
+    ///
+    /// Variables: time, p (parameter), q = -p (negated parameter alias), x (state),
+    /// y = -x (negated alias), z (second signal).
+    fn dymola_style_file(transposed: bool, single_precision: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let storage = if transposed { "binTrans" } else { "binNormal" };
+        let rows = ["Atrajectory", "1.1", " ", storage];
+        header(&mut out, 51, rows.len(), 11, "Aclass");
+        for j in 0..11 {
+            for r in rows {
+                out.push(*r.as_bytes().get(j).unwrap_or(&b' '));
+            }
+        }
+        let names = ["time", "p", "q", "x", "y", "z"];
+        let descriptions = ["Time in [s]", "gain", "", "state", "", "second signal"];
+        let text_matrix = |out: &mut Vec<u8>, name: &str, strings: &[&str]| {
+            if transposed {
+                text(out, name, strings);
+            } else {
+                // binNormal: one string per row, stored column-major.
+                let len = strings.iter().map(|s| s.len()).max().unwrap_or(1);
+                header(out, 51, strings.len(), len, name);
+                for j in 0..len {
+                    for s in strings {
+                        out.push(*s.as_bytes().get(j).unwrap_or(&b' '));
+                    }
+                }
+            }
+        };
+        text_matrix(&mut out, "name", &names);
+        text_matrix(&mut out, "description", &descriptions);
+        let info: [[i32; 4]; 6] = [
+            [0, 1, 0, -1],
+            [1, 2, 0, 0],
+            [1, -2, 0, 0],
+            [2, 2, 0, -1],
+            [2, -2, 0, -1],
+            [2, 3, 0, -1],
+        ];
+        // dataInfo is 4 x n in binTrans and n x 4 in binNormal (both column-major).
+        if transposed {
+            header(&mut out, 20, 4, info.len(), "dataInfo");
+            for column in info {
+                for v in column {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        } else {
+            header(&mut out, 20, info.len(), 4, "dataInfo");
+            for field in 0..4 {
+                for row in info {
+                    out.extend_from_slice(&row[field].to_le_bytes());
+                }
+            }
+        }
+        let data_type = if single_precision { 10 } else { 0 };
+        let push = |out: &mut Vec<u8>, value: f64| {
+            if single_precision {
+                out.extend_from_slice(&(value as f32).to_le_bytes());
+            } else {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        };
+        // data_1: (time, p) at start and stop time.
+        let data_1 = [[0.0, 4.0], [2.0, 4.0]];
+        // data_2: (time, x, z) at three samples.
+        let data_2 = [[0.0, 1.0, 0.5], [1.0, 0.5, 0.25], [2.0, 0.25, 0.125]];
+        if transposed {
+            header(&mut out, data_type, 2, data_1.len(), "data_1");
+            for sample in data_1 {
+                for value in sample {
+                    push(&mut out, value);
+                }
+            }
+            header(&mut out, data_type, 3, data_2.len(), "data_2");
+            for sample in data_2 {
+                for value in sample {
+                    push(&mut out, value);
+                }
+            }
+        } else {
+            header(&mut out, data_type, data_1.len(), 2, "data_1");
+            for variable in 0..2 {
+                for sample in data_1 {
+                    push(&mut out, sample[variable]);
+                }
+            }
+            header(&mut out, data_type, data_2.len(), 3, "data_2");
+            for variable in 0..3 {
+                for sample in data_2 {
+                    push(&mut out, sample[variable]);
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn reads_the_dymola_dsres_layout_in_every_documented_variant() {
+        for transposed in [true, false] {
+            for single_precision in [false, true] {
+                let label = format!("transposed={transposed} single={single_precision}");
+                let result = read_trajectory(&dymola_style_file(transposed, single_precision))
+                    .unwrap_or_else(|error| panic!("{label}: {error}"));
+                let names: Vec<_> = result.variables.iter().map(|v| v.name.as_str()).collect();
+                assert_eq!(names, ["time", "p", "q", "x", "y", "z"], "{label}");
+                assert_eq!(result.time, [0.0, 1.0, 2.0], "{label}");
+                // Parameters come from data_1 column 2 and span the whole time grid.
+                assert_eq!(result.series("p").unwrap(), [4.0, 4.0, 4.0], "{label}");
+                assert!(result.variables[1].is_parameter, "{label}");
+                // A negative dataInfo index is a sign-inverted alias, for data_1 and data_2.
+                assert_eq!(result.series("q").unwrap(), [-4.0, -4.0, -4.0], "{label}");
+                assert_eq!(result.series("x").unwrap(), [1.0, 0.5, 0.25], "{label}");
+                assert_eq!(result.series("y").unwrap(), [-1.0, -0.5, -0.25], "{label}");
+                assert_eq!(result.series("z").unwrap(), [0.5, 0.25, 0.125], "{label}");
+                assert!(!result.variables[5].is_parameter, "{label}");
+                assert_eq!(result.variables[5].description, "second signal", "{label}");
+                assert_eq!(result.variables[0].description, "Time in [s]", "{label}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_atrajectory_layouts_other_than_version_1_1() {
+        let mut bytes = dymola_style_file(true, false);
+        // Aclass row 2 holds the version; patch "1.1" to "1.0" in its column-major text.
+        let header_len = 20 + "Aclass".len() + 1;
+        // Characters of row 2 are at column j: header_len + j * 4 + 1.
+        bytes[header_len + 2 * 4 + 1] = b'0';
+        let error = read_trajectory(&bytes).unwrap_err().to_string();
+        assert!(error.contains("version `1.0`"), "{error}");
     }
 
     #[test]
