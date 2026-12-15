@@ -40,6 +40,11 @@ struct Fixture {
     linearize_a: Option<Vec<Vec<f64>>>,
     /// `sweep` fixtures: one simulation per value, applied as the start value of `name`.
     sweep_start: Option<SweepStart>,
+    /// `compliance` fixtures: the Modelica-Compliance category to run, from the
+    /// `ModelicaCompliance` directory named by `OMOLA_MODELICA_COMPLIANCE`.
+    compliance_category: Option<String>,
+    /// `compliance` fixtures: the most tests that may end other than `shouldPass` says.
+    compliance_max_fail: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,6 +122,9 @@ pub fn run(args: &[String]) -> Result<(String, bool), BackendError> {
         // A measurement: failing examples are counted in the report, not a command error.
         return crate::msl::run(&args[1..]).map(|text| (text, false));
     }
+    if args.first().map(String::as_str) == Some("modelica-compliance") {
+        return crate::compliance::run(&args[1..]).map(|text| (text, false));
+    }
     let (manifest_path, format) = parse_args(args)?;
     let manifest_text = fs::read_to_string(&manifest_path).map_err(|error| {
         BackendError::InvalidInput(format!(
@@ -165,6 +173,10 @@ pub fn run(args: &[String]) -> Result<(String, bool), BackendError> {
                 fixture.omc_version_prefix.as_deref().unwrap_or_default(),
                 omc_version.as_deref().unwrap_or("unknown")
             );
+        } else if fixture.operation.as_deref() == Some("compliance") {
+            let omc = backend.as_ref().expect("checked above");
+            result.omc_version = omc_version.clone();
+            compliance_fixture(omc, fixture, &mut result);
         } else {
             let omc = backend.as_ref().expect("checked above");
             let source = manifest_dir.join(fixture.model.as_deref().unwrap_or_default());
@@ -384,7 +396,25 @@ fn validate_manifest(manifest: &Manifest, path: &Path) -> Result<(), BackendErro
                     "is required for skipped fixtures",
                 ));
             }
+        } else if fixture.operation.as_deref() == Some("compliance") {
+            if fixture
+                .compliance_category
+                .as_deref()
+                .is_none_or(|category| category.trim().is_empty())
+                || fixture.compliance_max_fail.is_none()
+            {
+                return Err(invalid(
+                    &field("compliance_category"),
+                    "and compliance_max_fail are required for compliance fixtures",
+                ));
+            }
         } else {
+            if fixture.compliance_category.is_some() || fixture.compliance_max_fail.is_some() {
+                return Err(invalid(
+                    &field("compliance_category"),
+                    "is only allowed for compliance fixtures",
+                ));
+            }
             if fixture
                 .model
                 .as_deref()
@@ -618,6 +648,44 @@ fn linearize_fixture(
         },
         temp,
     ))
+}
+
+/// Run a Modelica-Compliance category and pass when at most `compliance_max_fail` tests
+/// end other than their `shouldPass` says. Without a checkout the fixture is skipped.
+fn compliance_fixture(omc: &Omc, fixture: &Fixture, result: &mut FixtureResult) {
+    let category = fixture.compliance_category.as_deref().unwrap_or_default();
+    let max_fail = fixture.compliance_max_fail.unwrap_or(0);
+    let Some(library) = crate::compliance::library_from(None).filter(|dir| dir.is_dir()) else {
+        result.outcome = "skip".into();
+        result.message = format!(
+            "set {} to the ModelicaCompliance directory of a checkout of commit {} to run this fixture",
+            crate::compliance::LIBRARY_ENV,
+            crate::compliance::PINNED_COMMIT
+        );
+        return;
+    };
+    match crate::compliance::run_category(
+        omc,
+        &library,
+        category,
+        std::time::Duration::from_secs(60),
+        4,
+    ) {
+        Ok(report) => {
+            let summary = crate::compliance::summary(&report);
+            if report.fail <= max_fail {
+                result.outcome = "pass".into();
+                result.message = format!("{summary} (at most {max_fail} may differ)");
+            } else {
+                result.outcome = "fail".into();
+                result.message = format!("{summary}; more than the {max_fail} allowed");
+            }
+        }
+        Err(error) => {
+            result.outcome = "fail".into();
+            result.message = error.to_string();
+        }
+    }
 }
 
 /// Simulate the fixture once per value of `sweep.name`, applied as a start value the way

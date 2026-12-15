@@ -1,8 +1,8 @@
 # Required, measured corpus for the current 0.x release gate.
 # Update this policy only with corresponding fixture and evidence review.
-minimum_pass = 8
+minimum_pass = 9
 maximum_fail = 0
-maximum_skip = 2
+maximum_skip = 1
 required_fixtures = [
   "bouncing-ball-simulate",
   "bouncing-ball-translate",
@@ -12,4 +12,5 @@ required_fixtures = [
   "first-order-linearize",
   "first-order-sweep",
   "invalid-syntax-diagnostic",
+  "modelica-compliance-connections-declarations",
 ]

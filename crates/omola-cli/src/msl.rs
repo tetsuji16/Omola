@@ -151,6 +151,7 @@ pub fn run(args: &[String]) -> Result<String, BackendError> {
         options.timeout,
         options.jobs,
         options.budget,
+        &class_script,
     );
     let report = Report {
         schema_version: 1,
@@ -235,6 +236,9 @@ fn classify(output: &str) -> (&'static str, Option<&'static str>, Option<String>
             return ("fail", Some(stage), Some(first_error(&lines[at + 1..])));
         }
     }
+    if marker("OMOLA_CHECK_OK").is_some() && marker("OMOLA_CHECK_ONLY").is_some() {
+        return ("pass", None, None);
+    }
     let simulated = marker("OMOLA_SIMULATE").map(|at| {
         let file = lines[at + 1..].iter().find_map(|line| {
             line.split_once("resultFile =")
@@ -263,7 +267,7 @@ fn classify(output: &str) -> (&'static str, Option<&'static str>, Option<String>
 }
 
 /// The first line that names an error, else the first non-empty line, shortened.
-fn first_error(lines: &[&str]) -> String {
+pub(crate) fn first_error(lines: &[&str]) -> String {
     let line = lines
         .iter()
         .find(|line| line.contains("Error") || line.contains("error"))
@@ -282,7 +286,7 @@ fn first_error(lines: &[&str]) -> String {
 }
 
 /// Run one class in its own OMC process, killed after `timeout`.
-fn run_class(omc: &Omc, class: &str, timeout: Duration) -> ClassResult {
+fn run_class(omc: &Omc, class: &str, script: &str, timeout: Duration) -> ClassResult {
     let started = Instant::now();
     let flag = Arc::new(AtomicBool::new(false));
     let (done, wait) = mpsc::channel::<()>();
@@ -292,10 +296,7 @@ fn run_class(omc: &Omc, class: &str, timeout: Duration) -> ClassResult {
             timer_flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     });
-    let result = omc
-        .clone()
-        .with_cancel_flag(flag)
-        .run_query_script(&class_script(class));
+    let result = omc.clone().with_cancel_flag(flag).run_query_script(script);
     drop(done);
     let _ = timer.join();
     let seconds = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
@@ -321,7 +322,10 @@ fn run_class(omc: &Omc, class: &str, timeout: Duration) -> ClassResult {
     }
 }
 
-/// Run every class on `jobs` worker threads. Classes not started before `budget` runs out
+/// Run every class on `jobs` worker threads, each with the OMC script that `script`
+/// writes for it. [`classify`] reads the markers the script prints: `OMOLA_CHECK_OK` and a
+/// `simulate` record with a result file (or `OMOLA_CHECK_ONLY` for a check-only script) for a
+/// pass, else a failure marker. Classes not started before `budget` runs out
 /// are recorded as skipped. The results keep the order of `classes`.
 pub(crate) fn run_classes(
     omc: &Omc,
@@ -329,6 +333,7 @@ pub(crate) fn run_classes(
     timeout: Duration,
     jobs: usize,
     budget: Option<Duration>,
+    script: &(dyn Fn(&str) -> String + Sync),
 ) -> Vec<ClassResult> {
     let started = Instant::now();
     let next = Mutex::new(0usize);
@@ -354,7 +359,7 @@ pub(crate) fn run_classes(
                         message: Some("not started: the time budget ran out".into()),
                     }
                 } else {
-                    run_class(omc, class, timeout)
+                    run_class(omc, class, &script(class), timeout)
                 };
                 eprintln!(
                     "[{}/{}] {} {}",
@@ -384,7 +389,7 @@ fn totals(results: &[ClassResult]) -> Totals {
     }
 }
 
-fn percent(part: usize, whole: usize) -> String {
+pub(crate) fn percent(part: usize, whole: usize) -> String {
     if whole == 0 {
         "0%".into()
     } else {
@@ -435,7 +440,7 @@ fn markdown(report: &Report) -> String {
 }
 
 /// `YYYY-MM-DD` of `time` in UTC.
-fn utc_date(time: SystemTime) -> String {
+pub(crate) fn utc_date(time: SystemTime) -> String {
     let days = time
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|duration| duration.as_secs() / 86_400)
@@ -583,7 +588,14 @@ echo 'end SimulationResult;'
             .map(String::from)
             .to_vec();
         let started = Instant::now();
-        let results = run_classes(&omc, &classes, Duration::from_secs(1), 1, None);
+        let results = run_classes(
+            &omc,
+            &classes,
+            Duration::from_secs(1),
+            1,
+            None,
+            &class_script,
+        );
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "{:?}",
@@ -612,6 +624,7 @@ echo 'end SimulationResult;'
             Duration::from_secs(1),
             2,
             Some(Duration::ZERO),
+            &class_script,
         );
         assert_eq!(skipped[0].outcome, "skip");
         let _ = fs::remove_dir_all(&dir);

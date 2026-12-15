@@ -119,12 +119,15 @@ libraries = []
 
 [[fixtures]]
 id = "modelica-compliance-connections-declarations"
-expected = "skip"
+operation = "compliance"
+expected = "pass"
 feature_tags = ["modelica.connections", "modelica.compliance.connections-declarations"]
 provenance = "Modelica Association Modelica-Compliance@9734eb101c1adf3bc59ee2ec999e53fffbc13f4b; Connections.Declarations category, linked to Modelica Specification 3.6 section 9.1-9.2; https://github.com/modelica/Modelica-Compliance"
-license = "Modelica License 2 (upstream LICENSE); source not redistributed"
+license = "Modelica License 2 (upstream LICENSE); source not redistributed, CI checks it out at the pinned commit"
+omc_version_prefix = "OpenModelica 1.27."
 libraries = ["ModelicaCompliance @ 9734eb101c1adf3bc59ee2ec999e53fffbc13f4b"]
-skip_reason = "Upstream suite is pinned and mapped but not staged: its package/test harness is not integrated into this bounded runner"
+compliance_category = "Connections.Declarations"
+compliance_max_fail = 16
 
 [[fixtures]]
 id = "excluded-vendor-library-example"

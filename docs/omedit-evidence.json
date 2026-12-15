@@ -2,7 +2,7 @@
   "schema_version": 1,
   "hash_format": "utf-8-crlf-to-lf-v1",
   "manifest": "Omola Modelica 3.6 / MSL 4.1.0 bounded corpus",
-  "manifest_sha256": "c5dbcf9c0e9954b706325d06738f2485832ebef11afc0168e0d4be5047d3bdf5",
+  "manifest_sha256": "4c8c5db895e90bb99e1499300523d01340bdee3746736d84423d1123c4b9625d",
   "environment": {
     "os": "Ubuntu 22.04 amd64 OpenModelica container baseline (not the current CI runner)",
     "omc_version": "1.27.1",
@@ -79,7 +79,7 @@
       "id": "modelica-compliance-connections-declarations",
       "status": "UNVERIFIED",
       "evidence_kind": "manual",
-      "note": "Pinned upstream case is not staged in this bounded runner and has no redistributed model file."
+      "note": "Headless OMC run of the pinned upstream category, checked out in CI and not redistributed; OMEdit was not used."
     },
     {
       "id": "excluded-vendor-library-example",
