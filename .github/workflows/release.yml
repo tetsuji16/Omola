@@ -73,6 +73,12 @@ jobs:
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+        # docs/releases/<tag>.md, when present, is the release text; otherwise a short default.
         run: |
-          gh release create "${GITHUB_REF_NAME}" dist/* --title "Omola ${GITHUB_REF_NAME}" \
-            --notes "Desktop workbench and CLI. Install OpenModelica and the Modelica Standard Library with scripts/setup-* (see docs/install.md). Not affiliated with Dassault Systemes; no Dymola compatibility claim."
+          notes="docs/releases/${GITHUB_REF_NAME}.md"
+          if [ -f "$notes" ]; then
+            gh release create "${GITHUB_REF_NAME}" dist/* --title "Omola ${GITHUB_REF_NAME}" --notes-file "$notes"
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/* --title "Omola ${GITHUB_REF_NAME}" \
+              --notes "Desktop workbench and CLI. Install OpenModelica and the Modelica Standard Library with scripts/setup-* (see docs/install.md). Not affiliated with Dassault Systemes; no Dymola compatibility claim."
+          fi
