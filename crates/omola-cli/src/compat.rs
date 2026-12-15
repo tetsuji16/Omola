@@ -165,6 +165,8 @@ pub fn run(args: &[String]) -> Result<(String, bool), BackendError> {
                     simulate_fixture(omc, &source, class, fixture.stop_time.unwrap_or(1.0))
                         .map(|(command, temp)| (command, Some(temp)))
                 }
+                Some("translate") => translate_fixture(omc, &source, class)
+                    .map(|(command, temp)| (command, Some(temp))),
                 _ => unreachable!("operation validated"),
             };
             result.omc_version = omc_version.clone();
@@ -365,8 +367,14 @@ fn validate_manifest(manifest: &Manifest, path: &Path) -> Result<(), BackendErro
                     "is required unless expected is skip",
                 ));
             }
-            if !matches!(fixture.operation.as_deref(), Some("check" | "simulate")) {
-                return Err(invalid(&field("operation"), "must be check or simulate"));
+            if !matches!(
+                fixture.operation.as_deref(),
+                Some("check" | "simulate" | "translate")
+            ) {
+                return Err(invalid(
+                    &field("operation"),
+                    "must be check, simulate or translate",
+                ));
             }
             if fixture.operation.as_deref() == Some("simulate")
                 && (!fixture.stop_time.unwrap_or(1.0).is_finite()
@@ -435,12 +443,7 @@ fn base_result(fixture: &Fixture, spec_version: &str, manifest_path: &Path) -> F
     }
 }
 
-fn simulate_fixture(
-    omc: &Omc,
-    source: &Path,
-    class: &str,
-    stop_time: f64,
-) -> Result<(CommandResult, TempResult), BackendError> {
+fn temp_result() -> Result<TempResult, BackendError> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -452,7 +455,50 @@ fn simulate_fixture(
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     fs::create_dir(&directory)?;
-    let temp = TempResult { directory };
+    Ok(TempResult { directory })
+}
+
+/// Build the fixture with `buildModel` (Dymola `translateModel`) and require both the
+/// executable and its init file to exist on disk.
+fn translate_fixture(
+    omc: &Omc,
+    source: &Path,
+    class: &str,
+) -> Result<(CommandResult, TempResult), BackendError> {
+    let temp = temp_result()?;
+    let built = omc.translate(source, class, &temp.directory)?;
+    let executable = [
+        built.executable.clone(),
+        built.executable.with_extension("exe"),
+    ];
+    if !executable.iter().any(|path| path.is_file()) || !built.init_file.is_file() {
+        return Err(BackendError::CompilerDiagnostic {
+            version: built.omc_version,
+            output: format!(
+                "buildModel reported {} and {}, but they are not both on disk\n{}",
+                built.executable.display(),
+                built.init_file.display(),
+                built.output
+            ),
+        });
+    }
+    Ok((
+        CommandResult {
+            omc_version: built.omc_version,
+            output: built.output,
+            result_file: None,
+        },
+        temp,
+    ))
+}
+
+fn simulate_fixture(
+    omc: &Omc,
+    source: &Path,
+    class: &str,
+    stop_time: f64,
+) -> Result<(CommandResult, TempResult), BackendError> {
+    let temp = temp_result()?;
     let result = omc.simulate(
         source,
         class,

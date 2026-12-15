@@ -293,28 +293,12 @@ pub(crate) fn translate(args: &[String]) -> Result<String, BackendError> {
         None => std::env::current_dir()?.join(omola_core::unique_name("build")),
     };
     std::fs::create_dir_all(&directory)?;
-    let script = omola_core::translate_script(&model, &class, &directory)?;
-    let result = Omc::discover()?.run_query_script(&script)?;
-    let mut executable = String::new();
-    let mut init_file = String::new();
-    for line in result.output.lines() {
-        if let Some(value) = line.trim().strip_prefix("OMOLA_TRANSLATE_EXECUTABLE:") {
-            executable = value.trim().to_owned();
-        } else if let Some(value) = line.trim().strip_prefix("OMOLA_TRANSLATE_INIT:") {
-            init_file = value.trim().to_owned();
-        }
-    }
-    if executable.is_empty() || init_file.is_empty() {
-        return Err(BackendError::CompilerDiagnostic {
-            version: result.omc_version,
-            output: result.output,
-        });
-    }
+    let built = Omc::discover()?.translate(&model, &class, &directory)?;
     Ok(format!(
         "{}\nTranslation: succeeded\nExecutable: {}\nInit file: {}\nDirectory: {}\n",
-        result.omc_version,
-        directory.join(&executable).display(),
-        directory.join(&init_file).display(),
+        built.omc_version,
+        built.executable.display(),
+        built.init_file.display(),
         directory.display()
     ))
 }
