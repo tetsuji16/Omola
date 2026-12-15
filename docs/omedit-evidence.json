@@ -2,7 +2,7 @@
   "schema_version": 1,
   "hash_format": "utf-8-crlf-to-lf-v1",
   "manifest": "Omola Modelica 3.6 / MSL 4.1.0 bounded corpus",
-  "manifest_sha256": "ed32fc76009a66bf9ce0db689558a7f608ea9afc2b7971b1d47f5a3f7edd4214",
+  "manifest_sha256": "c5dbcf9c0e9954b706325d06738f2485832ebef11afc0168e0d4be5047d3bdf5",
   "environment": {
     "os": "Ubuntu 22.04 amd64 OpenModelica container baseline (not the current CI runner)",
     "omc_version": "1.27.1",
@@ -58,6 +58,14 @@
       "model_sha256": "02dc218fd2504f68f2f69cd18ce5a77d6129f1b5da518f828a4ca1bbb1228667",
       "evidence_kind": "manual",
       "note": "Headless OMC linearize fixture; OMEdit linearization was not used or visually inspected."
+    },
+    {
+      "id": "first-order-sweep",
+      "status": "UNVERIFIED",
+      "model": "fixtures/FirstOrder.mo",
+      "model_sha256": "02dc218fd2504f68f2f69cd18ce5a77d6129f1b5da518f828a4ca1bbb1228667",
+      "evidence_kind": "manual",
+      "note": "Headless OMC start-value sweep fixture; OMEdit was not used or visually inspected."
     },
     {
       "id": "invalid-syntax-diagnostic",

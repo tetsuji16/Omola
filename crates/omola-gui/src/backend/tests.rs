@@ -60,23 +60,6 @@ fn translate_job_reports_success_through_fake_omc() {
 }
 
 #[test]
-fn sweep_values_are_evenly_spaced_and_validated() {
-    assert_eq!(
-        sweep_values(0.0, 1.0, 5).unwrap(),
-        [0.0, 0.25, 0.5, 0.75, 1.0]
-    );
-    let values = sweep_values(0.1, 0.3, 3).unwrap();
-    assert_eq!(values.len(), 3);
-    assert_eq!(values[2], 0.3, "the last value is exactly To");
-    assert_eq!(sweep_values(1.0, 0.0, 2).unwrap(), [1.0, 0.0]);
-    assert!(sweep_values(0.0, 1.0, 1).is_err());
-    assert!(sweep_values(0.0, 1.0, MAX_SWEEP_POINTS + 1).is_err());
-    assert!(sweep_values(0.0, 0.0, 3).is_err());
-    assert!(sweep_values(f64::NAN, 1.0, 3).is_err());
-    assert!(sweep_values(0.0, f64::INFINITY, 3).is_err());
-}
-
-#[test]
 fn copy_result_file_refuses_to_overwrite() {
     let dir = std::env::temp_dir().join(format!("omola-copy-result-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -142,7 +125,7 @@ fn sweep_bouncing_ball_e_with_real_omc() {
     let root = std::env::temp_dir().join(format!("omola-gui-real-sweep-{}", std::process::id()));
     let worker = Worker::spawn(root.join("work"), || {});
     let mut heights = Vec::new();
-    for value in sweep_values(0.5, 0.9, 2).unwrap() {
+    for value in [0.5, 0.9] {
         worker.submit(Job::Simulate {
             class: "BouncingBall".into(),
             context: ClassContext {

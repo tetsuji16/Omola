@@ -2,6 +2,7 @@
 
 - 難易度: 難 / 依存: G14(結果の Keep/Close)、G44 / 触るファイル: `crates/omola-gui/src/backend.rs`, `src/app.rs`, `src/ui/dialogs.rs`, `src/ui/chrome.rs`
 - 先に `docs/issues/gui/README.md` を読むこと。
+- その後 issue #162 で、複数のパラメータの全組み合わせを掃引できるように広げた(値は `1, 2, 3` または `from:to:points`)。現在の仕様は [docs/parameter-sweeps.md](../../parameter-sweeps.md)。
 
 ## 背景(2026-11-12 のコード全体見直しで判明)
 

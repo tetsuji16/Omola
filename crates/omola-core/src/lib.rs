@@ -5,6 +5,7 @@ pub mod linear;
 pub mod mat;
 pub mod plot;
 pub mod session;
+pub mod sweep;
 
 use std::{
     env,

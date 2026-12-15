@@ -1,4 +1,4 @@
-use omola_core::{BackendError, CommandResult, Omc};
+use omola_core::{BackendError, CommandResult, Omc, SimulationConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -38,6 +38,14 @@ struct Fixture {
     /// `linearize` fixtures: the expected A matrix, compared with an absolute tolerance
     /// of [`LINEAR_TOLERANCE`]. `stop_time` is the linearization time (default 0).
     linearize_a: Option<Vec<Vec<f64>>>,
+    /// `sweep` fixtures: one simulation per value, applied as the start value of `name`.
+    sweep_start: Option<SweepStart>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SweepStart {
+    name: String,
+    values: Vec<f64>,
 }
 
 /// Absolute tolerance for comparing a linearized A matrix with the manifest.
@@ -181,6 +189,14 @@ pub fn run(args: &[String]) -> Result<(String, bool), BackendError> {
                     class,
                     fixture.stop_time.unwrap_or(0.0),
                     fixture.linearize_a.as_deref(),
+                )
+                .map(|(command, temp)| (command, Some(temp))),
+                Some("sweep") => sweep_fixture(
+                    omc,
+                    &source,
+                    class,
+                    fixture.stop_time.unwrap_or(1.0),
+                    fixture.sweep_start.as_ref(),
                 )
                 .map(|(command, temp)| (command, Some(temp))),
                 Some("run-script") => run_script_fixture(
@@ -391,11 +407,22 @@ fn validate_manifest(manifest: &Manifest, path: &Path) -> Result<(), BackendErro
             }
             if !matches!(
                 fixture.operation.as_deref(),
-                Some("check" | "simulate" | "translate" | "run-script" | "linearize")
+                Some("check" | "simulate" | "translate" | "run-script" | "linearize" | "sweep")
             ) {
                 return Err(invalid(
                     &field("operation"),
-                    "must be check, simulate, translate, run-script or linearize",
+                    "must be check, simulate, translate, run-script, linearize or sweep",
+                ));
+            }
+            if (fixture.operation.as_deref() == Some("sweep"))
+                != fixture
+                    .sweep_start
+                    .as_ref()
+                    .is_some_and(|sweep| sweep.values.len() >= 2)
+            {
+                return Err(invalid(
+                    &field("sweep_start"),
+                    "with at least two values is required for sweep fixtures and only allowed there",
                 ));
             }
             if fixture.linearize_a.is_some() && fixture.operation.as_deref() != Some("linearize") {
@@ -415,9 +442,11 @@ fn validate_manifest(manifest: &Manifest, path: &Path) -> Result<(), BackendErro
                     "is required for run-script fixtures and only allowed there",
                 ));
             }
-            if matches!(fixture.operation.as_deref(), Some("simulate" | "linearize"))
-                && (!fixture.stop_time.unwrap_or(1.0).is_finite()
-                    || fixture.stop_time.unwrap_or(1.0) < 0.0)
+            if matches!(
+                fixture.operation.as_deref(),
+                Some("simulate" | "linearize" | "sweep")
+            ) && (!fixture.stop_time.unwrap_or(1.0).is_finite()
+                || fixture.stop_time.unwrap_or(1.0) < 0.0)
             {
                 return Err(invalid(&field("stop_time"), "must be finite"));
             }
@@ -581,6 +610,86 @@ fn linearize_fixture(
         CommandResult {
             omc_version: linear.omc_version,
             output: linear.output,
+            result_file: None,
+        },
+        temp,
+    ))
+}
+
+/// Simulate the fixture once per value of `sweep.name`, applied as a start value the way
+/// `omola sweep` and `Dymola.simulateMultiExtendedModel` apply it, and check that every
+/// run wrote a result whose final value of that variable differs from the other runs,
+/// so a start value that was silently ignored fails the fixture.
+fn sweep_fixture(
+    omc: &Omc,
+    source: &Path,
+    class: &str,
+    stop_time: f64,
+    sweep: Option<&SweepStart>,
+) -> Result<(CommandResult, TempResult), BackendError> {
+    let sweep = sweep.ok_or_else(|| BackendError::InvalidInput("missing sweep_start".into()))?;
+    let temp = temp_result()?;
+    let mut finals: Vec<f64> = Vec::new();
+    let mut output = String::new();
+    let mut omc_version = String::new();
+    for (index, value) in sweep.values.iter().enumerate() {
+        let initial = [(sweep.name.clone(), value.to_string())];
+        let result = omc.simulate_class_with_sources(
+            &[source.to_path_buf()],
+            class,
+            SimulationConfig {
+                stop_time,
+                start_time: None,
+                number_of_intervals: None,
+                csv_output: None,
+                tolerance: None,
+                method: None,
+                result: Some(&temp.directory.join(format!("run-{:03}", index + 1))),
+                result_file: None,
+                libraries: &[],
+                package_roots: &[],
+                parameters: &[],
+                initial: &initial,
+            },
+        )?;
+        let path = result.result_file.clone().ok_or_else(|| {
+            BackendError::InvalidInput(format!("run {} wrote no result file", index + 1))
+        })?;
+        let trajectory = omola_core::mat::read_trajectory_file(&path)
+            .map_err(|error| BackendError::InvalidInput(error.to_string()))?;
+        let last = trajectory
+            .series(&sweep.name)
+            .and_then(|series| series.last().copied())
+            .ok_or_else(|| {
+                BackendError::InvalidInput(format!(
+                    "run {} result has no variable `{}`",
+                    index + 1,
+                    sweep.name
+                ))
+            })?;
+        if finals
+            .iter()
+            .any(|earlier| (earlier - last).abs() <= 1e-9 * last.abs().max(1.0))
+        {
+            return Err(BackendError::InvalidInput(format!(
+                "run {} ({} = {value}) ended with the same `{}` as an earlier run; the start value was not applied",
+                index + 1,
+                sweep.name,
+                sweep.name
+            )));
+        }
+        finals.push(last);
+        output.push_str(&format!(
+            "run {}: {} = {value} -> final {last}\n",
+            index + 1,
+            sweep.name
+        ));
+        omc_version = result.omc_version;
+    }
+    Ok((
+        CommandResult {
+            omc_version,
+            output,
             result_file: None,
         },
         temp,

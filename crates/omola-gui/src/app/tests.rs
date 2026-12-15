@@ -1,7 +1,7 @@
 //! Unit tests of the application state (no window is opened).
 
 use super::simulation::merge_overrides;
-use super::sweep::sweep_value_text;
+use super::sweep::{sweep_value_text, SweepRow};
 use super::text_tools::{parse_goto_line, replace_all};
 use super::*;
 
@@ -1466,23 +1466,37 @@ fn sweep_value_text_is_short() {
     assert_eq!(sweep_value_text(10.0), "10");
 }
 
+/// A one-parameter sweep from `from` to `to`, as typed into the dialog.
+fn start_range_sweep(
+    app: &mut OmolaApp,
+    parameter: &str,
+    from: &str,
+    to: &str,
+    points: &str,
+) -> Result<(), String> {
+    app.start_sweep_rows(&[SweepRow {
+        parameter: parameter.into(),
+        values: format!("{from}:{to}:{points}"),
+    }])
+}
+
 #[test]
 fn sweep_input_is_validated() {
     let mut app = history_app();
-    assert!(app.start_sweep("", "0", "1", "3").is_err());
-    assert!(app.start_sweep("e", "x", "1", "3").is_err());
-    assert!(app.start_sweep("e", "0", "", "3").is_err());
-    assert!(app.start_sweep("e", "0", "1", "1.5").is_err());
-    assert!(app.start_sweep("e", "0", "1", "1").is_err());
-    assert!(app.start_sweep("e", "0", "0", "3").is_err());
-    assert!(app.start_sweep("e; system(1)", "0", "1", "3").is_err());
+    assert!(start_range_sweep(&mut app, "", "0", "1", "3").is_err());
+    assert!(start_range_sweep(&mut app, "e", "x", "1", "3").is_err());
+    assert!(start_range_sweep(&mut app, "e", "0", "", "3").is_err());
+    assert!(start_range_sweep(&mut app, "e", "0", "1", "1.5").is_err());
+    assert!(start_range_sweep(&mut app, "e", "0", "1", "1").is_err());
+    assert!(start_range_sweep(&mut app, "e", "0", "0", "3").is_err());
+    assert!(start_range_sweep(&mut app, "e; system(1)", "0", "1", "3").is_err());
     assert!(app.sweep.is_none());
 
     app.busy = true;
-    assert!(app.start_sweep("e", "0", "1", "3").is_err());
+    assert!(start_range_sweep(&mut app, "e", "0", "1", "3").is_err());
     app.busy = false;
     app.active = None;
-    assert!(app.start_sweep("e", "0", "1", "3").is_err());
+    assert!(start_range_sweep(&mut app, "e", "0", "1", "3").is_err());
 }
 
 /// What `handle_events` does for `Event::SimulationFinished`.
@@ -1496,10 +1510,10 @@ fn finish_sweep_run(app: &mut OmolaApp) {
 fn sweep_runs_every_value_and_keeps_all_results() {
     let mut app = history_app();
     app.keep_results = 1;
-    assert_eq!(app.start_sweep(" e ", "0", "1", "3"), Ok(()));
+    assert_eq!(start_range_sweep(&mut app, " e ", "0", "1", "3"), Ok(()));
     let plan = app.sweep.clone().unwrap();
-    assert_eq!(plan.parameter, "e");
-    assert_eq!(plan.values, [0.0, 0.5, 1.0]);
+    assert_eq!(plan.parameters, ["e"]);
+    assert_eq!(plan.runs, [[0.0], [0.5], [1.0]]);
     assert_eq!(plan.next, 1);
 
     // A plain Simulate does not cut into the sweep.
@@ -1524,7 +1538,7 @@ fn sweep_runs_every_value_and_keeps_all_results() {
 #[test]
 fn a_failed_sweep_run_stops_the_sweep() {
     let mut app = history_app();
-    app.start_sweep("e", "0", "1", "3").unwrap();
+    start_range_sweep(&mut app, "e", "0", "1", "3").unwrap();
     finish_sweep_run(&mut app);
     app.sweep_run_failed("A");
     assert!(app.sweep.is_none());
@@ -1545,12 +1559,67 @@ fn a_failed_sweep_run_stops_the_sweep() {
 fn the_sweep_dialog_starts_with_an_edited_parameter() {
     let mut app = history_app();
     app.open_sweep_dialog();
-    assert_eq!(app.sweep_dialog.as_ref().unwrap().parameter, "");
+    assert_eq!(
+        app.sweep_dialog.as_ref().unwrap().rows,
+        [SweepRow::default()]
+    );
     app.pending_overrides.insert("e".into(), "0.7".into());
     app.open_sweep_dialog();
     let dialog = app.sweep_dialog.clone().unwrap();
-    assert_eq!(dialog.parameter, "e");
-    assert_eq!(dialog.points, "5");
+    assert_eq!(dialog.rows.len(), 1);
+    assert_eq!(dialog.rows[0].parameter, "e");
+}
+
+#[test]
+fn a_two_parameter_sweep_runs_every_combination() {
+    let mut app = history_app();
+    let rows = [
+        SweepRow {
+            parameter: "e".into(),
+            values: "0.5, 0.7".into(),
+        },
+        SweepRow {
+            parameter: "h".into(),
+            values: "1:2:2".into(),
+        },
+        SweepRow::default(),
+    ];
+    assert_eq!(app.start_sweep_rows(&rows), Ok(()));
+    let plan = app.sweep.clone().unwrap();
+    assert_eq!(plan.parameters, ["e", "h"]);
+    assert_eq!(plan.runs, [[0.5, 1.0], [0.5, 2.0], [0.7, 1.0], [0.7, 2.0]]);
+    for _ in 0..4 {
+        finish_sweep_run(&mut app);
+    }
+    assert!(has_log(&app, LogLevel::Info, "Sweep finished: 4 runs."));
+    let labels: Vec<&str> = app.runs.iter().map(|r| r.label.as_str()).collect();
+    assert!(labels[0].ends_with("[e=0.5, h=1]"), "{labels:?}");
+    assert!(labels[3].ends_with("[e=0.7, h=2]"), "{labels:?}");
+}
+
+#[test]
+fn sweep_rows_are_validated() {
+    let mut app = history_app();
+    let row = |parameter: &str, values: &str| SweepRow {
+        parameter: parameter.into(),
+        values: values.into(),
+    };
+    assert!(app.start_sweep_rows(&[]).is_err());
+    assert!(app.start_sweep_rows(&[row("", "1, 2")]).is_err());
+    assert!(app.start_sweep_rows(&[row("e", "1, x")]).is_err());
+    assert!(
+        app.start_sweep_rows(&[row("e", "1")]).is_err(),
+        "one run is no sweep"
+    );
+    assert!(app
+        .start_sweep_rows(&[row("e", "1, 2"), row("e", "3, 4")])
+        .is_err());
+    assert!(
+        app.start_sweep_rows(&[row("a", "0:1:11"), row("b", "0:1:11")])
+            .is_err(),
+        "121 runs"
+    );
+    assert!(app.sweep.is_none());
 }
 
 // --- G44 ---
