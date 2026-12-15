@@ -2265,6 +2265,7 @@ dependencies = [
 name = "omola-core"
 version = "0.1.2"
 dependencies = [
+ "libc",
  "windows-sys 0.59.0",
 ]
 

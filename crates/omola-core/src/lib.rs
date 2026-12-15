@@ -999,31 +999,29 @@ impl Omc {
 
 #[cfg(unix)]
 fn kill_tree(child: &mut std::process::Child) {
-    let pid = child.id();
-    // `kill` is usually a shell builtin; /bin/kill is the procps binary on Linux.
-    for prog in ["/bin/kill", "kill"] {
-        if std::process::Command::new(prog)
-            .args(["-TERM", &format!("-{pid}")])
-            .status()
-            .is_ok()
-        {
-            break;
+    // `process_group(0)` made the child the leader of its own group, so its pid is the
+    // group id. Signal the group directly: running `kill -TERM -<pid>` instead reached
+    // procps-ng 3.3 (Ubuntu 22.04 and the OpenModelica images), which reads `-<pid>` as
+    // `kill(-1)` and signals every process of the user.
+    let Ok(group) = libc::pid_t::try_from(child.id()) else {
+        let _ = child.kill();
+        return;
+    };
+    if group > 1 {
+        // SAFETY: `killpg` only sends a signal; `group` is the id of the group the child
+        // leads, never 0 or 1.
+        unsafe {
+            libc::killpg(group, libc::SIGTERM);
         }
-    }
-    std::thread::sleep(std::time::Duration::from_millis(200));
-    if child.try_wait().ok().flatten().is_none() {
-        for prog in ["/bin/kill", "kill"] {
-            if std::process::Command::new(prog)
-                .args(["-KILL", &format!("-{pid}")])
-                .status()
-                .is_ok()
-            {
-                break;
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if child.try_wait().ok().flatten().is_none() {
+            // SAFETY: as above.
+            unsafe {
+                libc::killpg(group, libc::SIGKILL);
             }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    // Fallback so we never hang if the group-kill binary is unavailable.
     if child.try_wait().ok().flatten().is_none() {
         let _ = child.kill();
     }
@@ -2178,7 +2176,9 @@ fn main() {
             &fake,
             "#!/bin/sh
 if [ \"$1\" = \"--version\" ]; then echo 'OpenModelica 1.27.1 (fake)'; exit 0; fi
-sleep 30
+sleep 30 &
+echo $! > \"$(dirname \"$0\")/sleep.pid\"
+wait
 ",
         )
         .unwrap();
@@ -2203,9 +2203,20 @@ sleep 30
             matches!(result, Err(BackendError::Cancelled)),
             "unexpected: {result:?}"
         );
-        // Child sleep processes are killed via the process group (kill -TERM -pid);
-        // verifying via pgrep is best-effort and omitted on CI without pgrep, so we only
-        // assert the in-time return here. The 2s bound proves the loop does not hang.
+        // The fake's own child is in its process group and goes with it.
+        let sleep_pid = fs::read_to_string(dir.path.join("sleep.pid")).unwrap();
+        let proc_dir = Path::new("/proc").join(sleep_pid.trim());
+        if Path::new("/proc/self").exists() {
+            let gone = (0..20).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                // A killed child that its exited parent left behind is reaped by init; a
+                // zombie still shows as state Z.
+                fs::read_to_string(proc_dir.join("stat"))
+                    .map(|stat| stat.split_whitespace().nth(2) == Some("Z"))
+                    .unwrap_or(true)
+            });
+            assert!(gone, "the fake's sleep child survived the cancel");
+        }
         if let Some(old) = old {
             env::set_var("OMOLA_OMC", old);
         } else {
