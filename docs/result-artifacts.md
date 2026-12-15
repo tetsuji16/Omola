@@ -10,4 +10,12 @@ Numeric overrides are passed using OpenModelica's documented [`simulate` scripti
 
 `omola results export-csv FILE.mat --variables x,y --output FILE.csv` reads selected scalar result variables through the OMC scripting API and writes `time` plus those variables. OMC 1.27.1's scripting `String` formatter can truncate 16+ significant digits for event values (fixed internal buffer); the adapter requests 13 significant digits to avoid emitting empty/corrupted values. CSV parsing and formatting preserve full Rust `f64` round-trip precision for CSV values already available to the adapter. Units are not inferred or synthesized.
 
-This is OpenModelica-specific result handling. Omola does not parse Dymola MAT/DSRES files independently and makes no Dymola result-file compatibility claim. A future claim requires independently sourced fixtures, variable/time coverage, units, tolerances, and explicit version scope.
+The commands above use OpenModelica for `.mat` files. Omola's own reader, `omola_core::mat` (used by the GUI plot window and `omola results plot`), decodes the published MATLAB v4 `Atrajectory` version 1.1 layout: `Aclass`, `name`, `description`, `dataInfo`, `data_1`, `data_2`. Dymola's default result file `dsres.mat` is documented to use the same layout, so the reader covers it in this scope:
+
+- `binTrans` and `binNormal` storage, little- and big-endian;
+- double- or single-precision `data_1`/`data_2` (Dymola stores single precision by default);
+- `time` as the abscissa (`dataInfo` data set 0), including the Dymola convention of `time` in column 1 of both `data_1` and `data_2`;
+- parameters in `data_1`, expanded over the time grid;
+- negative `dataInfo` indices, which mark sign-inverted aliases, in either data set.
+
+This is tested with files generated from the format description only (`crates/omola-core/src/mat.rs` tests); no file written by Dymola has been measured, and none is committed. The version 1.0 layout and the interpolation/extrapolation columns of `dataInfo` are not used. The `.dsres` extension is still rejected because Dymola writes `dsres.mat`, not `.dsres`.

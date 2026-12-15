@@ -44,7 +44,7 @@ const DIMENSIONS: &[Dimension] = &[
     Dimension {
         area: "Results and plotting",
         status: "reused",
-        detail: "The native plot window reads OpenModelica .mat results and keeps, closes, loads and exports them. Dymola MAT/DSRES result formats are unsupported unless directly measured.",
+        detail: "The native plot window reads OpenModelica .mat results and keeps, closes, loads and exports them. Its reader also decodes the published Atrajectory 1.1 layout Dymola uses for dsres.mat (tested with generated files only, not with Dymola output).",
     },
     Dimension {
         area: "Diagram annotations and connections",
