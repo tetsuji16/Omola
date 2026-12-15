@@ -678,6 +678,22 @@ impl Omc {
     }
 
     /// Run a script and return versioned command output. Scratch scripts are deleted on every exit.
+    /// Translate `class` from `source` with `buildModel` into `directory` without running it.
+    ///
+    /// This is the shared implementation of `omola translate` (Dymola `translateModel`) and
+    /// of the `translate` operation in the compatibility corpus. A build that produced no
+    /// executable is reported as a compiler diagnostic with OMC's output.
+    pub fn translate(
+        &self,
+        source: &Path,
+        class: &str,
+        directory: &Path,
+    ) -> Result<Translation, BackendError> {
+        let script = translate_script(source, class, directory)?;
+        let result = self.run_query_script(&script)?;
+        parse_translation(result, directory)
+    }
+
     pub fn run_script(&self, script: &str) -> Result<CommandResult, BackendError> {
         self.run_script_in_temp(script).map(|(result, _, _)| result)
     }
@@ -1039,6 +1055,48 @@ fn validate_variable_filter(filter: Option<&str>) -> Result<(), BackendError> {
         ));
     }
     Ok(())
+}
+
+/// Files produced by [`Omc::translate`].
+#[derive(Debug, Clone)]
+pub struct Translation {
+    pub omc_version: String,
+    pub output: String,
+    /// The generated simulation executable, inside the build directory.
+    pub executable: PathBuf,
+    /// The generated `_init.xml` start-value file, inside the build directory.
+    pub init_file: PathBuf,
+}
+
+/// Read the `OMOLA_TRANSLATE_*` markers printed by [`translate_script`].
+///
+/// `buildModel` returns empty names when translation or C compilation failed; either
+/// name missing is a failed build, reported with OMC's output.
+pub fn parse_translation(
+    result: CommandResult,
+    directory: &Path,
+) -> Result<Translation, BackendError> {
+    let mut executable = String::new();
+    let mut init_file = String::new();
+    for line in result.output.lines() {
+        if let Some(value) = line.trim().strip_prefix("OMOLA_TRANSLATE_EXECUTABLE:") {
+            executable = value.trim().to_owned();
+        } else if let Some(value) = line.trim().strip_prefix("OMOLA_TRANSLATE_INIT:") {
+            init_file = value.trim().to_owned();
+        }
+    }
+    if executable.is_empty() || init_file.is_empty() {
+        return Err(BackendError::CompilerDiagnostic {
+            version: result.omc_version,
+            output: result.output,
+        });
+    }
+    Ok(Translation {
+        omc_version: result.omc_version,
+        output: result.output,
+        executable: directory.join(executable),
+        init_file: directory.join(init_file),
+    })
 }
 
 /// Script that builds `class` in `directory` without running it.
@@ -1806,6 +1864,36 @@ mod tests {
         // A record that ends inside a quote, or continues after the closing quote, is broken.
         assert!(mat::read_csv_trajectory("time,\"a\n0,1\n").is_err());
         assert!(mat::read_csv_trajectory("time,\"a\"x\n0,1\n").is_err());
+    }
+
+    #[test]
+    fn translation_markers_name_both_files_or_report_a_diagnostic() {
+        let directory = Path::new("build dir");
+        let output = |text: &str| CommandResult {
+            omc_version: "OpenModelica 1.27.1".into(),
+            output: text.into(),
+            result_file: None,
+        };
+        let built = parse_translation(
+            output("OMOLA_TRANSLATE_EXECUTABLE:Ball\nOMOLA_TRANSLATE_INIT:Ball_init.xml\n"),
+            directory,
+        )
+        .unwrap();
+        assert_eq!(built.executable, directory.join("Ball"));
+        assert_eq!(built.init_file, directory.join("Ball_init.xml"));
+        for failed in [
+            "OMOLA_TRANSLATE_EXECUTABLE:\nOMOLA_TRANSLATE_INIT:\nOMOLA_TRANSLATE_ERRORS\nError: x",
+            "OMOLA_TRANSLATE_EXECUTABLE:Ball\n",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    parse_translation(output(failed), directory),
+                    Err(BackendError::CompilerDiagnostic { .. })
+                ),
+                "{failed:?} must be a failed build"
+            );
+        }
     }
 
     #[test]

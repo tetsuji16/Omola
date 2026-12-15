@@ -337,6 +337,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_evidence_fixture_is_in_the_compatibility_corpus() {
+        let manifest = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/compat/manifest.toml"),
+        )
+        .unwrap();
+        let manifest: toml::Value = toml::from_str(&manifest).unwrap();
+        let ids: Vec<&str> = manifest["fixtures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|fixture| fixture["id"].as_str())
+            .collect();
+        for mapping in MAPPINGS {
+            for fixture in mapping.evidence_fixtures {
+                assert!(
+                    ids.contains(fixture),
+                    "{} cites `{fixture}`, which is not in tests/compat/manifest.toml",
+                    mapping.dymola_function
+                );
+            }
+        }
+    }
+
+    #[test]
     fn inventory_counts_and_limits_are_explicit() {
         let report = inventory(&["--format".into(), "json".into()]).unwrap();
         assert!(report.contains("\"partial\": 2"));
