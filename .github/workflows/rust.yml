@@ -88,10 +88,10 @@ jobs:
             grep -q "<polyline" "target/run script/BouncingBall.svg" && grep -q "<polyline" "target/run script/dsres.svg" &&
             cargo run -p omola -- run-script tests/compat/scripts/bouncing-ball.mos --work-dir "target/run script" &&
             cargo run -p omola -- linearize --model tests/compat/fixtures/FirstOrder.mo --class FirstOrder --output "target/linearize spaces" | tee target/linearize.txt &&
-            cat "target/linearize spaces/linear_FirstOrder.mo" &&
+            cat "target/linearize spaces/linearized_model.mo" &&
             grep -q "A (1x1) = \[-" target/linearize.txt &&
             cargo run -p omola -- linearize --model examples/BouncingBall.mo --class BouncingBall --time 0.1 --output target/linearize-ball &&
-            cat target/linearize-ball/linear_BouncingBall.mo &&
+            cat target/linearize-ball/linearized_model.mo &&
             cargo run -p omola -- project validate tests/project-root/project.toml &&
             cargo run -p omola -- project simulate tests/project-root/project.toml --output "target/project root spaces/RootedModel" &&
             omc tests/compat/install-msl.mos &&

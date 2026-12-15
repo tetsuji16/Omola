@@ -26,7 +26,8 @@ pub struct LinearModel {
 }
 
 /// File names OMC may use for the linear model of `class`: `linear_<Class>.mo`, with
-/// dots in a qualified name replaced by underscores, and the older `linearized_model.mo`.
+/// dots in a qualified name replaced by underscores, and `linearized_model.mo`, which
+/// OMC 1.27.1 writes.
 pub fn candidate_files(directory: &Path, class: &str) -> Vec<PathBuf> {
     vec![
         directory.join(format!("linear_{}.mo", class.replace('.', "_"))),

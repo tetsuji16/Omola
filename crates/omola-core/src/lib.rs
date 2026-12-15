@@ -711,8 +711,8 @@ impl Omc {
 
     /// Linearise `class` at `time` with OMC `linearize`, writing into `directory`.
     ///
-    /// OMC simulates from 0 to `time`, linearises there and writes `linear_<Class>.mo`
-    /// into the working directory. The matrices are read back from that file.
+    /// OMC simulates from 0 to `time`, linearises there and writes the linear model
+    /// (`linearized_model.mo` with OMC 1.27.1) into the working directory. The matrices are read back from that file.
     pub fn linearize_with_sources(
         &self,
         sources: &[PathBuf],
@@ -1204,7 +1204,7 @@ pub struct Translation {
 pub struct Linearization {
     pub omc_version: String,
     pub output: String,
-    /// OMC's linear model file (`linear_<Class>.mo`).
+    /// OMC's linear model file (`linearized_model.mo` with OMC 1.27.1).
     pub file: PathBuf,
     pub model: linear::LinearModel,
 }

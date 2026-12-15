@@ -7,7 +7,7 @@ der(x) = A*x + B*u
      y = C*x + D*u
 ```
 
-OMC simulates the model from 0 to `--time` (default 0, the initial values), linearizes it there and writes a Modelica model named `linear_<Class>` (dots in a qualified class name become underscores) into the output directory, as `linear_<Class>.mo`. Omola reads `n`, `m`, `p` and the `A`, `B`, `C` and `D` parameters from that file and prints them as `[a, b; c, d]`, together with the state, input and output names OMC lists (`Real 'x_height' = x[1];`). The file is kept, so it can be loaded and simulated as an ordinary model. An earlier linear model of the same class in the output directory is removed first, so the report always comes from this run.
+OMC simulates the model from 0 to `--time` (default 0, the initial values), linearizes it there and writes the linear model into the output directory. OMC 1.27.1 names the file `linearized_model.mo`; other OMC versions use `linear_<Class>.mo` (dots in a qualified class name become underscores), and Omola reads whichever is there. Omola reads `n`, `m`, `p` and the `A`, `B`, `C` and `D` parameters from that file and prints them as `[a, b; c, d]`, together with the state, input and output names OMC lists (`Real 'x_height' = x[1];`). The file is kept, so it can be loaded and simulated as an ordinary model. An earlier linear model of the same class in the output directory is removed first, so the report always comes from this run.
 
 Example for `tests/compat/fixtures/FirstOrder.mo` (`der(x) = -x`):
 
