@@ -79,6 +79,7 @@ struct Report {
     libraries_measured: BTreeMap<String, Counts>,
     totals: Counts,
     compatibility_claim: &'static str,
+    dymola_evidence: &'static str,
     features: BTreeMap<String, Counts>,
     fixtures: Vec<FixtureResult>,
     numeric_comparisons: String,
@@ -311,7 +312,8 @@ pub fn run(args: &[String]) -> Result<(String, bool), BackendError> {
         libraries,
         libraries_measured,
         totals,
-        compatibility_claim: "Only the listed fixtures were measured through OpenModelica; this subset does not establish Dymola compatibility.",
+        compatibility_claim: "Counts describe only the listed fixtures; skipped fixtures were not measured. This subset does not establish Dymola compatibility.",
+        dymola_evidence: "not-measured",
         features,
         fixtures: results,
         numeric_comparisons: "Declared golden CSV samples are compared through OpenModelica val() using the stated variable, time interpolation, unit, and tolerance metadata; absent comparisons are not inferred.".into(),
@@ -373,6 +375,14 @@ fn validate_manifest(manifest: &Manifest, path: &Path) -> Result<(), BackendErro
                 &field("feature_tags"),
                 "must contain non-empty tags",
             ));
+        }
+        let mut tags = std::collections::BTreeSet::new();
+        if fixture
+            .feature_tags
+            .iter()
+            .any(|tag| !tags.insert(tag.as_str()))
+        {
+            return Err(invalid(&field("feature_tags"), "must not repeat a tag"));
         }
         if fixture.provenance.trim().is_empty() || fixture.license.trim().is_empty() {
             return Err(invalid(
@@ -998,8 +1008,8 @@ fn render_markdown(report: &Report) -> String {
         report.totals.skip
     );
     output.push_str(&format!(
-        "{}\n\n## Feature counts\n\n| Feature (measured) | Pass | Fail | Skip |\n| --- | ---: | ---: | ---: |\n",
-        report.compatibility_claim,
+        "{}\n\nDymola evidence: {}\n\n## Feature counts\n\n| Fixture tag | Pass | Fail | Skip |\n| --- | ---: | ---: | ---: |\n",
+        report.compatibility_claim, report.dymola_evidence,
     ));
     for (feature, counts) in &report.features {
         output.push_str(&format!(
@@ -1065,6 +1075,17 @@ libraries = []
         let manifest: Manifest = toml::from_str(text).unwrap();
         let error = validate_manifest(&manifest, Path::new("manifest.toml")).unwrap_err();
         assert!(error.to_string().contains("manifest.toml: schema_version"));
+    }
+
+    #[test]
+    fn duplicate_feature_tags_cannot_inflate_fixture_counts() {
+        let mut manifest: Manifest =
+            toml::from_str(include_str!("../../../tests/compat/manifest.toml")).unwrap();
+        let tag = manifest.fixtures[0].feature_tags[0].clone();
+        manifest.fixtures[0].feature_tags.push(tag);
+        let error = validate_manifest(&manifest, Path::new("manifest.toml")).unwrap_err();
+        assert!(error.to_string().contains("fixtures[0].feature_tags"));
+        assert!(error.to_string().contains("must not repeat"));
     }
 
     #[test]
