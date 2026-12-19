@@ -180,7 +180,10 @@ fn render_markdown(status: &GuiStatus) -> String {
         "- OpenModelica compiler (`omc`): {}\n",
         backend_line(&status.backend)
     ));
-    text.push_str(&format!("- OMEdit editor (legacy handoff): {}\n", editor_line(status)));
+    text.push_str(&format!(
+        "- OMEdit editor (legacy handoff): {}\n",
+        editor_line(status)
+    ));
     text.push_str("\n## Dymola GUI compatibility dimensions\n\n");
     text.push_str("| Area | Status | Detail |\n| --- | --- | --- |\n");
     for dimension in status.dimensions {
