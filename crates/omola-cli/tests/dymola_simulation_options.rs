@@ -5,7 +5,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use omola_core::mat::{TrajectoryResult, read_csv_trajectory_file};
+use omola_core::mat::{read_csv_trajectory_file, TrajectoryResult};
 
 struct Fixture(PathBuf);
 
