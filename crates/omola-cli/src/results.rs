@@ -265,7 +265,10 @@ fn export_csv(args: &[String]) -> Result<String, BackendError> {
             for row in &rows {
                 write_csv_record(&mut csv, row);
             }
-            (rows.len(), "OpenModelica fallback may round stored sample values")
+            (
+                rows.len(),
+                "OpenModelica fallback may round stored sample values",
+            )
         }
     };
     let parent = destination.parent().unwrap_or_else(|| Path::new("."));

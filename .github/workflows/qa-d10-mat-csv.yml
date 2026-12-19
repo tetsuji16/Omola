@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 'b91ab1273ae20185b0de346902ba811fe265a6d6'
+          ref: '2f78f4c5809b3ab6762a436284e09686af351041'
           persist-credentials: false
           fetch-depth: 2
       - name: Validate format and whitespace
