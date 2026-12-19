@@ -34,13 +34,16 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git checkout '66e731c8abaae603ead89677563ccec5d023f253' -- crates/omola-cli/src/bridge.rs crates/omola-cli/src/main.rs crates/omola-cli/src/script.rs
+          git fetch --no-tags origin '66e731c8abaae603ead89677563ccec5d023f253'
+          test "$(git rev-parse FETCH_HEAD)" = '66e731c8abaae603ead89677563ccec5d023f253'
+          git checkout FETCH_HEAD -- crates/omola-cli/src/bridge.rs crates/omola-cli/src/main.rs crates/omola-cli/src/script.rs
           status=0
           docker run --rm -v "$PWD:/workspaces/Omola" -w /workspaces/Omola omola-dev sh -ec '
             cargo test -p omola --test dymola_simulation_options -- --ignored --nocapture
           ' 2>&1 | tee target/d04-evidence/prior.log || status=$?
           test "$status" -ne 0
-          grep -E 'assertion.*\x60left == right\x60 failed' target/d04-evidence/prior.log || grep -F 'test result: FAILED. 0 passed; 1 failed' target/d04-evidence/prior.log
+          grep -F 'test result: FAILED. 0 passed; 1 failed' target/d04-evidence/prior.log
+          grep -E 'left: Some\(0\.4\)|left: (0\.005|1e-6|0\.000001)|--number-of-intervals must be at least 1' target/d04-evidence/prior.log
           grep -F 'bridge_defaults_explicit_options_invalid_ranges_and_terminal_rows' target/d04-evidence/prior.log
       - uses: actions/upload-artifact@v4
         if: always()
