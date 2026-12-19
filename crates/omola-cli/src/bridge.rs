@@ -344,7 +344,7 @@ fn call(args: &[String]) -> Result<String, BackendError> {
                     )));
                 }
             }
-            let mut arguments = forwarded(&values, SIMULATE_OPTIONS);
+            let mut arguments = simulate_model_arguments(&values);
             if let Some(initial) = initial_overrides(&values)? {
                 arguments.push("--initial".to_owned());
                 arguments.push(initial);
@@ -464,6 +464,26 @@ fn call(args: &[String]) -> Result<String, BackendError> {
             "unsupported Dymola scripting function `{other}`: no Omola mapping is declared"
         ))),
     }
+}
+
+/// Use the same Dymola defaults as the .mos entry point. A zero interval
+/// count leaves the regular grid unspecified; unlike the native CLI, zero
+/// in this argument is a sentinel, not an explicit grid with zero intervals.
+fn simulate_model_arguments(values: &HashMap<String, String>) -> Vec<String> {
+    let mut effective = values.clone();
+    effective
+        .entry("--start-time".to_owned())
+        .or_insert_with(|| super::DYMOLA_DEFAULT_START_TIME.to_string());
+    effective
+        .entry("--tolerance".to_owned())
+        .or_insert_with(|| super::DYMOLA_DEFAULT_TOLERANCE.to_string());
+    if effective
+        .get("--number-of-intervals")
+        .is_some_and(|value| value.parse::<u32>() == Ok(0))
+    {
+        effective.remove("--number-of-intervals");
+    }
+    forwarded(&effective, SIMULATE_OPTIONS)
 }
 
 /// Re-emit the options a function maps, in a fixed order, as CLI arguments.
@@ -764,6 +784,65 @@ mod tests {
         assert!(error
             .to_string()
             .contains("unsupported Dymola.translateModel option"));
+    }
+
+    #[test]
+    fn simulate_model_applies_defaults_without_discarding_explicit_or_invalid_options() {
+        let mut values = HashMap::from([
+            ("--model".to_owned(), "m.mo".to_owned()),
+            ("--class".to_owned(), "M".to_owned()),
+        ]);
+        assert_eq!(
+            simulate_model_arguments(&values),
+            [
+                "--model",
+                "m.mo",
+                "--class",
+                "M",
+                "--start-time",
+                "0",
+                "--tolerance",
+                "0.0001",
+            ]
+        );
+        values.insert("--number-of-intervals".into(), "0".into());
+        values.insert("--output-interval".into(), "0.2".into());
+        assert_eq!(
+            simulate_model_arguments(&values),
+            [
+                "--model",
+                "m.mo",
+                "--class",
+                "M",
+                "--start-time",
+                "0",
+                "--output-interval",
+                "0.2",
+                "--tolerance",
+                "0.0001",
+            ]
+        );
+        values.remove("--output-interval");
+        values.insert("--start-time".into(), "0.25".into());
+        values.insert("--tolerance".into(), "0.000003".into());
+        for count in ["4", "-1", "1.5", "4294967296"] {
+            values.insert("--number-of-intervals".into(), count.into());
+            assert_eq!(
+                simulate_model_arguments(&values),
+                [
+                    "--model",
+                    "m.mo",
+                    "--class",
+                    "M",
+                    "--start-time",
+                    "0.25",
+                    "--number-of-intervals",
+                    count,
+                    "--tolerance",
+                    "0.000003",
+                ]
+            );
+        }
     }
 
     #[test]

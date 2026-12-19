@@ -12,6 +12,8 @@ This is a small, versioned-by-repository inventory of observed mappings, not a D
 | `linearizeModel` | Partial | `omola linearize --model FILE.mo --class Modelica.Class [--time SECONDS] [--output DIR]` (OMC `linearize`) | `first-order-linearize` | Reports the A, B, C and D matrices from the linear model OMC writes (`linearized_model.mo` with OMC 1.27.1); see [linearization.md](linearization.md). Dymola's time, solver and `resultFile` arguments are not mapped and no `dslin.mat` is written. |
 | `getLastError` | Unsupported | None | None | Omola reports diagnostics with the operation that produced them; it has no persistent simulator session or stateful last-error query. |
 
+When `bridge call --function Dymola.simulateModel` omits the start time or tolerance, it forwards the documented Dymola API defaults (`0` and `0.0001`). A missing interval count or an explicit `--number-of-intervals 0` leaves the output grid to OpenModelica unless another output interval is specified. Native `omola simulate` keeps its own defaults and still rejects an explicit zero count. Repeated output times, including at the stop time, can be valid event samples and are not discarded.
+
 ## Running Dymola scripts: `omola run-script`
 
 `omola run-script FILE.mos [--work-dir DIR]` runs a Dymola script. Dymola and OpenModelica both use the `.mos` extension, but the languages differ, so Omola parses the script itself and never passes it to OMC. The parser accepts command calls with positional and named arguments, string literals (with `\"`, `\\`, `\n`, `\t` escapes), numbers, `true`/`false`, `{...}` arrays, `//` and `/* */` comments, and `;` separators. An optional `Dymola.` prefix on a command name is accepted. A syntax error stops before anything runs and names the file and line.

@@ -1,0 +1,179 @@
+use std::{
+    fs,
+    path::PathBuf,
+    process::{Command, Output},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use omola_core::mat::{TrajectoryResult, read_csv_trajectory_file};
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "omola-dymola-simulation-{}-{}",
+            std::process::id(),
+            timestamp.as_nanos()
+        ));
+        fs::create_dir(&path).unwrap();
+        fs::write(
+            path.join("D04Timing.mo"),
+            r#"model D04Timing
+  Real y = 2 * time + 1;
+  discrete Real marker(start=0, fixed=true);
+equation
+  when terminal() then
+    marker = 1;
+  end when;
+  annotation(experiment(StartTime=0.4, StopTime=2.6, Tolerance=0.005));
+end D04Timing;
+"#,
+        )
+        .unwrap();
+        Self(path)
+    }
+
+    fn bridge(&self, prefix: &str, options: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_omola"))
+            .current_dir(&self.0)
+            .args([
+                "bridge",
+                "call",
+                "--function",
+                "Dymola.simulateModel",
+                "--model",
+                "D04Timing.mo",
+                "--class",
+                "D04Timing",
+                "--result-format",
+                "csv",
+                "--output",
+                prefix,
+            ])
+            .args(options)
+            .output()
+            .unwrap()
+    }
+
+    fn read(&self, prefix: &str) -> TrajectoryResult {
+        read_csv_trajectory_file(&self.0.join(format!("{prefix}_res.csv"))).unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn successful_stdout(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn solver_option(stdout: &str, name: &str) -> f64 {
+    let options = stdout
+        .split_once("simulationOptions = \"")
+        .unwrap_or_else(|| panic!("no OpenModelica simulationOptions record: {stdout}"))
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    options
+        .split(',')
+        .filter_map(|option| option.split_once('='))
+        .find(|(key, _)| key.trim() == name)
+        .unwrap_or_else(|| panic!("OpenModelica did not report {name}: {options}"))
+        .1
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+#[ignore = "requires a real OpenModelica installation via PATH or OMOLA_OMC"]
+fn bridge_defaults_explicit_options_invalid_ranges_and_terminal_rows() {
+    let fixture = Fixture::new();
+
+    let stdout = successful_stdout(fixture.bridge("omitted", &[]));
+    let omitted = fixture.read("omitted");
+    assert_eq!(omitted.time.first(), Some(&0.0));
+    assert_eq!(omitted.time.last(), Some(&1.0));
+    assert_eq!(solver_option(&stdout, "tolerance"), 0.0001);
+
+    successful_stdout(fixture.bridge("zero", &["--number-of-intervals", "0"]));
+    assert_eq!(fixture.read("zero"), omitted, "zero means the default grid");
+
+    let stdout = successful_stdout(fixture.bridge(
+        "specified",
+        &[
+            "--start-time",
+            "0.25",
+            "--stop-time",
+            "0.75",
+            "--number-of-intervals",
+            "4",
+            "--tolerance",
+            "0.000003",
+        ],
+    ));
+    assert_eq!(solver_option(&stdout, "tolerance"), 0.000003);
+    assert_eq!(solver_option(&stdout, "numberOfIntervals"), 4.0);
+    let specified = fixture.read("specified");
+    let mut grid = specified.time.clone();
+    grid.dedup();
+    assert_eq!(grid, [0.25, 0.375, 0.5, 0.625, 0.75]);
+    let y = specified.series("y").unwrap();
+    for (&time, &value) in specified.time.iter().zip(y) {
+        assert!((value - (2.0 * time + 1.0)).abs() < 1e-8);
+    }
+    let marker = specified.series("marker").unwrap();
+    let at_stop: Vec<_> = specified
+        .time
+        .iter()
+        .zip(marker)
+        .filter_map(|(&time, &value)| (time == 0.75).then_some(value))
+        .collect();
+    assert_eq!(
+        at_stop.first(),
+        Some(&0.0),
+        "preserve the pre-event terminal sample: {at_stop:?}"
+    );
+    assert_eq!(
+        at_stop.last(),
+        Some(&1.0),
+        "preserve the post-event terminal sample: {at_stop:?}"
+    );
+
+    for (index, (options, error)) in [
+        (
+            vec!["--start-time", "2", "--stop-time", "1"],
+            "must not be later",
+        ),
+        (
+            vec!["--tolerance", "1"],
+            "tolerance must be greater than 0 and smaller than 1",
+        ),
+        (
+            vec!["--number-of-intervals", "4294967296"],
+            "--number-of-intervals",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let prefix = format!("bad-{index}");
+        let output = fixture.bridge(&prefix, &options);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{options:?}: {stderr}");
+        assert!(stderr.contains(error), "{options:?}: {stderr}");
+        assert!(!fixture.0.join(format!("{prefix}_res.csv")).exists());
+    }
+}
