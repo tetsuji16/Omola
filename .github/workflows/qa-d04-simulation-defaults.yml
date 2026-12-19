@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: '56c48880dd39bf24e2ada74158e3b581a77a8f55'
+          ref: '03ee42cd0a635fe2541ce2e309bc782d28cf87cc'
           persist-credentials: false
           fetch-depth: 2
       - name: Check formatting before starting OMC
