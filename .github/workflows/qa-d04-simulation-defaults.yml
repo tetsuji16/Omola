@@ -1,0 +1,50 @@
+name: QA D04 bridge simulation options
+on:
+  push:
+    branches: ['qa/d04-simulation-defaults-1219']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: '56c48880dd39bf24e2ada74158e3b581a77a8f55'
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Check formatting before starting OMC
+        run: |
+          git diff --check HEAD^ HEAD
+          cargo fmt --all -- --check
+      - name: Build the repository's pinned OMC test image
+        run: docker build -f .devcontainer/Dockerfile -t omola-dev .
+      - name: Run bridge and .mos unit tests plus real CLI and event trajectory
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p target/d04-evidence
+          docker run --rm -v "$PWD:/workspaces/Omola" -w /workspaces/Omola omola-dev sh -ec '
+            omc --version
+            cargo test -p omola --bin omola
+            cargo test -p omola --test dymola_simulation_options -- --ignored --nocapture
+          ' 2>&1 | tee target/d04-evidence/fixed.log
+      - name: Ensure only old bridge production code fails the same CLI acceptance
+        shell: bash
+        run: |
+          set -euo pipefail
+          git checkout '66e731c8abaae603ead89677563ccec5d023f253' -- crates/omola-cli/src/bridge.rs crates/omola-cli/src/main.rs crates/omola-cli/src/script.rs
+          status=0
+          docker run --rm -v "$PWD:/workspaces/Omola" -w /workspaces/Omola omola-dev sh -ec '
+            cargo test -p omola --test dymola_simulation_options -- --ignored --nocapture
+          ' 2>&1 | tee target/d04-evidence/prior.log || status=$?
+          test "$status" -ne 0
+          grep -E 'assertion.*\x60left == right\x60 failed' target/d04-evidence/prior.log || grep -F 'test result: FAILED. 0 passed; 1 failed' target/d04-evidence/prior.log
+          grep -F 'bridge_defaults_explicit_options_invalid_ranges_and_terminal_rows' target/d04-evidence/prior.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: d04-simulation-evidence
+          path: target/d04-evidence
+          if-no-files-found: warn
