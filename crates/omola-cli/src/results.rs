@@ -195,7 +195,7 @@ fn export_csv(args: &[String]) -> Result<String, BackendError> {
     let source = PathBuf::from(&args[0]);
     if extension(&source).as_deref() != Some("mat") {
         return Err(BackendError::InvalidInput(
-            "CSV export currently requires an OpenModelica `.mat` result; DSRES and CSV re-export are not supported".into(),
+            "CSV export requires a `.mat` trajectory; the `.dsres` extension and CSV re-export are not supported".into(),
         ));
     }
     if !source.is_file() {
@@ -240,25 +240,34 @@ fn export_csv(args: &[String]) -> Result<String, BackendError> {
         )));
     }
 
-    let omc = Omc::discover()?;
-    let source_path = modelica_string(&source.canonicalize()?.to_string_lossy());
-    let available = read_mat_variables(&omc, &source_path)?;
-    for variable in &variables {
-        if !available.iter().any(|found| found == variable) {
-            return Err(BackendError::InvalidInput(format!(
-                "result variable `{variable}` is missing from {}",
-                source.display()
-            )));
-        }
-    }
-    let row_count = read_mat_rows(&omc, &source_path, &variables)?;
     let mut csv = String::new();
     let mut headers = vec!["time".to_owned()];
     headers.extend(variables.iter().cloned());
     write_csv_record(&mut csv, &headers);
-    for row in &row_count {
-        write_csv_record(&mut csv, row);
-    }
+    let trajectory = omola_core::mat::read_selected_trajectory_file(&source, &variables);
+    let (row_count, method) = match trajectory {
+        Ok(trajectory) => (
+            write_native_trajectory_rows(&mut csv, &source, &variables, &trajectory)?,
+            "Native MAT decoding preserves stored sample precision",
+        ),
+        Err(_) => {
+            // Preserve the existing compatibility path for MAT layouts the native
+            // reader cannot decode, including any additional layouts OMC accepts.
+            let omc = Omc::discover()?;
+            let source_path = modelica_string(&source.canonicalize()?.to_string_lossy());
+            let available = read_mat_variables(&omc, &source_path)?;
+            for variable in &variables {
+                if !available.iter().any(|found| found == variable) {
+                    return Err(missing_variable(&source, variable));
+                }
+            }
+            let rows = read_mat_rows(&omc, &source_path, &variables)?;
+            for row in &rows {
+                write_csv_record(&mut csv, row);
+            }
+            (rows.len(), "OpenModelica fallback may round stored sample values")
+        }
+    };
     let parent = destination.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|error| {
         BackendError::InvalidInput(format!(
@@ -278,11 +287,55 @@ fn export_csv(args: &[String]) -> Result<String, BackendError> {
         })?;
     file.write_all(csv.as_bytes()).map_err(BackendError::Io)?;
     Ok(format!(
-        "Exported {} rows and {} variables to {}\nUnits: not available from this OMC export path; variable names and time are preserved\n",
-        row_count.len(),
+        "Exported {row_count} rows and {} variables to {}\n{method}. Units are not available in CSV.\n",
         variables.len(),
         destination.display()
     ))
+}
+
+fn missing_variable(source: &Path, variable: &str) -> BackendError {
+    BackendError::InvalidInput(format!(
+        "result variable `{variable}` is missing from {}",
+        source.display()
+    ))
+}
+
+fn write_native_trajectory_rows(
+    csv: &mut String,
+    source: &Path,
+    variables: &[String],
+    trajectory: &omola_core::mat::TrajectoryResult,
+) -> Result<usize, BackendError> {
+    if trajectory.time.is_empty() {
+        return Err(BackendError::InvalidInput(
+            "MAT trajectory has no samples".into(),
+        ));
+    }
+    validate_time_values(trajectory.time.iter().copied()).map_err(BackendError::InvalidInput)?;
+    let series: Vec<&[f64]> = variables
+        .iter()
+        .map(|variable| {
+            trajectory
+                .series(variable)
+                .ok_or_else(|| missing_variable(source, variable))
+        })
+        .collect::<Result<_, _>>()?;
+    let rows = trajectory.time.len();
+    for (&values, variable) in series.iter().zip(variables) {
+        if values.len() != rows || values.iter().any(|value| !value.is_finite()) {
+            return Err(BackendError::InvalidInput(format!(
+                "result variable `{variable}` must have a finite value at each time sample"
+            )));
+        }
+    }
+    for (index, time) in trajectory.time.iter().enumerate() {
+        let row: Vec<String> = std::iter::once(*time)
+            .chain(series.iter().map(|values| values[index]))
+            .map(|value| format!("{value:.17e}"))
+            .collect();
+        write_csv_record(csv, &row);
+    }
+    Ok(rows)
 }
 
 fn read_mat_variables(omc: &Omc, source: &str) -> Result<Vec<String>, BackendError> {
@@ -677,6 +730,31 @@ mod tests {
         assert_eq!(headers, ["time", "plant, output", "a\"b"]);
         assert_eq!(rows, 1);
         assert_eq!(records[1][1].parse::<f64>().unwrap(), 1.2345678901234567);
+    }
+
+    #[test]
+    fn native_mat_csv_keeps_precision_and_both_event_rows() {
+        use omola_core::mat::{read_csv_trajectory, ResultVariable, TrajectoryResult};
+
+        let value = 1.2345678901234567;
+        let result = TrajectoryResult {
+            variables: vec![ResultVariable {
+                name: "state".into(),
+                description: "State".into(),
+                is_parameter: false,
+            }],
+            time: vec![0.0, 1.0, 1.0],
+            values: vec![vec![2.0, -value, value]],
+        };
+        let mut csv = "time,state\n".to_owned();
+        assert_eq!(
+            write_native_trajectory_rows(&mut csv, Path::new("in.mat"), &["state".into()], &result)
+                .unwrap(),
+            3
+        );
+        let round_trip = read_csv_trajectory(&csv).unwrap();
+        assert_eq!(round_trip.time, result.time);
+        assert_eq!(round_trip.series("state"), result.series("state"));
     }
 
     #[test]

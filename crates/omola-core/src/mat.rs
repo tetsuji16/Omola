@@ -196,8 +196,26 @@ fn csv_fields(line: &str) -> Result<Vec<String>, MatError> {
     }
 }
 
+/// Read the time grid and only the requested variable series. This avoids expanding
+/// unrequested parameters and aliases to full time series during export.
+pub fn read_selected_trajectory_file(
+    path: &Path,
+    names: &[String],
+) -> Result<TrajectoryResult, MatError> {
+    let bytes =
+        fs::read(path).map_err(|e| MatError(format!("could not read {}: {e}", path.display())))?;
+    read_selected_trajectory(&bytes, Some(names))
+}
+
 /// Decode a result file already loaded into memory.
 pub fn read_trajectory(bytes: &[u8]) -> Result<TrajectoryResult, MatError> {
+    read_selected_trajectory(bytes, None)
+}
+
+fn read_selected_trajectory(
+    bytes: &[u8],
+    selected: Option<&[String]>,
+) -> Result<TrajectoryResult, MatError> {
     let mut cursor = Cursor { bytes, pos: 0 };
     let aclass = cursor.matrix("Aclass")?;
     let class_rows = aclass.text_rows(false)?;
@@ -287,6 +305,12 @@ pub fn read_trajectory(bytes: &[u8]) -> Result<TrajectoryResult, MatError> {
                 "variable `{}` points outside its data matrix",
                 names[i]
             ));
+        }
+        if is_parameter && samples == 0 {
+            return err(format!("variable `{}` has no parameter value", names[i]));
+        }
+        if names[i] != "time" && selected.is_some_and(|chosen| !chosen.contains(&names[i])) {
+            continue;
         }
         let series: Vec<f64> = if is_parameter {
             // Parameters store their value at start (and end); expand to the time grid.
@@ -642,6 +666,18 @@ pub(crate) mod tests {
         assert_eq!(result.series("k").unwrap(), [2.5, 2.5, 2.5]);
         assert!(result.variables[2].is_parameter);
         assert_eq!(result.variables[1].description, "state");
+    }
+
+    #[test]
+    fn selected_reader_expands_only_requested_signed_aliases_and_parameters() {
+        let result =
+            read_selected_trajectory(&sample_file(), Some(&["y".into(), "k".into()])).unwrap();
+        let names: Vec<_> = result.variables.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["time", "k", "y"]);
+        assert_eq!(result.time, [0.0, 0.5, 1.0]);
+        assert_eq!(result.series("y").unwrap(), [-1.0, -0.6, -0.3]);
+        assert_eq!(result.series("k").unwrap(), [2.5, 2.5, 2.5]);
+        assert!(result.series("x").is_none());
     }
 
     #[test]
