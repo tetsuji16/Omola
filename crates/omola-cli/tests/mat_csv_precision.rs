@@ -77,12 +77,12 @@ fn omc_mat_export_preserves_exact_samples_and_event_multiplicity() {
         "export-csv",
         "Ball_res.mat",
         "--variables",
-        "velocity,height,restitution,gravity",
+        "velocity,height",
         "--output",
-        "Ball.csv",
+        "Signals.csv",
     ]);
     let mat = read_trajectory_file(&fixture.0.join("Ball_res.mat")).unwrap();
-    let csv = read_csv_trajectory_file(&fixture.0.join("Ball.csv")).unwrap();
+    let signals = read_csv_trajectory_file(&fixture.0.join("Signals.csv")).unwrap();
     assert_eq!(mat.time.first(), Some(&0.0));
     assert_eq!(mat.time.last(), Some(&1.75));
     assert!(mat.time.len() >= 38);
@@ -99,6 +99,27 @@ fn omc_mat_export_preserves_exact_samples_and_event_multiplicity() {
         mat.time.len()
     );
 
+    assert_same_samples("time", &mat.time, &signals.time);
+    for name in ["velocity", "height"] {
+        assert_same_samples(
+            name,
+            mat.series(name).unwrap(),
+            signals.series(name).unwrap(),
+        );
+    }
+
+    // Parameters are a separate assertion: the old adapter could omit them
+    // before any precision comparison had a chance to run.
+    fixture.cli(&[
+        "results",
+        "export-csv",
+        "Ball_res.mat",
+        "--variables",
+        "velocity,height,restitution,gravity",
+        "--output",
+        "Ball.csv",
+    ]);
+    let csv = read_csv_trajectory_file(&fixture.0.join("Ball.csv")).unwrap();
     assert_same_samples("time", &mat.time, &csv.time);
     let ordered: Vec<&str> = csv.variables.iter().map(|var| var.name.as_str()).collect();
     assert_eq!(ordered, ["velocity", "height", "restitution", "gravity"]);
