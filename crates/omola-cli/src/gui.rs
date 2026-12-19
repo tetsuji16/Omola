@@ -65,7 +65,9 @@ const DIMENSIONS: &[Dimension] = &[
 
 const BLOCKERS: &[&str] = &[
     "Dymola-specific graphical features have no lawful, measured mapping and remain out of scope.",
-    "This command reports the legacy OMEdit handoff; the native egui workbench status is in docs/issues/gui/README.md.",
+    "The native egui workbench is the supported GUI; the OMEdit probe is for the legacy project handoff only.",
+    "In the native workbench, Documentation is read-only and drawing graphics primitives is unavailable; Diagram placement and connection editing is supported.",
+    "See docs/issues/gui/README.md for the native GUI status.",
 ];
 
 #[derive(Serialize)]
@@ -169,7 +171,7 @@ fn render(status: &GuiStatus, format: &str) -> Result<String, BackendError> {
 
 fn render_markdown(status: &GuiStatus) -> String {
     let mut text = String::new();
-    text.push_str("# OMEdit GUI integration status\n\n");
+    text.push_str("# Omola GUI status\n\n");
     text.push_str(&format!("Label: {LABEL}  \n"));
     text.push_str(&format!("Project bridge: {}  \n", status.project_bridge));
     text.push_str(&format!("{COMPATIBILITY_CLAIM}\n\n"));
@@ -178,7 +180,10 @@ fn render_markdown(status: &GuiStatus) -> String {
         "- OpenModelica compiler (`omc`): {}\n",
         backend_line(&status.backend)
     ));
-    text.push_str(&format!("- OMEdit editor: {}\n", editor_line(status)));
+    text.push_str(&format!(
+        "- OMEdit editor (legacy handoff): {}\n",
+        editor_line(status)
+    ));
     text.push_str("\n## Dymola GUI compatibility dimensions\n\n");
     text.push_str("| Area | Status | Detail |\n| --- | --- | --- |\n");
     for dimension in status.dimensions {
@@ -283,6 +288,26 @@ mod tests {
         assert!(report.contains("Simulation settings handoff"));
         assert!(report.contains("## Known blockers"));
         assert!(report.contains("docs/issues/gui/README.md"));
+    }
+
+    #[test]
+    fn status_distinguishes_native_capabilities_from_the_legacy_probe() {
+        let status = sample_status();
+        let markdown = render(&status, "markdown").unwrap();
+        assert!(markdown.starts_with("# Omola GUI status\n"));
+        assert!(markdown.contains("OMEdit editor (legacy handoff):"));
+        let json: serde_json::Value =
+            serde_json::from_str(&render(&status, "json").unwrap()).unwrap();
+        let limits = json["known_blockers"].as_array().unwrap();
+        for phrase in [
+            "Documentation is read-only",
+            "drawing graphics primitives is unavailable",
+        ] {
+            assert!(markdown.contains(phrase));
+            assert!(limits
+                .iter()
+                .any(|v| v.as_str().is_some_and(|s| s.contains(phrase))));
+        }
     }
 
     #[test]
