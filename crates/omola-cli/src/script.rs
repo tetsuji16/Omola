@@ -12,6 +12,7 @@
 //! Each command prints its Boolean result (`true`/`false`) on its own line of standard
 //! output; diagnostics and the files written go to standard error.
 
+use crate::{DYMOLA_DEFAULT_START_TIME, DYMOLA_DEFAULT_TOLERANCE};
 use omola_core::{BackendError, Omc, SimulationConfig};
 use std::{
     io::Write,
@@ -20,9 +21,6 @@ use std::{
 
 /// MSL version loaded for `Modelica.*` classes; the corpus and docs pin MSL 4.1.0.
 const MSL_VERSION: &str = "4.1.0";
-
-/// Dymola's default `simulateModel` tolerance; OMC's own default is tighter.
-const DYMOLA_DEFAULT_TOLERANCE: f64 = 1e-4;
 
 // ---------------------------------------------------------------------------------------
 // Syntax
@@ -722,7 +720,10 @@ fn simulate_request(bound: &Bound) -> Result<SimulateRequest, Refusal> {
             )
         })?;
     let (class, parameters) = problem_class(problem)?;
-    let start_time = bound.number("startTime").map_err(invalid)?.unwrap_or(0.0);
+    let start_time = bound
+        .number("startTime")
+        .map_err(invalid)?
+        .unwrap_or(DYMOLA_DEFAULT_START_TIME);
     let stop_time = bound.number("stopTime").map_err(invalid)?.unwrap_or(1.0);
     if stop_time < start_time {
         return Err(Refusal::Invalid(format!(

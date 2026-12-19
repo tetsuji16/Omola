@@ -17,6 +17,11 @@ mod results;
 mod script;
 mod sweep;
 
+// API defaults from the Dymola Behavior Modeling/Python interface. Native
+// `omola simulate` still leaves unspecified options to OpenModelica.
+const DYMOLA_DEFAULT_START_TIME: f64 = 0.0;
+const DYMOLA_DEFAULT_TOLERANCE: f64 = 1e-4;
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("compat") {
