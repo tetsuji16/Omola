@@ -1,0 +1,53 @@
+name: QA D10 exact MAT CSV export
+on:
+  push:
+    branches: ['qa/d10-exact-mat-csv-1219']
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 'b91ab1273ae20185b0de346902ba811fe265a6d6'
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Validate format and whitespace
+        run: |
+          cargo fmt --all -- --check
+          git diff --check HEAD^ HEAD
+      - name: Build repository pinned OpenModelica image
+        run: docker build -f .devcontainer/Dockerfile -t omola-dev .
+      - name: Run native reader and CLI tests plus actual BouncingBall MAT export
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p target/d10-evidence
+          docker run --rm -v "$PWD:/workspaces/Omola" -w /workspaces/Omola omola-dev sh -ec '
+            omc --version
+            cargo test -p omola-core --lib
+            cargo test -p omola --bin omola
+            cargo test -p omola --test mat_csv_precision -- --ignored --nocapture
+          ' 2>&1 | tee target/d10-evidence/fixed.log
+      - name: Require the same real model to fail on the prior export code
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin '66e731c8abaae603ead89677563ccec5d023f253'
+          test "$(git rev-parse FETCH_HEAD)" = '66e731c8abaae603ead89677563ccec5d023f253'
+          git checkout FETCH_HEAD -- crates/omola-cli/src/results.rs crates/omola-core/src/mat.rs
+          status=0
+          docker run --rm -v "$PWD:/workspaces/Omola" -w /workspaces/Omola omola-dev sh -ec '
+            cargo test -p omola --test mat_csv_precision -- --ignored --nocapture
+          ' 2>&1 | tee target/d10-evidence/prior.log || status=$?
+          test "$status" -ne 0
+          grep -F 'test result: FAILED. 0 passed; 1 failed' target/d10-evidence/prior.log
+          grep -F 'MAT-to-CSV precision loss:' target/d10-evidence/prior.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: d10-mat-csv-evidence
+          path: target/d10-evidence
+          if-no-files-found: warn
