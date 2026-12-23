@@ -352,6 +352,12 @@ license = "MIT"
 distribution = "GitHub-hosted CI action; not included in Omola binaries. Tag is a mutable upstream reference."
 
 [[workflow_actions]]
+reference = "Swatinem/rust-cache@v2"
+source = "https://github.com/Swatinem/rust-cache"
+license = "LGPL-3.0"
+distribution = "GitHub-hosted CI action; not included in Omola binaries. Tag is a mutable upstream reference."
+
+[[workflow_actions]]
 reference = "actions/upload-artifact@v4"
 source = "https://github.com/actions/upload-artifact"
 license = "MIT"
