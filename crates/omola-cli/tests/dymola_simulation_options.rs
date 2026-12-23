@@ -177,3 +177,150 @@ fn bridge_defaults_explicit_options_invalid_ranges_and_terminal_rows() {
         assert!(!fixture.0.join(format!("{prefix}_res.csv")).exists());
     }
 }
+
+#[test]
+#[ignore = "requires a real OpenModelica installation via PATH or OMOLA_OMC"]
+fn overrides_require_a_changeable_quantity_before_result_publication() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("D06Overrides.mo"),
+        r#"
+model D06Overrides
+  type Mode=enumeration(eco,fast);
+  model Part
+    parameter Real k=2;
+    Real x(start=1,fixed=true);
+  equation
+    der(x)=-k*x;
+  end Part;
+  Part part;
+  parameter Real weights[2]={2,3};
+  parameter Mode mode=Mode.eco;
+  final parameter Real f=3;
+  parameter Real m=2*part.k;
+  parameter Integer n(min=0,max=20)=2;
+  parameter Boolean enabled=true;
+  parameter String label="default";
+  Real y;
+equation
+  y=part.x*weights[1]+weights[2]+Integer(mode)+f*m+n+(if enabled then 1 else 0);
+  assert(label<>"", "label cannot be empty");
+end D06Overrides;
+"#,
+    )
+    .unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_omola"))
+            .current_dir(&fixture.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let run = |options: &[&str]| {
+        let mut args = vec![
+            "bridge",
+            "call",
+            "--function",
+            "Dymola.simulateModel",
+            "--model",
+            "D06Overrides.mo",
+            "--class",
+            "D06Overrides",
+            "--stop-time",
+            "0.1",
+            "--output",
+            "outputs/result",
+        ];
+        args.extend_from_slice(options);
+        cli(&args)
+    };
+    successful_stdout(run(&[
+        "--parameters",
+        "part.k=4,weights[1]=7.5e0,mode=2e0,n=1e1",
+        "--initial-names",
+        "part.x",
+        "--initial-values",
+        "3",
+        "--result-file",
+        "good",
+    ]));
+    let path = fixture.0.join("outputs/good.mat");
+    let trace = omola_core::mat::read_trajectory_file(&path).unwrap();
+    assert_eq!(trace.series("part.k").unwrap()[0], 4.0);
+    assert_eq!(trace.series("weights[1]").unwrap()[0], 7.5);
+    assert_eq!(trace.series("mode").unwrap()[0], 2.0);
+    assert_eq!(trace.series("part.x").unwrap()[0], 3.0);
+    assert_eq!(trace.series("n").unwrap()[0], 10.0);
+    assert_eq!(trace.series("y").unwrap()[0], 62.5);
+    let final_x = 3.0 * (-0.4_f64).exp();
+    assert!((trace.series("part.x").unwrap().last().unwrap() - final_x).abs() < 1e-3);
+    let original = fs::read(&path).unwrap();
+    let sidecar = fs::read(path.with_extension("json")).unwrap();
+    for (name, option) in [
+        ("unknown", vec!["--parameters", "absent=2"]),
+        ("locked", vec!["--parameters", "f=4"]),
+        ("derived", vec!["--parameters", "m=4"]),
+        ("output", vec!["--parameters", "y=4"]),
+        ("enum_fraction", vec!["--parameters", "mode=1.5"]),
+        (
+            "enum_rounded",
+            vec!["--parameters", "mode=1.00000000000000001"],
+        ),
+        ("bool_numeric", vec!["--parameters", "enabled=1"]),
+        ("string_numeric", vec!["--parameters", "label=1"]),
+        ("int_range", vec!["--parameters", "n=21"]),
+        ("int_precision", vec!["--parameters", "n=9007199254740993"]),
+        ("enum_exponent", vec!["--parameters", "mode=1e-2"]),
+        ("enum_overflow", vec!["--parameters", "mode=1e99"]),
+        ("enum_upper", vec!["--parameters", "mode=3"]),
+        ("enum_lower", vec!["--parameters", "mode=-1"]),
+        ("bad_index", vec!["--parameters", "weights[3]=4"]),
+        (
+            "start",
+            vec!["--initial-names", "absent", "--initial-values", "2"],
+        ),
+    ] {
+        let mut options = option;
+        options.extend(["--result-file", name]);
+        let rejected = run(&options);
+        assert!(!rejected.status.success(), "{name}: {rejected:?}");
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains("Cannot override"),
+            "{name}: {rejected:?}"
+        );
+        assert!(!fixture.0.join(format!("outputs/{name}.mat")).exists());
+        assert!(!fixture.0.join(format!("outputs/{name}.json")).exists());
+    }
+    assert!(!run(&["--parameters", "part.k=8", "--result-file", "good"])
+        .status
+        .success());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(fs::read(path.with_extension("json")).unwrap(), sidecar);
+    // The script route has replace-on-success semantics, not delete-on-start.
+    let script = fixture.0.join("run.mos");
+    let script_run = |override_name: &str| {
+        fs::write(&script,format!("openModel(\"D06Overrides.mo\");\nsimulateModel(\"D06Overrides({override_name}=4)\", stopTime=0.1, resultFile=\"script-result\");\n")).unwrap();
+        cli(&[
+            "run-script",
+            "run.mos",
+            "--work-dir",
+            fixture.0.to_str().unwrap(),
+        ])
+    };
+    successful_stdout(script_run("part.k"));
+    let result = fixture.0.join("script-result.mat");
+    let original = fs::read(&result).unwrap();
+    let metadata = fs::read(result.with_extension("json")).unwrap();
+    assert!(!script_run("missing").status.success());
+    assert_eq!(fs::read(&result).unwrap(), original);
+    assert_eq!(fs::read(result.with_extension("json")).unwrap(), metadata);
+    successful_stdout(script_run("weights[1]"));
+    assert_ne!(fs::read(&result).unwrap(), original);
+    let replaced = omola_core::mat::read_trajectory_file(&result).unwrap();
+    assert_eq!(replaced.series("weights[1]").unwrap()[0], 4.0);
+    assert!(fs::read_dir(&fixture.0).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .starts_with("omola-script-result-")));
+}

@@ -2266,6 +2266,7 @@ name = "omola-core"
 version = "0.2.0"
 dependencies = [
  "libc",
+ "quick-xml 0.38.4",
  "windows-sys 0.59.0",
 ]
 
