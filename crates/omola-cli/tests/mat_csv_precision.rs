@@ -256,7 +256,7 @@ fn dsres_suffix_dispatches_by_mat_content_across_result_commands() {
 
 #[test]
 fn query_preserves_event_rows_and_uses_explicit_event_side() {
-    use omola_core::mat::{write_trajectory, ResultVariable, TrajectoryResult};
+    use omola_core::mat::{write_trajectory, ResultVariable};
     let fixture = Fixture::new();
     let csv = "time,v,k\n0,2,9\n1,4,9\n1,99,9\n1,-2,9\n2,0,9\n";
     fs::write(fixture.0.join("input.csv"), csv).unwrap();
