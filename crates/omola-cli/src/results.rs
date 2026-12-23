@@ -105,6 +105,7 @@ pub fn run(args: &[String]) -> Result<String, BackendError> {
     match command {
         "inspect" if args.len() == 2 => inspect(Path::new(&args[1])),
         "export-csv" => export_csv(&args[1..]),
+        "query" => query(&args[1..]),
         "plot" => plot(&args[1..]),
         _ => Err(usage()),
     }
@@ -352,6 +353,86 @@ fn write_native_trajectory_rows(
         write_csv_record(csv, &row);
     }
     Ok(rows)
+}
+
+/// Query native trajectories without the lossy OMC textual fallback.
+fn query(args: &[String]) -> Result<String, BackendError> {
+    use omola_core::mat::{self, EventSide, Interpolation};
+    if ![7, 9, 11].contains(&args.len()) {
+        return Err(usage());
+    }
+    let source = Path::new(&args[0]);
+    if args[1] != "--variables" || args[3] != "--output" {
+        return Err(usage());
+    }
+    let names = args[2].split(',').map(str::to_owned).collect::<Vec<_>>();
+    let output = Path::new(&args[4]);
+    if extension(output).as_deref() != Some("csv") {
+        return Err(BackendError::InvalidInput(
+            "query output must use .csv".into(),
+        ));
+    }
+    let data = match extension(source).as_deref() {
+        Some("mat" | "dsres") => mat::read_selected_trajectory_file(source, &names),
+        Some("csv") => mat::read_csv_trajectory_file(source),
+        _ => return Err(usage()),
+    }
+    .map_err(|e| BackendError::InvalidInput(e.to_string()))?;
+    let parse_times = |raw: &str| {
+        raw.split(',')
+            .map(|s| {
+                s.parse::<f64>()
+                    .map_err(|_| BackendError::InvalidInput(format!("invalid time `{s}`")))
+            })
+            .collect::<Result<Vec<_>, _>>()
+    };
+    // --range consumes two inclusive endpoints; --at requires an event side.
+    let result = match args.get(5).map(String::as_str) {
+        Some("--range") if args.len() == 7 => {
+            let t = parse_times(&args[6])?;
+            if t.len() != 2 {
+                return Err(usage());
+            }
+            data.window(&names, t[0], t[1])
+        }
+        Some("--at") if (args.len() == 9 || args.len() == 11) && args[7] == "--event-side" => {
+            let side = match args[8].as_str() {
+                "before" => EventSide::Before,
+                "after" => EventSide::After,
+                _ => return Err(usage()),
+            };
+            let interpolation = match args.get(9..).unwrap_or(&[]) {
+                [] => Interpolation::Linear,
+                [option, mode] if option == "--interpolation" && mode == "linear" => {
+                    Interpolation::Linear
+                }
+                [option, mode] if option == "--interpolation" && mode == "hold" => {
+                    Interpolation::Hold
+                }
+                _ => return Err(usage()),
+            };
+            data.sample_at(&names, &parse_times(&args[6])?, side, interpolation)
+        }
+        _ => return Err(usage()),
+    }
+    .map_err(|e| BackendError::InvalidInput(e.to_string()))?;
+    let mut csv = String::new();
+    let mut headers = vec!["time".to_owned()];
+    headers.extend(names.iter().cloned());
+    write_csv_record(&mut csv, &headers);
+    let count = write_native_trajectory_rows(&mut csv, source, &names, &result)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .map_err(|e| {
+            BackendError::InvalidInput(format!(
+                "cannot create query output {}: {e}",
+                output.display()
+            ))
+        })?;
+    file.write_all(csv.as_bytes())?;
+    Ok(format!("Exported {count} rows to {}\n", output.display()))
 }
 
 fn read_mat_variables(omc: &Omc, source: &str) -> Result<Vec<String>, BackendError> {
@@ -718,7 +799,7 @@ fn now_unix_ms() -> u128 {
 
 fn usage() -> BackendError {
     BackendError::InvalidInput(
-        "usage: results inspect FILE.csv|FILE.mat | results export-csv FILE.mat --variables x,y --output FILE.csv | results plot FILE.mat|FILE.csv --variables x,y --output FILE.svg [--width PX] [--height PX]".into(),
+        "usage: results query FILE --variables x,y --output FILE.csv --range START,END | results query FILE --variables x,y --output FILE.csv --at T,T --event-side before|after [--interpolation linear|hold] | results inspect FILE.csv|FILE.mat | results export-csv FILE.mat --variables x,y --output FILE.csv | results plot FILE.mat|FILE.csv --variables x,y --output FILE.svg [--width PX] [--height PX]".into(),
     )
 }
 
