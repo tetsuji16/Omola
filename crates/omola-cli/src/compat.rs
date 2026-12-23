@@ -908,8 +908,8 @@ fn compare_golden(
                 )
             })?;
             let marker = format!("OMOLA_COMPAT_VALUE_{}:", queries.len());
-            script.push_str(&format!("print(\"{marker}\" + String(val({variable},{time:.17},\"{result_path}\")) + \"\\n\");\n"));
-            queries.push((marker, expected));
+            script.push_str(&format!("print(\"{marker}\" + String(val({variable},{time:.17e},\"{result_path}\"),significantDigits=17) + \"\\n\");\n"));
+            queries.push((time, expected));
         }
         sample_count += 1;
     }
@@ -919,34 +919,83 @@ fn compare_golden(
     let values = omc
         .run_script(&script)
         .map_err(|_| "OMC could not read simulation values for golden comparison".to_string())?;
-    let mut max_error = 0.0f64;
-    for (index, (marker, expected)) in queries.iter().enumerate() {
-        let actual = values
-            .output
-            .lines()
-            .find_map(|line| line.trim().strip_prefix(marker))
-            .and_then(parse_finite)
-            .ok_or_else(|| {
-                format!(
-                    "OMC did not return a finite result for golden sample {}",
-                    index + 1
-                )
-            })?;
-        let error = (actual - expected).abs();
-        max_error = max_error.max(error);
-        if error > comparison.absolute_tolerance + comparison.relative_tolerance * expected.abs() {
-            return Err(format!(
-                "golden value mismatch at sample {}: absolute error {:.9e} exceeds tolerance",
-                index + 1,
-                error
-            ));
+    evaluate_golden(&queries, &values.output, comparison).map(Some)
+}
+
+// OMC prints one tagged value per (time, variable) pair. Index the tags once;
+// their output order need not match the manifest. Never treat absent samples
+// or NaN as a successful comparison.
+fn evaluate_golden(
+    queries: &[(f64, f64)],
+    output: &str,
+    comparison: &Comparison,
+) -> Result<NumericComparison, String> {
+    let mut values = vec![None; queries.len()];
+    for line in output.lines() {
+        let Some((index, raw)) = line
+            .trim()
+            .strip_prefix("OMOLA_COMPAT_VALUE_")
+            .and_then(|s| s.split_once(':'))
+        else {
+            continue;
+        };
+        let Some(slot) = index.parse::<usize>().ok().and_then(|i| values.get_mut(i)) else {
+            return Err(format!("unexpected golden result tag: {index}"));
+        };
+        if slot.replace(parse_finite(raw)).is_some() {
+            return Err(format!("duplicate golden result tag: {index}"));
         }
     }
-    Ok(Some(NumericComparison {
-        time_samples_checked: sample_count,
+    let mut maximum_absolute_error = 0.0_f64;
+    let mut intervals = Vec::new();
+    let mut interval_count = 0;
+    let width = comparison.variables.len();
+    for (column, variable) in comparison.variables.iter().enumerate() {
+        let mut span: Option<(f64, f64)> = None;
+        let mut finish = |start: f64, end: f64| {
+            interval_count += 1;
+            if intervals.len() < 8 {
+                intervals.push(format!("{variable} [{start}, {end}]"));
+            }
+        };
+        for i in (column..queries.len()).step_by(width) {
+            let (time, expected) = queries[i];
+            let actual = values[i].flatten().ok_or_else(|| {
+                format!("OMC did not return a finite result for {variable} at t={time}")
+            })?;
+            let error = (actual - expected).abs();
+            // The report must contain a numeric (finite) maximum absolute error.
+            // An overflowing residual is not a measured pass, even if the
+            // declared tolerance also exceeds the representable range.
+            if !error.is_finite() {
+                return Err(format!(
+                    "golden comparison unavailable for {variable} at t={time}: absolute error exceeds the finite f64 range (actual={actual:.17e}, expected={expected:.17e})"
+                ));
+            }
+            maximum_absolute_error = maximum_absolute_error.max(error);
+            // Compute the absolute + relative allowance with one rounding.
+            // If this overflows to infinity, any finite residual is within it.
+            let limit = comparison
+                .relative_tolerance
+                .mul_add(expected.abs(), comparison.absolute_tolerance);
+            if error > limit {
+                span.get_or_insert((time, time)).1 = time;
+            } else if let Some((start, end)) = span.take() {
+                finish(start, end);
+            }
+        }
+        if let Some((start, end)) = span {
+            finish(start, end);
+        }
+    }
+    if interval_count != 0 {
+        return Err(format!("golden mismatch: {interval_count} failing sampled interval(s), max absolute error {maximum_absolute_error:.9e}: {}", intervals.join("; ")));
+    }
+    Ok(NumericComparison {
+        time_samples_checked: queries.len() / width,
         values_compared: queries.len(),
-        maximum_absolute_error: max_error,
-    }))
+        maximum_absolute_error,
+    })
 }
 
 fn parse_finite(value: &str) -> Option<f64> {
@@ -1086,6 +1135,86 @@ libraries = []
         let error = validate_manifest(&manifest, Path::new("manifest.toml")).unwrap_err();
         assert!(error.to_string().contains("fixtures[0].feature_tags"));
         assert!(error.to_string().contains("must not repeat"));
+    }
+
+    fn scalar_comparison(abs: f64, rel: f64) -> Comparison {
+        Comparison {
+            golden_csv: "reference.csv".into(),
+            variables: vec!["x".into()],
+            time_alignment: "interpolate".into(),
+            units: BTreeMap::from([("x".into(), "1".into())]),
+            absolute_tolerance: abs,
+            relative_tolerance: rel,
+        }
+    }
+
+    #[test]
+    fn overflowing_absolute_error_is_not_a_numeric_measurement() {
+        // In exact arithmetic |actual-reference| = 2e308 > 1.9e308.
+        // Before the guard both expressions overflowed and inf > inf was false.
+        for rel in [1.9, 2.1] {
+            let error = evaluate_golden(
+                &[(0.0, 1e308)],
+                "OMOLA_COMPAT_VALUE_0:-1e308",
+                &scalar_comparison(0.0, rel),
+            )
+            .unwrap_err();
+            assert!(
+                error.contains("comparison unavailable for x at t=0"),
+                "{error}"
+            );
+            assert!(error.contains("finite f64 range"), "{error}");
+        }
+        // An overflowing allowance is fine if the measured residual is finite.
+        let comparison = evaluate_golden(
+            &[(0.0, 1e308)],
+            "OMOLA_COMPAT_VALUE_0:0",
+            &scalar_comparison(1e308, 1.9),
+        )
+        .unwrap();
+        assert_eq!(comparison.maximum_absolute_error, 1e308);
+        let json = serde_json::to_value(comparison).unwrap();
+        assert!(json["maximum_absolute_error"].is_number());
+    }
+
+    #[test]
+    fn numeric_boundary_and_nonfinite_samples_are_checked() {
+        // Exact binary arithmetic: tolerance = 1/8 + (1/8)*1 = 1/4.
+        // Check the representable values immediately inside/outside the boundary.
+        let boundary = 1.25_f64;
+        let tolerance = scalar_comparison(0.125, 0.125);
+        let queries = [(2.0, 1.0)];
+        for (actual, passes) in [
+            (boundary.next_down(), true),
+            (boundary, true),
+            (boundary.next_up(), false),
+        ] {
+            let output = format!("OMOLA_COMPAT_VALUE_0:{actual:.17e}");
+            assert_eq!(
+                evaluate_golden(&queries, &output, &tolerance).is_ok(),
+                passes
+            );
+        }
+        for output in [
+            "OMOLA_COMPAT_VALUE_0:NaN",
+            "OMOLA_COMPAT_VALUE_0:inf",
+            "OMOLA_COMPAT_VALUE_0:-inf",
+            "",
+        ] {
+            let error = evaluate_golden(&queries, output, &tolerance).unwrap_err();
+            assert!(
+                error.contains("did not return a finite result for x at t=2"),
+                "{error}"
+            );
+        }
+        for output in [
+            "OMOLA_COMPAT_VALUE_0:NaN\nOMOLA_COMPAT_VALUE_0:1",
+            "OMOLA_COMPAT_VALUE_0:1\nOMOLA_COMPAT_VALUE_0:1",
+        ] {
+            assert!(evaluate_golden(&queries, output, &tolerance)
+                .unwrap_err()
+                .contains("duplicate golden result tag"));
+        }
     }
 
     #[test]
