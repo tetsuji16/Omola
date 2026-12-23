@@ -1053,6 +1053,20 @@ impl OmolaApp {
             if export.clicked() {
                 self.request_export_csv();
             }
+            let query = place(ui, o, (132.0, 56.0, 120.0, 22.0), |ui| {
+                small_button(
+                    ui,
+                    ICON_DOWNLOAD,
+                    BLUE,
+                    "Query CSV",
+                    !self.active_signals().is_empty(),
+                    false,
+                )
+                .on_hover_text("Export selected curves over a time range or at specified times")
+            });
+            if query.clicked() {
+                self.request_query_csv();
+            }
         });
         fixed_group(ui, "Tools", 95.0, |ui, o| {
             let load_result = place(ui, o, (7.0, 6.0, 22.0, 22.0), |ui| {

@@ -39,7 +39,10 @@ impl OmolaApp {
     /// True while a file dialog (native or text fallback) is already open.
     pub(super) fn dialog_in_flight(&self) -> bool {
         // The "Replace file?" question is part of the dialog that asked for the path.
-        self.dialog_rx.is_some() || self.path_dialog.is_some() || self.overwrite_confirm.is_some()
+        self.dialog_rx.is_some()
+            || self.path_dialog.is_some()
+            || self.overwrite_confirm.is_some()
+            || self.query_dialog.is_some()
     }
 
     /// Open a native "Open file" dialog on a background thread.
@@ -98,6 +101,132 @@ impl OmolaApp {
                 .save_file();
             let _ = tx.send(DialogResult::SaveAs(result));
         });
+    }
+
+    /// Open a query configuration for curves from one explicitly identified run.
+    pub fn request_query_csv(&mut self) {
+        if self.dialog_in_flight() {
+            return;
+        }
+        let signals = self.active_signals();
+        let Some(first) = signals.first() else {
+            return;
+        };
+        if signals.iter().any(|s| s.run_id != first.run_id) {
+            self.warn(LogTab::Simulation,"Query CSV requires curves from a single result; use a separate diagram for each run.".into());
+            return;
+        }
+        let Some(run) = self.run(first.run_id) else {
+            return;
+        };
+        let Some((start, end)) = crate::series::time_range(&run.outcome.result.time) else {
+            return;
+        };
+        self.query_dialog = Some(QueryDialog {
+            run_id: first.run_id,
+            names: signals
+                .iter()
+                .map(|s| s.variable.clone())
+                .filter(|name| name != "time")
+                .collect(),
+            label: run.label.clone(),
+            start: start.to_string(),
+            end: end.to_string(),
+            times: start.to_string(),
+            interpolate: false,
+            hold: false,
+            before: false,
+            error: None,
+        });
+    }
+
+    pub fn query_csv(&self, settings: &QueryDialog) -> Result<String, String> {
+        use omola_core::mat::{EventSide, Interpolation};
+        let run = self
+            .run(settings.run_id)
+            .ok_or("The selected result was closed.")?;
+        let data = &run.outcome.result;
+        let parse = |s: &str| {
+            s.trim()
+                .parse::<f64>()
+                .map_err(|_| format!("Invalid time: {s}"))
+        };
+        let result = if settings.interpolate {
+            let times = settings
+                .times
+                .split(',')
+                .map(parse)
+                .collect::<Result<Vec<_>, _>>()?;
+            data.sample_at(
+                &settings.names,
+                &times,
+                if settings.before {
+                    EventSide::Before
+                } else {
+                    EventSide::After
+                },
+                if settings.hold {
+                    Interpolation::Hold
+                } else {
+                    Interpolation::Linear
+                },
+            )
+        } else {
+            data.window(
+                &settings.names,
+                parse(&settings.start)?,
+                parse(&settings.end)?,
+            )
+        }
+        .map_err(|e| e.to_string())?;
+        let columns = settings
+            .names
+            .iter()
+            .map(|name| {
+                (
+                    name.as_str(),
+                    result
+                        .series(name)
+                        .expect("query validates every requested series"),
+                )
+            })
+            .collect::<Vec<_>>();
+        Ok(crate::plot::plotted_csv(&result.time, &columns))
+    }
+
+    /// Freeze exact CSV bytes before opening the async file chooser.
+    pub fn submit_query_csv(&mut self, settings: QueryDialog) {
+        self.submit_query_csv_with_dialog(settings, Self::use_text_dialogs());
+    }
+
+    pub(super) fn submit_query_csv_with_dialog(
+        &mut self,
+        mut settings: QueryDialog,
+        text_dialogs: bool,
+    ) {
+        match self.query_csv(&settings) {
+            Err(error) => {
+                settings.error = Some(error);
+                self.query_dialog = Some(settings);
+            }
+            Ok(csv) => {
+                self.query_dialog = None;
+                let csv: std::sync::Arc<str> = csv.into();
+                if text_dialogs {
+                    self.path_dialog = Some(PathDialog::ExportQuery(String::new(), csv));
+                } else {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.dialog_rx = Some(rx);
+                    std::thread::spawn(move || {
+                        let path = rfd::FileDialog::new()
+                            .add_filter("CSV", &["csv"])
+                            .set_file_name("trajectory.csv")
+                            .save_file();
+                        let _ = tx.send(DialogResult::ExportQuery(path, csv));
+                    });
+                }
+            }
+        }
     }
 
     /// Open a native "Save as" dialog for the plot CSV on a background thread.
@@ -173,6 +302,9 @@ impl OmolaApp {
             DialogResult::SaveAs(Some(path)) => {
                 self.request_write(PendingWrite::SaveAs(path), confirm_overwrite)
             }
+            DialogResult::ExportQuery(Some(path), csv) => {
+                self.request_write(PendingWrite::ExportQuery(path, csv), confirm_overwrite)
+            }
             DialogResult::ExportCsv(Some(path)) => {
                 self.request_write(PendingWrite::ExportCsv(path), confirm_overwrite)
             }
@@ -187,6 +319,7 @@ impl OmolaApp {
             | DialogResult::RunScript(None)
             | DialogResult::LoadResult(None)
             | DialogResult::ExportCsv(None)
+            | DialogResult::ExportQuery(None, _)
             | DialogResult::SaveResult(_, None) => {}
         }
     }

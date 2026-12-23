@@ -332,6 +332,55 @@ fn simulate_bouncing_ball_with_real_omc() {
 
     let gravity = result.index_of("gravity").expect("gravity variable");
     assert!(result.variables[gravity].is_parameter);
+
+    // Independently derive exact event boundaries from this real OMC result.
+    let velocity = result.series("velocity").unwrap();
+    let event = result
+        .time
+        .windows(2)
+        .zip(velocity.windows(2))
+        .position(|(t, v)| t[0] == t[1] && v[0] < 0. && v[1] > 0.)
+        .unwrap();
+    let t = result.time[event];
+    let first = result.time.iter().position(|&x| x == t).unwrap();
+    let last = result.time.iter().rposition(|&x| x == t).unwrap();
+    let before = velocity[first].to_bits();
+    let after = velocity[last].to_bits();
+    let mut app = crate::app::OmolaApp::with_worker(worker);
+    app.add_run_tagged(*outcome, None);
+    let id = app.runs[0].id;
+    *app.active_signals_mut() = vec![crate::app::PlotSignal {
+        run_id: id,
+        variable: "velocity".into(),
+    }];
+    app.request_query_csv();
+    let mut settings = app.query_dialog.take().unwrap();
+    // First export all stored rows as CSV, then query both MAT and CSV via the
+    // same GUI backend and compare to the independently located event states.
+    let csv_path = root.join("query-source.csv");
+    std::fs::write(&csv_path, app.query_csv(&settings).unwrap()).unwrap();
+    app.add_run_tagged(
+        SimulationOutcome {
+            class: "BouncingBallCsv".into(),
+            result_file: csv_path.clone(),
+            result: read_result_file(&csv_path).unwrap(),
+            elapsed_seconds: 0.,
+        },
+        None,
+    );
+    let csv_id = app.runs.last().unwrap().id;
+    settings.interpolate = true;
+    settings.times = t.to_string();
+    for run in [id, csv_id] {
+        settings.run_id = run;
+        for (side, expected) in [(true, before), (false, after)] {
+            settings.before = side;
+            let output = app.query_csv(&settings).unwrap();
+            let actual = mat::read_csv_trajectory(&output).unwrap();
+            assert_eq!(actual.time, [t]);
+            assert_eq!(actual.series("velocity").unwrap()[0].to_bits(), expected);
+        }
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 

@@ -1922,3 +1922,152 @@ fn editing_a_document_refetches_its_classes_when_they_are_opened_again() {
     assert_eq!(app.components_pending.as_deref(), Some("A"));
     assert!(!app.stale_instances.contains("A"));
 }
+
+#[test]
+fn query_csv_captures_result_selection_and_preserves_events_across_file_formats() {
+    use omola_core::mat::{read_csv_trajectory_file, write_trajectory};
+    let dir = std::env::temp_dir().join(format!(
+        "omola-gui-query-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let csv_path = dir.join("input.csv");
+    let mat_path = dir.join("input.mat");
+    let dsres_path = dir.join("input.dsres");
+    let csv = "time,height,g\n0,2,9\n1,4,9\n1,99,9\n1,-2,9\n2,0,9\n";
+    std::fs::write(&csv_path, csv).unwrap();
+    let mut data = read_csv_trajectory_file(&csv_path).unwrap();
+    data.variables.insert(
+        0,
+        ResultVariable {
+            name: "time".into(),
+            description: "".into(),
+            is_parameter: false,
+        },
+    );
+    data.values.insert(0, data.time.clone());
+    data.variables[2].is_parameter = true;
+    std::fs::write(&mat_path, write_trajectory(&data).unwrap()).unwrap();
+    std::fs::copy(&mat_path, &dsres_path).unwrap();
+    for source in [&csv_path, &mat_path, &dsres_path] {
+        let mut app = app();
+        let result = crate::backend::read_result_file(source).unwrap();
+        app.add_run(SimulationOutcome {
+            class: "Test".into(),
+            result_file: source.clone(),
+            result,
+            elapsed_seconds: 0.,
+        });
+        let run_id = app.runs[0].id;
+        *app.active_signals_mut() = vec![
+            PlotSignal {
+                run_id,
+                variable: "g".into(),
+            },
+            PlotSignal {
+                run_id,
+                variable: "height".into(),
+            },
+        ];
+        app.request_query_csv();
+        let mut settings = app.query_dialog.take().unwrap();
+        assert_eq!(settings.run_id, run_id);
+        assert_eq!(settings.names, ["g", "height"]);
+        settings.start = "1".into();
+        settings.end = "1".into();
+        let stored = app.query_csv(&settings).unwrap();
+        assert_eq!(stored, "time,g,height\n1,9,4\n1,9,99\n1,9,-2\n");
+        settings.interpolate = true;
+        settings.times = "0,0.5,1,1.5,2".into();
+        let after = app.query_csv(&settings).unwrap();
+        assert_eq!(
+            after,
+            "time,g,height\n0,9,2\n0.5,9,3\n1,9,-2\n1.5,9,-1\n2,9,0\n"
+        );
+        settings.before = true;
+        assert_eq!(
+            app.query_csv(&settings).unwrap(),
+            "time,g,height\n0,9,2\n0.5,9,3\n1,9,4\n1.5,9,-1\n2,9,0\n"
+        );
+        settings.hold = true;
+        assert_eq!(
+            app.query_csv(&settings).unwrap(),
+            "time,g,height\n0,9,2\n0.5,9,2\n1,9,4\n1.5,9,-2\n2,9,0\n"
+        );
+        settings.times = "3".into();
+        app.submit_query_csv_with_dialog(settings.clone(), true);
+        assert!(app.path_dialog.is_none());
+        assert!(app.query_dialog.as_ref().unwrap().error.is_some());
+        settings.times = "0,0.5,1,1.5,2".into();
+        settings.before = false;
+        settings.hold = false;
+        app.submit_query_csv_with_dialog(settings.clone(), true);
+        assert!(app.query_dialog.is_none());
+        let Some(PathDialog::ExportQuery(_, cancelled)) = app.path_dialog.take() else {
+            panic!("query must open the text chooser")
+        };
+        assert_eq!(cancelled.as_ref(), after);
+        app.apply_dialog_result(DialogResult::ExportQuery(None, cancelled), true);
+        assert!(app.overwrite_confirm.is_none());
+        let cancellation_path = dir.join("cancelled.csv");
+        assert!(!cancellation_path.exists());
+
+        app.submit_query_csv_with_dialog(settings.clone(), true);
+        let Some(PathDialog::ExportQuery(_, bytes)) = app.path_dialog.take() else {
+            panic!("query must freeze CSV in the chooser")
+        };
+        assert_eq!(bytes.as_ref(), after);
+        app.close_result(run_id);
+        assert!(app.query_csv(&settings).is_err());
+        let invalid = dir.join("bad.txt");
+        app.apply_dialog_result(
+            DialogResult::ExportQuery(Some(invalid.clone()), bytes.clone()),
+            true,
+        );
+        assert!(!invalid.exists());
+        let unwritable = dir.join("missing-parent").join("query.csv");
+        app.apply_dialog_result(
+            DialogResult::ExportQuery(Some(unwritable.clone()), bytes.clone()),
+            true,
+        );
+        assert!(!unwritable.exists());
+        let path = source.with_extension("query.csv");
+        app.apply_dialog_result(
+            DialogResult::ExportQuery(Some(path.clone()), bytes.clone()),
+            true,
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes.as_ref());
+        let replacement: std::sync::Arc<str> = "replacement".into();
+        app.apply_dialog_result(
+            DialogResult::ExportQuery(Some(path.clone()), replacement),
+            true,
+        );
+        assert!(app.overwrite_confirm.is_some());
+        app.resolve_overwrite(false);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes.as_ref());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&csv_path).unwrap(), csv);
+        app.add_run(outcome("first"));
+        app.add_run(outcome("second"));
+        let first = app.runs[0].id;
+        let second = app.runs[1].id;
+        *app.active_signals_mut() = vec![
+            PlotSignal {
+                run_id: first,
+                variable: "height".into(),
+            },
+            PlotSignal {
+                run_id: second,
+                variable: "height".into(),
+            },
+        ];
+        app.request_query_csv();
+        assert!(app.query_dialog.is_none());
+        assert!(app.path_dialog.is_none());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

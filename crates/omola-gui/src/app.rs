@@ -183,6 +183,21 @@ pub struct PlotSignal {
 /// Time axis plus named value columns of a diagram, shaped for `plot::plotted_csv`.
 pub type DiagramColumns = (Vec<f64>, Vec<(String, Vec<f64>)>);
 
+/// Query settings capture the selected run/curves at entry, not at file-dialog return.
+#[derive(Clone)]
+pub struct QueryDialog {
+    pub run_id: u64,
+    pub names: Vec<String>,
+    pub label: String,
+    pub start: String,
+    pub end: String,
+    pub times: String,
+    pub interpolate: bool,
+    pub hold: bool,
+    pub before: bool,
+    pub error: Option<String>,
+}
+
 /// Small text-input dialogs (fallback when `OMOLA_GUI_TEXT_DIALOGS=1` or no native portal).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathDialog {
@@ -190,6 +205,7 @@ pub enum PathDialog {
     SaveAs(String),
     RunScript(String),
     ExportCsv(String),
+    ExportQuery(String, std::sync::Arc<str>),
     LoadResult(String),
     /// Store a copy of the result file of this run (G14).
     SaveResult(u64, String),
@@ -201,13 +217,17 @@ pub enum PathDialog {
 pub enum PendingWrite {
     SaveAs(PathBuf),
     ExportCsv(PathBuf),
+    ExportQuery(PathBuf, std::sync::Arc<str>),
     SaveResult(u64, PathBuf),
 }
 
 impl PendingWrite {
     pub fn path(&self) -> &std::path::Path {
         match self {
-            Self::SaveAs(path) | Self::ExportCsv(path) | Self::SaveResult(_, path) => path,
+            Self::SaveAs(path)
+            | Self::ExportCsv(path)
+            | Self::ExportQuery(path, _)
+            | Self::SaveResult(_, path) => path,
         }
     }
 }
@@ -309,6 +329,7 @@ pub enum DialogResult {
     Open(Option<PathBuf>),
     SaveAs(Option<PathBuf>),
     ExportCsv(Option<PathBuf>),
+    ExportQuery(Option<PathBuf>, std::sync::Arc<str>),
     RunScript(Option<PathBuf>),
     LoadResult(Option<PathBuf>),
     SaveResult(u64, Option<PathBuf>),
@@ -435,6 +456,7 @@ pub struct OmolaApp {
     pub setup_edited_by_user: bool,
     pub show_setup: bool,
     pub path_dialog: Option<PathDialog>,
+    pub query_dialog: Option<QueryDialog>,
     /// Channel for async results from native file dialogs.
     pub dialog_rx: Option<std::sync::mpsc::Receiver<DialogResult>>,
     /// Recently opened/saved files (max [`MAX_RECENT_FILES`]).
@@ -623,6 +645,7 @@ impl OmolaApp {
             setup_edited_by_user: false,
             show_setup: false,
             path_dialog: None,
+            query_dialog: None,
             dialog_rx: None,
             recent_files: Vec::new(),
             runs: Vec::new(),

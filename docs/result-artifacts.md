@@ -40,3 +40,12 @@ Both commands accept MAT, MAT-backed DSRES, and CSV; they refuse to overwrite
 existing files. The targeted CLI fixture checks explicit event sides, interpolation
 on both sides, inclusive event-row extraction, constants, and invalid queries.
 Dymola's native runtime and GUI/API parity have not been measured by this fixture.
+
+In the GUI, select curves in a single plot diagram, then choose **Simulation →
+Plot → Query CSV**. The dialog lists the captured result and curves, offers stored
+samples in an inclusive range or evaluation at explicit times, and exposes
+hold/linear interpolation and event-side selection. The CSV bytes are computed
+before choosing the save location, so subsequent result/diagram changes cannot
+retarget a pending export. Mixed-run curves must be separated into diagrams.
+Ordinary **Export CSV** remains unchanged. This is Omola query behavior; native
+Dymola UI compatibility is not established.
