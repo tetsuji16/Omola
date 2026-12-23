@@ -35,6 +35,20 @@ pub struct TrajectoryResult {
     pub values: Vec<Vec<f64>>,
 }
 
+/// Which stored value to return at an exact, repeated event timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventSide {
+    Before,
+    After,
+}
+
+/// Interpolation between distinct timestamps. Hold is suitable for discrete data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interpolation {
+    Linear,
+    Hold,
+}
+
 impl TrajectoryResult {
     pub fn index_of(&self, name: &str) -> Option<usize> {
         self.variables.iter().position(|v| v.name == name)
@@ -42,6 +56,143 @@ impl TrajectoryResult {
 
     pub fn series(&self, name: &str) -> Option<&[f64]> {
         self.index_of(name).map(|i| self.values[i].as_slice())
+    }
+    /// Select variables in requested order and extract an inclusive time range.
+    /// All stored event rows are retained, without interpolation.
+    pub fn window(&self, names: &[String], start: f64, end: f64) -> Result<Self, MatError> {
+        let columns = self.checked_columns(names)?;
+        if !start.is_finite() || !end.is_finite() || start > end {
+            return err("invalid time range");
+        }
+        let first = self.time.partition_point(|&t| t < start);
+        let last = self.time.partition_point(|&t| t <= end);
+        if first == last {
+            return err("time range contains no stored samples");
+        }
+        Ok(self.query_result(
+            &columns,
+            self.time[first..last].to_vec(),
+            columns
+                .iter()
+                .map(|&i| self.values[i][first..last].to_vec())
+                .collect(),
+        ))
+    }
+
+    /// Evaluate requested variables at strictly increasing query times. Linear
+    /// interpolation uses the last sample before and first sample after a query;
+    /// it never spans the discontinuity between equal timestamps. An exact event
+    /// time uses the explicitly chosen side. Extrapolation is not supported.
+    pub fn sample_at(
+        &self,
+        names: &[String],
+        times: &[f64],
+        side: EventSide,
+        interpolation: Interpolation,
+    ) -> Result<Self, MatError> {
+        let columns = self.checked_columns(names)?;
+        if times.is_empty()
+            || times.iter().any(|t| !t.is_finite())
+            || times.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            return err("query times must be finite and strictly increasing");
+        }
+        let mut values = vec![Vec::with_capacity(times.len()); columns.len()];
+        for &t in times {
+            if t < self.time[0] || t > self.time[self.time.len() - 1] {
+                return err("query time outside stored trajectory");
+            }
+            let right = self.time.partition_point(|&x| x < t);
+            if self.time[right] == t {
+                let selected = match side {
+                    EventSide::Before => right,
+                    EventSide::After => self.time.partition_point(|&x| x <= t) - 1,
+                };
+                for (&column, output) in columns.iter().zip(&mut values) {
+                    output.push(self.values[column][selected]);
+                }
+            } else {
+                let left = right - 1;
+                let (a, b) = (self.time[left], self.time[right]);
+                let fraction = if (b - a).is_finite() {
+                    (t - a) / (b - a)
+                } else {
+                    (t * 0.5 - a * 0.5) / (b * 0.5 - a * 0.5)
+                };
+                for (&column, output) in columns.iter().zip(&mut values) {
+                    let series = &self.values[column];
+                    let x = if interpolation == Interpolation::Hold || series[left] == series[right]
+                    {
+                        series[left]
+                    } else {
+                        series[left] * (1.0 - fraction) + series[right] * fraction
+                    };
+                    if !x.is_finite() {
+                        return err("interpolation produced a non-finite value");
+                    }
+                    output.push(x);
+                }
+            }
+        }
+        Ok(self.query_result(&columns, times.to_vec(), values))
+    }
+
+    // Normalize both CSV and MAT sources to an explicit time column so the
+    // returned trajectory can also be written with the existing MAT writer.
+    fn query_result(&self, columns: &[usize], time: Vec<f64>, mut values: Vec<Vec<f64>>) -> Self {
+        let description = self
+            .index_of("time")
+            .map(|i| self.variables[i].description.clone())
+            .unwrap_or_default();
+        let mut variables = vec![ResultVariable {
+            name: "time".into(),
+            description,
+            is_parameter: false,
+        }];
+        variables.extend(columns.iter().map(|&i| self.variables[i].clone()));
+        values.insert(0, time.clone());
+        Self {
+            variables,
+            time,
+            values,
+        }
+    }
+
+    fn checked_columns(&self, names: &[String]) -> Result<Vec<usize>, MatError> {
+        if self.time.is_empty()
+            || self.time.iter().any(|t| !t.is_finite())
+            || self.time.windows(2).any(|p| p[0] > p[1])
+            || self.values.len() != self.variables.len()
+        {
+            return err("invalid trajectory time grid or column count");
+        }
+        if names.is_empty() {
+            return err("select at least one variable");
+        }
+        let mut columns = Vec::new();
+        for name in names {
+            if name == "time" || name.is_empty() {
+                return err("time is returned separately; select nonempty data variable names");
+            }
+            let mut matches = self
+                .variables
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.name == *name);
+            let (i, _) = matches
+                .next()
+                .ok_or_else(|| MatError(format!("unknown variable `{name}`")))?;
+            if matches.next().is_some() || columns.contains(&i) {
+                return err(format!("ambiguous or repeated variable `{name}`"));
+            }
+            if self.values[i].len() != self.time.len()
+                || self.values[i].iter().any(|x| !x.is_finite())
+            {
+                return err(format!("invalid values for variable `{name}`"));
+            }
+            columns.push(i);
+        }
+        Ok(columns)
     }
 }
 

@@ -19,3 +19,24 @@ MAT inspection uses OpenModelica. Omola's own reader, `omola_core::mat` (used by
 - negative `dataInfo` indices, which mark sign-inverted aliases, in either data set.
 
 This is tested with files generated from the format description only (`crates/omola-core/src/mat.rs` tests); no file written by Dymola has been measured, and none is committed. The version 1.0 layout and the interpolation/extrapolation columns of `dataInfo` are not used. Native Dymola file compatibility has not been measured.
+
+### Time extraction and interpolation (D11)
+
+`omola results query FILE --variables k,v --output subset.csv --range 1,2`
+selects variables in the requested order and retains **all** stored rows within the
+inclusive interval. No new samples are invented. Empty selections are rejected.
+
+`omola results query FILE --variables v --output values.csv --at 0,0.5,1 --event-side after`
+linearly interpolates between distinct time groups. At an exact repeated timestamp,
+`before` returns its first stored row and `after` its last stored row. Off-event
+interpolation uses the last row at the left time and first at the right time,
+never interpolating across a jump. Finite, strictly increasing query times are
+required, and extrapolation is rejected. With `--interpolation hold`, an off-event query returns the last stored value before the query, suitable for discrete signals; exact-event side still applies. The command does not infer continuity from the file or reinterpret solver-specific metadata. Select discrete and continuous signals separately when different methods are needed. These are Omola semantics, not measured
+Dymola readTrajectory compatibility or solver-specific interpolation rules. The
+native Rust API is `TrajectoryResult::window` / `sample_at`; it retains selected
+variable descriptions and parameter flags, and includes an explicit time column compatible with the existing MAT writer. CSV output includes the time column only once and does not preserve metadata.
+
+Both commands accept MAT, MAT-backed DSRES, and CSV; they refuse to overwrite
+existing files. The targeted CLI fixture checks explicit event sides, interpolation
+on both sides, inclusive event-row extraction, constants, and invalid queries.
+Dymola's native runtime and GUI/API parity have not been measured by this fixture.
