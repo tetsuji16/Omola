@@ -128,3 +128,93 @@ fn omc_mat_export_preserves_exact_samples_and_event_multiplicity() {
     }
     fixture.cli(&["results", "inspect", "Ball.csv"]);
 }
+
+#[test]
+fn dsres_suffix_dispatches_by_mat_content_across_result_commands() {
+    use omola_core::mat::{write_trajectory, ResultVariable, TrajectoryResult};
+    let fixture = Fixture::new();
+    let data = TrajectoryResult {
+        variables: vec![
+            ResultVariable {
+                name: "time".into(),
+                description: "Time [s]".into(),
+                is_parameter: false,
+            },
+            ResultVariable {
+                name: "state".into(),
+                description: "velocity [m/s]".into(),
+                is_parameter: false,
+            },
+        ],
+        time: vec![0.0, 0.5, 0.5, 1.0],
+        values: vec![vec![0.0, 0.5, 0.5, 1.0], vec![1.25, -2.5, 2.0, 0.125]],
+    };
+    fs::write(
+        fixture.0.join("event.DSRES"),
+        write_trajectory(&data).unwrap(),
+    )
+    .unwrap();
+    let inspected = fixture.cli(&["results", "inspect", "event.DSRES"]);
+    assert!(inspected.contains("Rows: 4") && inspected.contains("state"));
+    fixture.cli(&[
+        "results",
+        "export-csv",
+        "event.DSRES",
+        "--variables",
+        "state",
+        "--output",
+        "event.csv",
+    ]);
+    let actual = read_csv_trajectory_file(&fixture.0.join("event.csv")).unwrap();
+    assert_same_samples("times", &[0.0, 0.5, 0.5, 1.0], &actual.time);
+    assert_same_samples(
+        "signed event state",
+        &[1.25, -2.5, 2.0, 0.125],
+        actual.series("state").unwrap(),
+    );
+    fixture.cli(&[
+        "results",
+        "plot",
+        "event.DSRES",
+        "--variables",
+        "state",
+        "--output",
+        "event.svg",
+    ]);
+    assert!(fs::read_to_string(fixture.0.join("event.svg"))
+        .unwrap()
+        .contains("<svg"));
+
+    fs::write(fixture.0.join("bad.dsres"), b"time,state\n0,1\n").unwrap();
+    for args in [
+        vec!["results", "inspect", "bad.dsres"],
+        vec![
+            "results",
+            "export-csv",
+            "bad.dsres",
+            "--variables",
+            "state",
+            "--output",
+            "bad.csv",
+        ],
+        vec![
+            "results",
+            "plot",
+            "bad.dsres",
+            "--variables",
+            "state",
+            "--output",
+            "bad.svg",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_omola"))
+            .current_dir(&fixture.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("invalid MAT trajectory"));
+    }
+    assert!(!fixture.0.join("bad.csv").exists());
+    assert!(!fixture.0.join("bad.svg").exists());
+}

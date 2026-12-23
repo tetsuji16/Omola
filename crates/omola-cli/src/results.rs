@@ -120,11 +120,17 @@ pub(crate) fn inspect(path: &Path) -> Result<String, BackendError> {
     match extension(path).as_deref() {
         Some("csv") => inspect_csv(path),
         Some("mat") => inspect_omc_mat(path),
-        Some("dsres") => Err(BackendError::InvalidInput(
-            "unsupported result format `.dsres`: Dymola DSRES decoding is not implemented".into(),
-        )),
+        Some("dsres") => {
+            let data = omola_core::mat::read_trajectory_file(path)
+                .map_err(|err| BackendError::InvalidInput(format!("{}: {err}", path.display())))?;
+            let variables = data.variables.iter().map(|var| var.name.as_str()).collect::<Vec<_>>();
+            Ok(format!(
+                "Format: MAT v4 Atrajectory 1.1\nFile: {}\nRows: {}\nVariables: {}\n",
+                path.display(), data.time.len(), variables.join(", ")
+            ))
+        }
         Some(other) => Err(BackendError::InvalidInput(format!(
-            "unsupported or ambiguous result format `.{other}`; supported inputs are OMC `.mat` and Omola CSV"
+            "unsupported or ambiguous result format `.{other}`; supported inputs are `.mat`, MAT-backed `.dsres`, and Omola CSV"
         ))),
         None => Err(BackendError::InvalidInput(
             "result file has no extension; format is ambiguous (expected .csv or .mat)".into(),
@@ -193,9 +199,10 @@ fn export_csv(args: &[String]) -> Result<String, BackendError> {
         return Err(usage());
     }
     let source = PathBuf::from(&args[0]);
-    if extension(&source).as_deref() != Some("mat") {
+    let is_dsres = extension(&source).as_deref() == Some("dsres");
+    if !is_dsres && extension(&source).as_deref() != Some("mat") {
         return Err(BackendError::InvalidInput(
-            "CSV export requires a `.mat` trajectory; the `.dsres` extension and CSV re-export are not supported".into(),
+            "CSV export requires a .mat or MAT-backed .dsres trajectory".into(),
         ));
     }
     if !source.is_file() {
@@ -250,6 +257,12 @@ fn export_csv(args: &[String]) -> Result<String, BackendError> {
             write_native_trajectory_rows(&mut csv, &source, &variables, &trajectory)?,
             "Native MAT decoding preserves stored sample precision",
         ),
+        Err(err) if is_dsres => {
+            return Err(BackendError::InvalidInput(format!(
+                "{}: {err}",
+                source.display()
+            )));
+        }
         Err(_) => {
             // Preserve the existing compatibility path for MAT layouts the native
             // reader cannot decode, including any additional layouts OMC accepts.
@@ -633,11 +646,11 @@ pub(crate) fn plot_to_svg(
         )));
     }
     let read = match extension(source).as_deref() {
-        Some("mat") => omola_core::mat::read_trajectory_file,
+        Some("mat" | "dsres") => omola_core::mat::read_trajectory_file,
         Some("csv") => omola_core::mat::read_csv_trajectory_file,
         _ => {
             let message = format!(
-                "cannot plot {}: supported results are .mat (OpenModelica or Dymola dsres) and .csv",
+                "cannot plot {}: supported results are .mat, MAT-backed .dsres, and .csv",
                 source.display()
             );
             return Err(BackendError::InvalidInput(message));

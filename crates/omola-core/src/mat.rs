@@ -12,8 +12,7 @@
 //! `binNormal` as well as `binTrans`, `time` in column 1 of both data sets, and
 //! negative `dataInfo` indices for sign-inverted aliases. This is tested with files
 //! generated from the format description only; no file written by Dymola itself has
-//! been measured. The older version 1.0 layout (no `description`/`dataInfo`) and the
-//! `.dsres` extension are not read.
+//! been measured. The older version 1.0 layout (no `description`/`dataInfo`) is not read.
 
 use std::{fmt, fs, path::Path};
 
