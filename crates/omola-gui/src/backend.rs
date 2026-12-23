@@ -1130,7 +1130,7 @@ fn write_source(run_dir: &Path, class: &str, text: &str) -> Result<PathBuf, Stri
 ///
 /// The Simulation Setup can ask OMC for a text result (`Result file format: Text`),
 /// which arrives as `<class>_res.csv`; both shapes end up in the same `TrajectoryResult`.
-fn read_result_file(path: &Path) -> Result<mat::TrajectoryResult, mat::MatError> {
+pub(crate) fn read_result_file(path: &Path) -> Result<mat::TrajectoryResult, mat::MatError> {
     if path
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("csv"))

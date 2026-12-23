@@ -149,7 +149,7 @@ impl OmolaApp {
         self.worker.submit(Job::LoadResult { path });
     }
 
-    /// Ask for a result file (`*.mat`) and load it (G14).
+    /// Ask for a result file (MAT, MAT-backed DSRES or CSV) and load it (G14).
     pub fn request_load_result_dialog(&mut self) {
         if self.dialog_in_flight() {
             return;
@@ -162,7 +162,7 @@ impl OmolaApp {
         self.dialog_rx = Some(rx);
         std::thread::spawn(move || {
             let result = rfd::FileDialog::new()
-                .add_filter("Simulation result", &["mat"])
+                .add_filter("Simulation result", &["mat", "dsres", "csv"])
                 .pick_file();
             let _ = tx.send(DialogResult::LoadResult(result));
         });

@@ -9,6 +9,7 @@ impl OmolaApp {
     pub fn dialogs(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.setup_dialog(&ctx);
+        self.query_dialog_window(&ctx);
         self.path_dialog_window(&ctx);
         self.rename_dialog_window(&ctx);
         self.parameter_dialog_window(&ctx);
@@ -660,6 +661,60 @@ impl OmolaApp {
         }
     }
 
+    fn query_dialog_window(&mut self, ctx: &egui::Context) {
+        let Some(mut settings) = self.query_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut submit = false;
+        let mut cancel = false;
+        egui::Window::new("Query trajectory as CSV")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(format!("Result: {}", settings.label));
+                ui.label(format!("Curves: {}", settings.names.join(", ")));
+                ui.radio_value(&mut settings.interpolate, false, "Stored samples in range");
+                ui.radio_value(
+                    &mut settings.interpolate,
+                    true,
+                    "Evaluate at specified times",
+                );
+                if settings.interpolate {
+                    ui.label("Times (seconds, strictly increasing, comma separated)");
+                    ui.text_edit_singleline(&mut settings.times);
+                    ui.checkbox(&mut settings.hold, "Hold previous value (discrete signals)");
+                    ui.checkbox(
+                        &mut settings.before,
+                        "At repeated time: first (before event); otherwise last",
+                    );
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.label("Start (s)");
+                        ui.text_edit_singleline(&mut settings.start);
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("End (s)");
+                        ui.text_edit_singleline(&mut settings.end);
+                    });
+                    ui.label("All stored event rows in the inclusive range are retained.");
+                }
+                if let Some(error) = &settings.error {
+                    ui.colored_label(egui::Color32::RED, error);
+                }
+                ui.horizontal(|ui| {
+                    submit = ui.button("Save CSV…").clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        if submit && open {
+            self.submit_query_csv(settings);
+        } else if open && !cancel {
+            self.query_dialog = Some(settings);
+        }
+    }
+
     fn path_dialog_window(&mut self, ctx: &egui::Context) {
         let Some(dialog) = self.path_dialog.clone() else {
             return;
@@ -672,10 +727,15 @@ impl OmolaApp {
                 "Path to an OpenModelica script (.mos)",
                 t.clone(),
             ),
-            PathDialog::ExportCsv(t) => ("Export plot as CSV", "Path to a .csv file", t.clone()),
-            PathDialog::LoadResult(t) => {
-                ("Load Result", "Path to a result file (_res.mat)", t.clone())
+            PathDialog::ExportQuery(t, _) => {
+                ("Export trajectory query", "Path to a .csv file", t.clone())
             }
+            PathDialog::ExportCsv(t) => ("Export plot as CSV", "Path to a .csv file", t.clone()),
+            PathDialog::LoadResult(t) => (
+                "Load Result",
+                "Path to a result file (.mat, .dsres, .csv)",
+                t.clone(),
+            ),
             PathDialog::SaveResult(_, t) => {
                 ("Save result as", "Path to a result file (.mat)", t.clone())
             }
@@ -701,6 +761,7 @@ impl OmolaApp {
                 PathDialog::Open(_) => DialogResult::Open(path),
                 PathDialog::SaveAs(_) => DialogResult::SaveAs(path),
                 PathDialog::RunScript(_) => DialogResult::RunScript(path),
+                PathDialog::ExportQuery(_, csv) => DialogResult::ExportQuery(path, csv),
                 PathDialog::ExportCsv(_) => DialogResult::ExportCsv(path),
                 PathDialog::LoadResult(_) => DialogResult::LoadResult(path),
                 PathDialog::SaveResult(run_id, _) => DialogResult::SaveResult(run_id, path),
@@ -717,6 +778,7 @@ impl OmolaApp {
                 PathDialog::Open(_) => PathDialog::Open(text),
                 PathDialog::SaveAs(_) => PathDialog::SaveAs(text),
                 PathDialog::RunScript(_) => PathDialog::RunScript(text),
+                PathDialog::ExportQuery(_, csv) => PathDialog::ExportQuery(text, csv),
                 PathDialog::ExportCsv(_) => PathDialog::ExportCsv(text),
                 PathDialog::LoadResult(_) => PathDialog::LoadResult(text),
                 PathDialog::SaveResult(run_id, _) => PathDialog::SaveResult(run_id, text),

@@ -342,6 +342,29 @@ impl OmolaApp {
         match write {
             PendingWrite::SaveAs(path) => self.save_as(path),
             PendingWrite::ExportCsv(path) => self.export_csv(&path),
+            PendingWrite::ExportQuery(path, csv) => {
+                if !path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("csv"))
+                {
+                    self.error(
+                        LogTab::Simulation,
+                        "Query CSV output must use the .csv extension.".into(),
+                    );
+                } else {
+                    match std::fs::write(&path, csv.as_bytes()) {
+                        Ok(()) => self.info(
+                            LogTab::Simulation,
+                            format!("Wrote trajectory query to {}", path.display()),
+                        ),
+                        Err(error) => self.error(
+                            LogTab::Simulation,
+                            format!("Could not write {}: {error}", path.display()),
+                        ),
+                    }
+                }
+            }
+
             PendingWrite::SaveResult(run_id, path) => self.save_result_as(run_id, &path),
         }
     }
