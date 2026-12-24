@@ -508,29 +508,116 @@ fn a_plain_run_does_not_autoplot_next_to_other_curves() {
 }
 
 #[test]
-fn the_csv_carries_the_curves_of_the_newest_result_only() {
+fn plot_csv_keeps_every_mixed_run_sample_in_curve_order() {
     let mut app = app();
-    app.add_run(outcome("BouncingBall"));
-    app.new_diagram();
+    let mut a = outcome("A");
+    a.result.time = vec![0.0, 0.5, 0.5];
+    a.result.values = vec![vec![0.0, 0.5, 0.5], vec![9.81; 3], vec![1.0, 0.5, 0.8]];
+    app.add_run(a);
+    app.add_run(outcome("B"));
+    let label = "Run, \"same\"\nlabel";
+    let parameter = "g, \"parameter\"\nname";
+    app.runs[0].label = label.into();
+    app.runs[1].label = label.into();
+    app.runs[0].outcome.result.variables[1].name = parameter.into();
+    app.active_signals_mut().clear();
+    app.active_signals_mut().extend([
+        PlotSignal {
+            run_id: 1,
+            variable: "height".into(),
+        },
+        PlotSignal {
+            run_id: 2,
+            variable: "height".into(),
+        },
+        PlotSignal {
+            run_id: 1,
+            variable: parameter.into(),
+        },
+    ]);
+    let dir = test_dir("mixed-plot-export");
+    let path = dir.join("comparison.csv");
+    app.export_csv(&path);
+    let actual = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        actual,
+        concat!(
+            "run_id,run_label,variable,sample_index,time,value\n",
+            "1,\"Run, \"\"same\"\"\nlabel\",height,0,0,1\n",
+            "1,\"Run, \"\"same\"\"\nlabel\",height,1,0.5,0.5\n",
+            "1,\"Run, \"\"same\"\"\nlabel\",height,2,0.5,0.8\n",
+            "2,\"Run, \"\"same\"\"\nlabel\",height,0,0,1\n",
+            "2,\"Run, \"\"same\"\"\nlabel\",height,1,1,0.5\n",
+            "1,\"Run, \"\"same\"\"\nlabel\",\"g, \"\"parameter\"\"\nname\",0,0,9.81\n",
+            "1,\"Run, \"\"same\"\"\nlabel\",\"g, \"\"parameter\"\"\nname\",1,0.5,9.81\n",
+            "1,\"Run, \"\"same\"\"\nlabel\",\"g, \"\"parameter\"\"\nname\",2,0.5,9.81\n",
+        )
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn single_run_plot_csv_keeps_trajectory_format() {
+    let mut app = app();
+    app.add_run(outcome("A"));
     app.active_signals_mut().push(PlotSignal {
         run_id: 1,
         variable: "g".into(),
     });
-    // A stale curve of an older run in the same diagram.
-    app.active_signals_mut().push(PlotSignal {
-        run_id: 0,
-        variable: "height".into(),
-    });
-    let (time, columns) = app.diagram_columns().expect("columns");
-    assert_eq!(time, vec![0.0, 1.0]);
-    assert_eq!(columns.len(), 1, "only the newest run is exported");
-    assert_eq!(columns[0].0, "g");
-    assert!(
-        app.logs
-            .iter()
-            .any(|e| e.level == crate::backend::LogLevel::Warning),
-        "mixing results warns"
+    let dir = test_dir("single-plot-export");
+    let path = dir.join("result.csv");
+    app.export_csv(&path);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "time,height,g\n0,1,9.81\n1,0.5,9.81\n"
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn mixed_plot_csv_refuses_incomplete_or_unavailable_curves_without_writing() {
+    let dir = test_dir("mixed-incomplete-export");
+    let path = dir.join("comparison.csv");
+    for fault in ["missing run", "missing variable", "empty", "short"] {
+        let mut app = app();
+        app.add_run(outcome("A"));
+        app.add_run(outcome("B"));
+        let mut second = PlotSignal {
+            run_id: 2,
+            variable: "height".into(),
+        };
+        match fault {
+            "missing run" => second.run_id = 3,
+            "missing variable" => second.variable = "absent".into(),
+            "empty" => {
+                app.runs[1].outcome.result.time.clear();
+                for values in &mut app.runs[1].outcome.result.values {
+                    values.clear();
+                }
+            }
+            "short" => {
+                app.runs[1].outcome.result.values[2].pop();
+            }
+            _ => unreachable!(),
+        }
+        app.active_signals_mut().push(second);
+        std::fs::write(&path, "keep existing file").unwrap();
+        app.export_csv(&path);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "keep existing file",
+            "{fault}"
+        );
+        assert!(
+            app.logs.iter().any(|log| log.level == LogLevel::Error
+                && log.text.contains("Could not export mixed-run plot")),
+            "{fault}"
+        );
+        std::fs::remove_file(&path).unwrap();
+        app.export_csv(&path);
+        assert!(!path.exists(), "{fault}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn experiment() -> library::Experiment {

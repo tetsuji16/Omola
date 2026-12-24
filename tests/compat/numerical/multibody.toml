@@ -1,0 +1,24 @@
+schema_version = 2
+name = "D12: MultiBody torque-free rotor analytic reference"
+modelica_spec_version = "3.6"
+
+[[fixtures]]
+id = "multibody-torque-free-rotor"
+model = "TorqueFreeRotor.mo"
+class = "TorqueFreeRotor"
+operation = "simulate"
+expected = "pass"
+feature_tags = ["numerical.multibody", "msl.mechanics.multibody", "numerical.initialization"]
+provenance = "Original Omola assembly; independent analytic circular motion"
+license = "MIT (fixture); BSD-3-Clause (Modelica Standard Library 4.1.0)"
+libraries = ["Modelica 4.1.0"]
+solver = "dassl"
+stop_time = 5.0
+
+[fixtures.comparison]
+golden_csv = "TorqueFreeRotor.csv"
+variables = ["angle", "angularSpeed", "positionX", "positionY", "positionZ", "velocityX", "velocityY"]
+units = { angle = "rad", angularSpeed = "rad/s", positionX = "m", positionY = "m", positionZ = "m", velocityX = "m/s", velocityY = "m/s" }
+time_alignment = "interpolate"
+absolute_tolerance = 1e-5
+relative_tolerance = 1e-5
