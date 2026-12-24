@@ -599,6 +599,55 @@ impl OmolaApp {
 
     /// Write the curves of the active diagram to `path` as Omola CSV.
     pub fn export_csv(&mut self, path: &std::path::Path) {
+        let signals = self.active_signals();
+        if let Some(first) = signals.first() {
+            if signals.iter().any(|s| s.run_id != first.run_id) {
+                let mixed = signals
+                    .iter()
+                    .map(|signal| {
+                        let run = self
+                            .run(signal.run_id)
+                            .ok_or_else(|| format!("Result {} is no longer open", signal.run_id))?;
+                        let values =
+                            run.outcome.result.series(&signal.variable).ok_or_else(|| {
+                                format!(
+                                    "Variable {} is missing from result {}",
+                                    signal.variable, signal.run_id
+                                )
+                            })?;
+                        Ok(crate::plot::ComparisonCurve {
+                            run_id: run.id,
+                            run_label: &run.label,
+                            variable: &signal.variable,
+                            time: &run.outcome.result.time,
+                            values,
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()
+                    .and_then(|curves| crate::plot::comparison_csv(&curves));
+                match mixed {
+                    Ok(csv) => match std::fs::write(path, csv) {
+                        Ok(()) => self.info(
+                            LogTab::Simulation,
+                            format!(
+                                "Wrote all {} selected curves (mixed-run comparison CSV) to {}",
+                                signals.len(),
+                                path.display()
+                            ),
+                        ),
+                        Err(error) => self.error(
+                            LogTab::Simulation,
+                            format!("Could not write {}: {error}", path.display()),
+                        ),
+                    },
+                    Err(error) => self.error(
+                        LogTab::Simulation,
+                        format!("Could not export mixed-run plot: {error}"),
+                    ),
+                }
+                return;
+            }
+        }
         let Some((time, columns)) = self.diagram_columns() else {
             self.info(
                 LogTab::Simulation,
@@ -629,24 +678,17 @@ impl OmolaApp {
         }
     }
 
-    /// Time axis and curves of the active diagram, limited to one result.
-    ///
-    /// A diagram can mix results; the CSV then only carries the newest one, because a
-    /// single `time` column cannot describe two different runs.
-    pub(super) fn diagram_columns(&mut self) -> Option<DiagramColumns> {
-        let signals = self.active_signals().to_vec();
-        let newest = signals.iter().map(|s| s.run_id).max()?;
-        if signals.iter().any(|s| s.run_id != newest) {
-            self.warn(
-                LogTab::Simulation,
-                "The active diagram mixes results; the CSV gets the newest one only.".into(),
-            );
+    /// Time axis and curves for a single-run diagram (ordinary trajectory CSV).
+    pub(super) fn diagram_columns(&self) -> Option<DiagramColumns> {
+        let signals = self.active_signals();
+        let run_id = signals.first()?.run_id;
+        if signals.iter().any(|s| s.run_id != run_id) {
+            return None;
         }
-        let run = self.run(newest)?;
+        let run = self.run(run_id)?;
         let time = run.outcome.result.time.clone();
         let columns: Vec<(String, Vec<f64>)> = signals
             .iter()
-            .filter(|s| s.run_id == newest)
             .filter_map(|s| {
                 let values = run.outcome.result.series(&s.variable)?;
                 Some((s.variable.clone(), values.to_vec()))
