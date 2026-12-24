@@ -1,23 +1,14 @@
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
-};
+mod support;
+use std::{fs, path::Path, process::Command};
+use support::TestDir;
 
 use omola_core::mat::{read_csv_trajectory_file, read_trajectory_file};
 
-struct Fixture(PathBuf);
+struct Fixture(TestDir);
 
 impl Fixture {
     fn new() -> Self {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "omola-mat-csv-{}-{}",
-            std::process::id(),
-            now.as_nanos()
-        ));
-        fs::create_dir(&path).unwrap();
+        let path = TestDir::new("mat-csv");
         Self(path)
     }
 
@@ -34,12 +25,6 @@ impl Fixture {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8(output.stdout).unwrap()
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 

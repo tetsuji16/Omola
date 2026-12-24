@@ -1,10 +1,11 @@
+mod support;
 use serde_json::Value;
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    time::SystemTime,
 };
+use support::TestDir;
 fn fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/compat/numerical")
@@ -23,18 +24,10 @@ fn report(path: &Path, success: bool) -> Value {
     assert_eq!(result.status.success(), success, "{result:?}");
     serde_json::from_slice(&result.stdout).unwrap()
 }
-struct Dir(PathBuf);
+struct Dir(TestDir);
 impl Dir {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "omola-multibody-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&path).unwrap();
+        let path = TestDir::new("multibody");
         for name in [
             "TorqueFreeRotor.mo",
             "TorqueFreeRotor.csv",
@@ -43,11 +36,6 @@ impl Dir {
             fs::copy(fixture_path(name), path.join(name)).unwrap();
         }
         Self(path)
-    }
-}
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
