@@ -294,6 +294,9 @@ fn load_project(path: &Path) -> Result<LoadedProject, BackendError> {
             "project name must contain only ASCII letters, digits, '-' and '_'".into(),
         ));
     }
+    // Inspect, validate, simulate and open share the same manifest contract.
+    // Reject an unusable entry class before returning JSON or discovering OMC.
+    omola_core::validate_class_name(&manifest.entry_model)?;
     validate_stop_time(manifest.simulation.stop_time)?;
     let parameters: Vec<(String, String)> = manifest
         .simulation
