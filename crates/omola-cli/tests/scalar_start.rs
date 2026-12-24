@@ -213,11 +213,12 @@ fn malformed_mat_time_and_fractional_indices_never_become_restart_arguments() {
     test(bad, "aliases the abscissa");
     let mut bad = original;
     bad[info - 29..info - 25].copy_from_slice(&10_i32.to_le_bytes());
-    for (i, slot) in bad[info..info + 48].chunks_exact_mut(4).enumerate() {
+    let (slots, _) = bad[info..info + 48].as_chunks_mut::<4>();
+    for (i, slot) in slots.iter_mut().enumerate() {
         let value = if i == 9 {
             3.5
         } else {
-            i32::from_le_bytes(slot.try_into().unwrap()) as f32
+            i32::from_le_bytes(*slot) as f32
         };
         slot.copy_from_slice(&value.to_le_bytes());
     }
