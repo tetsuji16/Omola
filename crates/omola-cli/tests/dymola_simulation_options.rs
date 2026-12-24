@@ -528,3 +528,77 @@ end D06Overrides;
         .to_string_lossy()
         .starts_with("omola-script-result-")));
 }
+
+#[test]
+#[ignore = "requires real OpenModelica 1.27.1 via PATH or OMOLA_OMC"]
+fn multidimensional_scalar_overrides_match_analytic_trajectory_and_metadata() {
+    let dir = TestDir::new("d06-multidimensional");
+    fs::write(
+        dir.join("ArrayOverrides.mo"),
+        r#"model ArrayOverrides
+  parameter Real weights[2,2] = [1,2;3,4];
+  Real x[2,2](each start=1, each fixed=true);
+  Real y;
+equation
+  der(x) = -x;
+  y = weights[1,2]*x[2,1] + weights[2,2];
+end ArrayOverrides;
+"#,
+    )
+    .unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_omola"))
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    successful_stdout(cli(&[
+        "simulate",
+        "--model",
+        "ArrayOverrides.mo",
+        "--class",
+        "ArrayOverrides",
+        "--output",
+        "direct",
+        "--parameters",
+        "weights[1,2]=7.5,weights[2,2]=4",
+        "--initial",
+        "x[2,1]=3",
+        "--stop-time",
+        "0.5",
+        "--tolerance",
+        "1e-7",
+    ]));
+    let check = |name: &str| {
+        let path = dir.join(name);
+        let trace = omola_core::mat::read_trajectory_file(&path).unwrap();
+        assert_eq!(trace.series("weights[1,2]").unwrap()[0], 7.5);
+        assert_eq!(trace.series("weights[2,2]").unwrap()[0], 4.0);
+        assert_eq!(trace.series("x[2,1]").unwrap()[0], 3.0);
+        for (t, y) in trace.time.iter().zip(trace.series("y").unwrap()) {
+            assert!((y - (22.5 * (-t).exp() + 4.0)).abs() < 2e-4, "{t}: {y}");
+        }
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.with_extension("json")).unwrap()).unwrap();
+        let observations = metadata["override_observations"].as_array().unwrap();
+        for row in observations {
+            let var = row["name"].as_str().unwrap();
+            assert_eq!(row["source"], "mat_first_stored_sample");
+            assert_eq!(
+                row["observed_value"].as_f64(),
+                Some(trace.series(var).unwrap()[0])
+            );
+        }
+    };
+    check("direct_res.mat");
+    fs::write(dir.join("run.mos"),r#"openModel("ArrayOverrides.mo"); simulateModel("ArrayOverrides(weights[1,2]=7.5)", initialNames={"x[2,1]"}, initialValues={3}, stopTime=0.5, tolerance=1e-7, resultFile="script");"#).unwrap();
+    successful_stdout(cli(&["run-script", "run.mos"]));
+    check("script.mat");
+    let before = fs::read(dir.join("script.mat")).unwrap();
+    let meta = fs::read(dir.join("script.json")).unwrap();
+    fs::write(dir.join("run.mos"),r#"openModel("ArrayOverrides.mo"); simulateModel("ArrayOverrides(weights[3,2]=7.5)", resultFile="script");"#).unwrap();
+    assert!(!cli(&["run-script", "run.mos"]).status.success());
+    assert_eq!(fs::read(dir.join("script.mat")).unwrap(), before);
+    assert_eq!(fs::read(dir.join("script.json")).unwrap(), meta);
+}
