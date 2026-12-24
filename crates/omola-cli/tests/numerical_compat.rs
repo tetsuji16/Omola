@@ -142,3 +142,47 @@ fn initialization_failure_reports_the_guard_without_publishing_a_partial_run() {
         assert!((v - (3.0 - 2.0 * t)).abs() < 1e-8);
     }
 }
+
+/// Runs in the existing real OpenModelica numerical_compat CI target.
+#[test]
+#[ignore = "requires real OpenModelica 1.27.x"]
+fn linearization_operating_point_matches_analytic_decay_at_requested_time() {
+    let dir = TestDir::new("linear-point-analytic");
+    let model =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/compat/fixtures/FirstOrder.mo");
+    for (name, time) in [("initial", 0.0_f64), ("later", 0.5_f64)] {
+        let output = Command::new(env!("CARGO_BIN_EXE_omola"))
+            .current_dir(&dir)
+            .args(["linearize", "--model"])
+            .arg(&model)
+            .args(["--class", "FirstOrder", "--time"])
+            .arg(time.to_string())
+            .args(["--output", name])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let value = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("x0 (n=1) = ["))
+            .and_then(|line| line.strip_suffix(']'))
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or_else(|| panic!("{stdout}"));
+        assert!(
+            (value - (-time).exp()).abs() < 2e-5,
+            "{time}: {value}; {stdout}"
+        );
+        assert!(stdout.contains("u0 (m=0) = []"), "{stdout}");
+        assert!(stdout.contains("States (n=1): x"), "{stdout}");
+        let generated = fs::read_to_string(dir.join(name).join("linearized_model.mo")).unwrap();
+        // Independently inspect the compiler's emitted literal instead of
+        // using Omola's operating-vector parser as its own oracle.
+        let emitted = generated
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("parameter Real x0[n] = {"))
+            .and_then(|line| line.strip_suffix("};"))
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or_else(|| panic!("{generated}"));
+        assert_eq!(value.to_bits(), emitted.to_bits());
+    }
+}
