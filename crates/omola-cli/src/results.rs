@@ -166,6 +166,9 @@ pub fn run(args: &[String]) -> Result<String, BackendError> {
     match command {
         "inspect" if args.len() == 2 => inspect(Path::new(&args[1])),
         "export-csv" => export_csv(&args[1..]),
+        "scalar-start" if args.len() == 4 && args[2] == "--variables" => {
+            scalar_start(Path::new(&args[1]), &args[3])
+        }
         "query" => query(&args[1..]),
         "plot" => plot(&args[1..]),
         _ => Err(usage()),
@@ -414,6 +417,54 @@ fn write_native_trajectory_rows(
         write_csv_record(csv, &row);
     }
     Ok(rows)
+}
+
+/// Export explicitly selected observed scalars, not an integrator checkpoint.
+fn scalar_start(source: &Path, names: &str) -> Result<String, BackendError> {
+    use omola_core::mat::{self, EventSide, Interpolation};
+    let names: Vec<String> = names.split(',').map(str::to_owned).collect();
+    let data = match extension(source).as_deref() {
+        Some("mat" | "dsres") => mat::read_scalar_start_file(source, &names),
+        Some("csv") => mat::read_csv_trajectory_file(source),
+        _ => return Err(usage()),
+    }
+    .map_err(|error| BackendError::InvalidInput(error.to_string()))?;
+    let time = *data
+        .time
+        .last()
+        .ok_or_else(|| BackendError::InvalidInput("no final sample".into()))?;
+    // Reject an ambiguous terminal event instead of silently guessing which
+    // side constitutes the requested restart. Identical selected values are OK.
+    let after = data
+        .sample_at(&names, &[time], EventSide::After, Interpolation::Hold)
+        .map_err(|error| BackendError::InvalidInput(error.to_string()))?;
+    let first = data.time.partition_point(|&t| t < time);
+    let mut initial = Vec::new();
+    for name in &names {
+        let index = after.index_of(name).expect("validated by sample_at");
+        if after.variables[index].is_parameter {
+            return Err(BackendError::InvalidInput(format!(
+                "parameter `{name}` is not a state start value"
+            )));
+        }
+        let value = after.values[index][0];
+        if data.series(name).expect("validated by sample_at")[first..]
+            .iter()
+            .any(|v| v.to_bits() != value.to_bits())
+        {
+            return Err(BackendError::InvalidInput(format!(
+                "ambiguous final event for `{name}`: terminal samples differ"
+            )));
+        }
+        initial.push((name.clone(), value.to_string()));
+    }
+    omola_core::validate_numeric_overrides(&initial, "start value")?;
+    let overrides = initial
+        .iter()
+        .map(|(n, v)| format!("{n}={v}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok(serde_json::json!({"kind":"explicit-scalar-starts","start_time":time.to_string(),"initial":overrides}).to_string())
 }
 
 /// Query native trajectories without the lossy OMC textual fallback.
@@ -860,7 +911,7 @@ fn now_unix_ms() -> u128 {
 
 fn usage() -> BackendError {
     BackendError::InvalidInput(
-        "usage: results query FILE --variables x,y --output FILE.csv --range START,END | results query FILE --variables x,y --output FILE.csv --at T,T --event-side before|after [--interpolation linear|hold] | results inspect FILE.csv|FILE.mat | results export-csv FILE.mat --variables x,y --output FILE.csv | results plot FILE.mat|FILE.csv --variables x,y --output FILE.svg [--width PX] [--height PX]".into(),
+        "usage: results scalar-start FILE --variables x,y | results query FILE --variables x,y --output FILE.csv --range START,END | results query FILE --variables x,y --output FILE.csv --at T,T --event-side before|after [--interpolation linear|hold] | results inspect FILE.csv|FILE.mat | results export-csv FILE.mat --variables x,y --output FILE.csv | results plot FILE.mat|FILE.csv --variables x,y --output FILE.svg [--width PX] [--height PX]".into(),
     )
 }
 
