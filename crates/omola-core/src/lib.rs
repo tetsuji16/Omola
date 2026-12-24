@@ -2554,15 +2554,19 @@ mod tests {
 
     #[test]
     fn qualified_build_artifact_keeps_dotted_name_and_legacy_parser() {
-        let temp = TempDir::new("qualified build marker").unwrap();
+        let temp = TempDir::new("qualified-build-marker").unwrap();
+        // The allocator kind is a safe identifier; the actual build path still
+        // exercises spaces independently of that reservation contract.
+        let directory = temp.path.join("qualified build marker");
+        fs::create_dir(&directory).unwrap();
         let name = "Demo.Model";
-        let exe = temp.path.join(if cfg!(windows) {
+        let exe = directory.join(if cfg!(windows) {
             "Demo.Model.exe"
         } else {
             "Demo.Model"
         });
         fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
-        fs::write(temp.path.join("Demo.Model_init.xml"), b"<fmiModelDescription modelName=\"Demo.Model\"><ModelVariables/></fmiModelDescription>").unwrap();
+        fs::write(directory.join("Demo.Model_init.xml"), b"<fmiModelDescription modelName=\"Demo.Model\"><ModelVariables/></fmiModelDescription>").unwrap();
         let result = || CommandResult {
             omc_version: "fake".into(),
             output:
@@ -2572,7 +2576,7 @@ mod tests {
         };
         let expected = exe.canonicalize().unwrap();
         assert_eq!(
-            parse_translation_for_class(result(), &temp.path, name)
+            parse_translation_for_class(result(), &directory, name)
                 .unwrap()
                 .executable
                 .canonicalize()
@@ -2580,7 +2584,7 @@ mod tests {
             expected
         );
         assert_eq!(
-            parse_translation(result(), &temp.path)
+            parse_translation(result(), &directory)
                 .unwrap()
                 .executable
                 .canonicalize()
@@ -2686,6 +2690,12 @@ mod tests {
         );
         assert_eq!(
             create_unique_directory(root.path(), "../outside")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            create_unique_directory(root.path(), "qualified build marker")
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::InvalidInput
