@@ -1027,38 +1027,29 @@ fn translate(omc: &Omc, run_dir: &Path, class: &str, context: &ClassContext, sen
     }
     let cancelled = std::cell::Cell::new(false);
     let result = with_user_files(run_dir, class, context, |file| {
-        let script =
-            library::translate_script_with_user_files(class, &context.libraries, file, &build_dir)
-                .map_err(|e| e.to_string())?;
-        omc.run_query_script(&script)
-            .map(|out| out.output)
-            .map_err(|e| {
-                cancelled.set(matches!(e, omola_core::BackendError::Cancelled));
-                e.to_string()
-            })
+        omc.run_translation_build(&build_dir, class, |build| {
+            library::translate_script_with_user_files(class, &context.libraries, file, build)
+        })
+        .map_err(|e| {
+            cancelled.set(matches!(e, omola_core::BackendError::Cancelled));
+            e.to_string()
+        })
     });
     match result {
-        Ok(output) => {
-            let sections = library::parse_sections(&output);
-            let build = sections.get("build").map(|s| s.trim()).unwrap_or("");
-            let errors = sections.get("errors").map(|s| s.trim()).unwrap_or("");
-            if build.is_empty() {
-                log(
-                    LogLevel::Error,
-                    if errors.is_empty() {
-                        format!("Translation of {class} failed.")
-                    } else {
-                        format!("Translation of {class} failed.\n{errors}")
-                    },
-                );
-            } else {
-                let mut text = format!("Translation of {class} finished ({build}).");
-                if !errors.is_empty() {
+        Ok(built) => {
+            let mut text = format!(
+                "Translation of {class} finished.\nExecutable: {}\nInit file: {}",
+                built.executable.display(),
+                built.init_file.display()
+            );
+            if let Some((_, diagnostics)) = built.output.split_once("OMOLA_TRANSLATE_ERRORS\n") {
+                let diagnostics = diagnostics.trim();
+                if !diagnostics.is_empty() {
                     text.push('\n');
-                    text.push_str(errors);
+                    text.push_str(diagnostics);
                 }
-                log(LogLevel::Info, text);
             }
+            log(LogLevel::Info, text);
         }
         Err(_) if cancelled.get() => log(LogLevel::Warning, "Translation stopped.".into()),
         Err(message) => log(LogLevel::Error, message),

@@ -276,10 +276,15 @@ pub(crate) fn simulate(args: &[String]) -> Result<String, BackendError> {
 /// the translation or the C compilation failed, which is reported as an error.
 pub(crate) fn translate(args: &[String]) -> Result<String, BackendError> {
     let mut values = std::collections::HashMap::new();
+    let mut dependencies = Vec::new();
+    let mut libraries = Vec::new();
     let mut index = 0;
     while index < args.len() {
         let key = &args[index];
-        if !matches!(key.as_str(), "--model" | "--class" | "--output") {
+        if !matches!(
+            key.as_str(),
+            "--model" | "--class" | "--output" | "--dependency" | "--library"
+        ) {
             return Err(BackendError::InvalidInput(format!(
                 "unknown or unsupported option: {key}"
             )));
@@ -288,10 +293,26 @@ pub(crate) fn translate(args: &[String]) -> Result<String, BackendError> {
             .get(index + 1)
             .filter(|value| !value.starts_with("--"))
             .ok_or_else(|| BackendError::InvalidInput(format!("missing value for {key}")))?;
-        if values.insert(key.clone(), value.clone()).is_some() {
-            return Err(BackendError::InvalidInput(format!(
-                "option repeated: {key}"
-            )));
+        match key.as_str() {
+            "--dependency" => dependencies.push(PathBuf::from(value)),
+            "--library" => {
+                let (name, version) = value.split_once('=').ok_or_else(|| {
+                    BackendError::InvalidInput("--library requires NAME=VERSION".into())
+                })?;
+                if libraries.iter().any(|(seen, _)| seen == name) {
+                    return Err(BackendError::InvalidInput(format!(
+                        "library repeated: {name}"
+                    )));
+                }
+                libraries.push((name.to_owned(), version.to_owned()));
+            }
+            _ => {
+                if values.insert(key.clone(), value.clone()).is_some() {
+                    return Err(BackendError::InvalidInput(format!(
+                        "option repeated: {key}"
+                    )));
+                }
+            }
         }
         index += 2;
     }
@@ -309,18 +330,30 @@ pub(crate) fn translate(args: &[String]) -> Result<String, BackendError> {
             model.display()
         )));
     }
+    omola_core::validate_class_name(&class)?;
+    omola_core::validate_library_pins(&libraries)?;
+    for dependency in &dependencies {
+        if !dependency.is_file() {
+            return Err(BackendError::InvalidInput(format!(
+                "dependency file is not readable: {}",
+                dependency.display()
+            )));
+        }
+    }
+    dependencies.push(model);
     let directory = match values.get("--output") {
         Some(path) => std::path::absolute(PathBuf::from(path))?,
         None => std::env::current_dir()?.join(omola_core::unique_name("build")),
     };
     std::fs::create_dir_all(&directory)?;
-    let built = Omc::discover()?.translate(&model, &class, &directory)?;
+    let built =
+        Omc::discover()?.translate_with_sources(&dependencies, &libraries, &class, &directory)?;
     Ok(format!(
         "{}\nTranslation: succeeded\nExecutable: {}\nInit file: {}\nDirectory: {}\n",
         built.omc_version,
         built.executable.display(),
         built.init_file.display(),
-        directory.display()
+        built.executable.parent().unwrap_or(&directory).display()
     ))
 }
 
@@ -647,7 +680,7 @@ fn required_with_values(
 }
 
 fn usage() {
-    eprintln!("Omola 0.1 — OpenModelica-backed Modelica workflow\n\nUsage:\n  omola doctor\n  omola check --model FILE.mo --class Modelica.Class\n  omola simulate --model FILE.mo --class Modelica.Class [--stop-time SECONDS] [--start-time SECONDS] [--number-of-intervals N | --output-interval SECONDS] [--tolerance T] [--method ALGORITHM] [--parameters name=value,name=value] [--initial name=value,name=value] [--result-format mat|csv [--variable-filter REGEX]] [--result-file NAME] [--output PREFIX]\n  omola translate --model FILE.mo --class Modelica.Class [--output DIR]\n  omola sweep --model FILE.mo --class Modelica.Class --parameter NAME=1,2,3|NAME=from:to:points [--parameter ...] --output DIR [--max-runs N] [simulate options]\n  omola linearize --model FILE.mo --class Modelica.Class [--time SECONDS] [--output DIR]\n  omola project inspect MANIFEST.toml --format json\n  omola project validate MANIFEST.toml\n  omola project simulate MANIFEST.toml [--output PREFIX]\n  omola project open MANIFEST.toml [--omedit PATH]\n  omola gui status [--format json|markdown]\n  omola omedit evidence verify --evidence FILE.json --manifest FILE.toml [--require-verified]\n  omola licenses check [--output REPORT.md]\n  omola results scalar-start FILE --variables x,y\n  omola results inspect FILE.csv|FILE.mat\n  omola results export-csv FILE.mat --variables x,y --output FILE.csv\n  omola results query FILE --variables x,y --output FILE.csv --range START,END\n  omola results query FILE --variables x,y --output FILE.csv --at T,T --event-side before|after [--interpolation linear|hold]\n  omola results plot FILE.mat|FILE.csv --variables x,y --output FILE.svg [--width PX] [--height PX]\n  omola compat run --manifest FILE.toml --format json|markdown\n  omola compat modelica-compliance [--library DIR] [--category Connections.Declarations] [--format json|markdown] [--output-dir DIR]\n  omola compat msl-examples [--filter REGEX] [--format json|markdown] [--timeout SECONDS] [--jobs N] [--limit N] [--budget-minutes N] [--output-dir DIR]\n  omola release verify --scorecard FILE.json --manifest FILE.toml --gates FILE.toml\n  omola run-script FILE.mos [--work-dir DIR]   (Dymola script subset; see docs/dymola-scripting-bridge.md)\n  omola bridge inventory [--format json|markdown]\n  omola bridge call --function Dymola.function [--model FILE.mo --class Modelica.Class --stop-time SECONDS]\n  omola mcp                                (Model Context Protocol server on stdin/stdout)\n\nRequires OpenModelica `omc` on PATH or OMOLA_OMC set to its executable path.");
+    eprintln!("Omola 0.1 — OpenModelica-backed Modelica workflow\n\nUsage:\n  omola doctor\n  omola check --model FILE.mo --class Modelica.Class\n  omola simulate --model FILE.mo --class Modelica.Class [--stop-time SECONDS] [--start-time SECONDS] [--number-of-intervals N | --output-interval SECONDS] [--tolerance T] [--method ALGORITHM] [--parameters name=value,name=value] [--initial name=value,name=value] [--result-format mat|csv [--variable-filter REGEX]] [--result-file NAME] [--output PREFIX]\n  omola translate --model FILE.mo --class Modelica.Class [--dependency FILE.mo ...] [--library NAME=VERSION ...] [--output DIR]\n  omola sweep --model FILE.mo --class Modelica.Class --parameter NAME=1,2,3|NAME=from:to:points [--parameter ...] --output DIR [--max-runs N] [simulate options]\n  omola linearize --model FILE.mo --class Modelica.Class [--time SECONDS] [--output DIR]\n  omola project inspect MANIFEST.toml --format json\n  omola project validate MANIFEST.toml\n  omola project simulate MANIFEST.toml [--output PREFIX]\n  omola project open MANIFEST.toml [--omedit PATH]\n  omola gui status [--format json|markdown]\n  omola omedit evidence verify --evidence FILE.json --manifest FILE.toml [--require-verified]\n  omola licenses check [--output REPORT.md]\n  omola results scalar-start FILE --variables x,y\n  omola results inspect FILE.csv|FILE.mat\n  omola results export-csv FILE.mat --variables x,y --output FILE.csv\n  omola results query FILE --variables x,y --output FILE.csv --range START,END\n  omola results query FILE --variables x,y --output FILE.csv --at T,T --event-side before|after [--interpolation linear|hold]\n  omola results plot FILE.mat|FILE.csv --variables x,y --output FILE.svg [--width PX] [--height PX]\n  omola compat run --manifest FILE.toml --format json|markdown\n  omola compat modelica-compliance [--library DIR] [--category Connections.Declarations] [--format json|markdown] [--output-dir DIR]\n  omola compat msl-examples [--filter REGEX] [--format json|markdown] [--timeout SECONDS] [--jobs N] [--limit N] [--budget-minutes N] [--output-dir DIR]\n  omola release verify --scorecard FILE.json --manifest FILE.toml --gates FILE.toml\n  omola run-script FILE.mos [--work-dir DIR]   (Dymola script subset; see docs/dymola-scripting-bridge.md)\n  omola bridge inventory [--format json|markdown]\n  omola bridge call --function Dymola.function [--model FILE.mo --class Modelica.Class --stop-time SECONDS]\n  omola mcp                                (Model Context Protocol server on stdin/stdout)\n\nRequires OpenModelica `omc` on PATH or OMOLA_OMC set to its executable path.");
 }
 
 fn parse_parameter_overrides(
