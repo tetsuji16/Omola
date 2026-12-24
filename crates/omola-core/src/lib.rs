@@ -3,6 +3,7 @@
 
 pub mod linear;
 pub mod mat;
+mod overrides;
 pub mod plot;
 pub mod session;
 pub mod sweep;
@@ -494,7 +495,7 @@ impl Omc {
         let overrides = parameters
             .iter()
             .chain(initial.iter())
-            .map(|(name, value)| format!("{name}={value}"))
+            .map(|(name, value)| format!("{name}={}", overrides::runtime_value(value)))
             .collect::<Vec<_>>();
         let simflags = if overrides.is_empty() {
             String::new()
@@ -504,6 +505,15 @@ impl Omc {
         script.push_str(&user_sources_script(&sources));
         script.push_str(&simulate_call(class, &output_prefix, &config, &simflags)?);
         let (mut result, workspace, _cleanup) = self.run_script_in_temp(&script)?;
+        // A simulation can complete after OMC ignores an override. Verify the
+        // generated inventory before publishing the result.
+        if !parameters.is_empty() || !initial.is_empty() {
+            overrides::verify(
+                &workspace.join(format!("{output_prefix}_init.xml")),
+                parameters.iter().chain(initial),
+                &result,
+            )?;
+        }
         let generated = match find_result_file(&result.output) {
             Some(path) if path.is_absolute() => path,
             Some(path) => workspace.join(path),
@@ -1362,7 +1372,7 @@ pub fn validate_numeric_overrides(
 ) -> Result<(), BackendError> {
     let mut seen = std::collections::HashSet::new();
     for (name, value) in overrides {
-        validate_class(name).map_err(|_| {
+        overrides::validate_name(name).map_err(|_| {
             BackendError::InvalidInput(format!("invalid Modelica {kind} name: {name}"))
         })?;
         let number = value.parse::<f64>().map_err(|_| {

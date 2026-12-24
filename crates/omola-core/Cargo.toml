@@ -8,6 +8,9 @@ license.workspace = true
 name = "omola_core"
 path = "src/lib.rs"
 
+[dependencies]
+quick-xml = "0.38"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

@@ -1157,23 +1157,23 @@ fn simulate(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let prefix = session.cwd.join(&request.result_file);
+    // Stage the replacement in a sibling directory, so a compilation,
+    // simulation or override-validation failure cannot erase the last result.
+    struct Stage(PathBuf);
+    impl Drop for Stage {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let stage = session.cwd.join(omola_core::unique_name("script-result"));
+    if let Err(error) = std::fs::create_dir(&stage) {
+        return Outcome::Done(false, vec![format!("could not stage result: {error}")]);
+    }
+    let stage = Stage(stage);
+    let prefix = stage.0.join(&request.result_file);
     let result_path = session.cwd.join(format!("{}.mat", request.result_file));
     let sidecar = result_path.with_extension("json");
     let mut messages = Vec::new();
-    // Dymola overwrites its result file on every run; Omola's simulate refuses to, so the
-    // script removes the previous result and its run sidecar first.
-    for stale in [&result_path, &sidecar] {
-        if stale.is_file() {
-            if let Err(error) = std::fs::remove_file(stale) {
-                return Outcome::Done(
-                    false,
-                    vec![format!("could not replace {}: {error}", stale.display())],
-                );
-            }
-            messages.push(format!("replaced {}", stale.display()));
-        }
-    }
     let libraries = session.libraries(&request.class);
     let result = omc().and_then(|omc| {
         omc.simulate_class_with_sources(
@@ -1196,7 +1196,30 @@ fn simulate(
         )
     });
     match result {
-        Ok(command) => {
+        Ok(mut command) => {
+            let Some(staged_result) = command.result_file.as_ref() else {
+                return Outcome::Done(false, vec!["simulation produced no result file".into()]);
+            };
+            // Rename on the same filesystem only after the new file is ready.
+            if let Err(error) = std::fs::rename(staged_result, &result_path) {
+                return Outcome::Done(
+                    false,
+                    vec![format!(
+                        "could not publish {}: {error}",
+                        result_path.display()
+                    )],
+                );
+            }
+            command.result_file = Some(result_path.clone());
+            // Invalidate the old result's metadata only after replacement.
+            if sidecar.is_file() {
+                if let Err(error) = std::fs::remove_file(&sidecar) {
+                    messages.push(format!(
+                        "could not replace old metadata {}: {error}",
+                        sidecar.display()
+                    ));
+                }
+            }
             let model = session
                 .opened
                 .last()
