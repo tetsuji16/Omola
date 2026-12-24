@@ -14,6 +14,7 @@ fn edit_model_adds_component_with_real_omc() {
     let root = std::env::temp_dir().join(format!("omola-gui-edit-{}", std::process::id()));
     let worker = Worker::spawn(root.join("work"), || {});
     worker.submit(Job::EditModel {
+        request_id: crate::backend::RequestId(1),
         doc_text: "model A Real x; equation der(x)=-x; end A;".into(),
         file_name: "A.mo".into(),
         class: "A".into(),
@@ -48,6 +49,7 @@ fn edit_model_adds_connection_with_real_omc() {
     let root = std::env::temp_dir().join(format!("omola-gui-connect-{}", std::process::id()));
     let worker = Worker::spawn(root.join("work"), || {});
     worker.submit(Job::EditModel {
+        request_id: crate::backend::RequestId(2),
             doc_text: "model A Modelica.Blocks.Sources.Sine sine; Modelica.Blocks.Continuous.FirstOrder firstOrder; end A;".into(),
             file_name: "A.mo".into(), class: "A".into(),
             ops: vec![EditOp::AddConnection { from: "sine.y".into(), to: "firstOrder.u".into(), points: vec![[0.0, 0.0], [10.0, 0.0]] }],
@@ -106,6 +108,7 @@ fn load_parameter_rows_and_current_modifier_with_real_omc() {
     assert_eq!(t.current_value.as_deref(), Some("2"));
     assert_eq!(t.unit, "s");
     worker.submit(Job::EditModel {
+        request_id: crate::backend::RequestId(3),
         doc_text: "model A Modelica.Blocks.Continuous.FirstOrder firstOrder; end A;".into(),
         file_name: "A.mo".into(),
         class: "A".into(),

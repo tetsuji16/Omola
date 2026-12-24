@@ -65,6 +65,16 @@ fn history_app() -> OmolaApp {
     app
 }
 
+fn queue_test_edit(app: &mut OmolaApp, class: &str) {
+    if !app.is_user_class(class) {
+        app.documents.push(Document::new_untitled(format!(
+            "model {class}\nend {class};"
+        )));
+        app.refresh_outline();
+    }
+    assert!(app.apply_edit(class, vec![]));
+}
+
 fn apply_snapshot_edit(app: &mut OmolaApp, text: &str) {
     let doc = app.active_doc().unwrap();
     let before = app.documents[doc].text.clone();
@@ -92,7 +102,9 @@ fn graphical_edit_snapshots_undo_twice_and_redo_once() {
     let after_add = "model A\n  Modelica.Blocks.Sources.Constant c;\nend A;";
     let after_move = "model A\n  Modelica.Blocks.Sources.Constant c annotation(Placement(transformation(origin={1, 2})));\nend A;";
     for source in [after_add, after_move] {
+        queue_test_edit(&mut app, "A");
         app.handle_model_edited_event(Event::ModelEdited {
+            request_id: app.pending_edit.as_ref().unwrap().request_id,
             class: "A".into(),
             result: Ok(source.into()),
         });
@@ -336,8 +348,9 @@ fn package_search_cache_reuses_matches_and_caps_at_500() {
 #[test]
 fn failed_graphical_edit_does_not_add_an_undo_snapshot() {
     let mut app = history_app();
-    app.pending_edit = Some("A".into());
+    queue_test_edit(&mut app, "A");
     app.handle_model_edited_event(Event::ModelEdited {
+        request_id: app.pending_edit.as_ref().unwrap().request_id,
         class: "A".into(),
         result: Err("OMC rejected the edit".into()),
     });
@@ -739,7 +752,7 @@ fn stale_documentation_does_not_replace_a_new_request() {
 fn pending_result_copy_holds_window_close() {
     let mut app = app();
     app.pending_result_copies = 1;
-    app.pending_edit = Some("M".into());
+    queue_test_edit(&mut app, "M");
     assert!(app.hold_close_for_edit());
     assert!(!app.hold_close_for_edit());
     app.pending_result_copies = 0;
@@ -1288,7 +1301,7 @@ fn save_in_the_close_question_writes_the_file_and_closes() {
 #[test]
 fn a_document_with_a_running_edit_is_not_closed() {
     let mut app = history_app();
-    app.pending_edit = Some("A".into());
+    queue_test_edit(&mut app, "A");
     app.close_document(0);
     assert_eq!(app.documents.len(), 1);
     assert!(has_log(&app, LogLevel::Error, "still running"));
@@ -1540,7 +1553,12 @@ fn save_in_model_needs_a_user_model_and_queues_one_edit() {
     app.setup.start_time = 0.0;
     app.setup.stop_time = 4.0;
     app.save_setup_in_model();
-    assert_eq!(app.pending_edit.as_deref(), Some("A"));
+    assert_eq!(
+        app.pending_edit
+            .as_ref()
+            .map(|pending| pending.class.as_str()),
+        Some("A")
+    );
     assert!(!app.can_store_setup(), "one edit at a time");
 }
 
@@ -1822,7 +1840,7 @@ fn save_all_and_exit_waits_for_a_running_model_edit() {
     let on_disk = std::fs::read_to_string(&file).unwrap();
     app.documents[doc].text.push_str("// edited\n");
     app.documents[doc].dirty = true;
-    app.pending_edit = Some("A".to_owned());
+    queue_test_edit(&mut app, "A");
 
     assert!(!app.save_all_and_exit());
     assert!(!app.exit_confirmed);
@@ -1843,24 +1861,24 @@ fn an_edit_result_for_an_older_text_is_not_applied() {
     let dir = test_dir("g53-edit-race");
     let (mut app, _file, doc) = app_with_file(&dir, "A");
     let submitted = app.documents[doc].text.clone();
-    app.pending_edit = Some("A".to_owned());
-    app.pending_edit_text = Some(submitted.clone());
+    queue_test_edit(&mut app, "A");
 
     // The user types in the Text layer before OMC answers.
     app.documents[doc].text = submitted.replace("Real x;", "Real x;\n  Real typed;");
     let typed = app.documents[doc].text.clone();
     app.handle_model_edited_event(Event::ModelEdited {
+        request_id: app.pending_edit.as_ref().unwrap().request_id,
         class: "A".to_owned(),
         result: Ok("model A\n  Real fromOmc;\nend A;".to_owned()),
     });
     assert_eq!(app.documents[doc].text, typed);
-    assert!(app.pending_edit.is_none() && app.pending_edit_text.is_none());
+    assert!(app.pending_edit.is_none());
     assert!(has_log(&app, LogLevel::Warning, "the edit was not applied"));
 
     // An unchanged text takes the result as before.
-    app.pending_edit = Some("A".to_owned());
-    app.pending_edit_text = Some(typed);
+    queue_test_edit(&mut app, "A");
     app.handle_model_edited_event(Event::ModelEdited {
+        request_id: app.pending_edit.as_ref().unwrap().request_id,
         class: "A".to_owned(),
         result: Ok("model A\n  Real fromOmc;\nend A;".to_owned()),
     });
@@ -1907,7 +1925,7 @@ fn save_as_onto_the_own_file_is_recognised_by_another_spelling() {
 fn the_first_close_request_waits_for_a_running_model_edit() {
     let mut app = app();
     assert!(!app.hold_close_for_edit(), "nothing is running");
-    app.pending_edit = Some("A".to_owned());
+    queue_test_edit(&mut app, "A");
     app.docks.bottom = false;
     app.bottom_pane = BottomPane::Commands;
     assert!(app.hold_close_for_edit());
@@ -1919,10 +1937,11 @@ fn the_first_close_request_waits_for_a_running_model_edit() {
 
     // The next edit is protected again.
     app.handle_model_edited_event(Event::ModelEdited {
+        request_id: app.pending_edit.as_ref().unwrap().request_id,
         class: "A".to_owned(),
         result: Err("failed".to_owned()),
     });
-    app.pending_edit = Some("A".to_owned());
+    queue_test_edit(&mut app, "A");
     assert!(app.hold_close_for_edit());
 }
 
@@ -2184,11 +2203,22 @@ fn deleting_unconnected_component_queues_an_edit_and_preserves_history() {
     );
     app.selected_component = Some("x".into());
     app.delete_selected_component();
-    assert_eq!(app.pending_edit.as_deref(), Some("A"));
+    assert_eq!(
+        app.pending_edit
+            .as_ref()
+            .map(|pending| pending.class.as_str()),
+        Some("A")
+    );
     assert!(app.selected_component.is_none());
-    assert_eq!(app.pending_edit_text.as_deref(), Some(before));
+    assert_eq!(
+        app.pending_edit
+            .as_ref()
+            .map(|pending| pending.source.as_str()),
+        Some(before)
+    );
     // Controlled backend response: verify history and persistence at the actual app event boundary.
     app.handle_model_edited_event(Event::ModelEdited {
+        request_id: app.pending_edit.as_ref().unwrap().request_id,
         class: "A".into(),
         result: Ok(after.into()),
     });
@@ -2298,7 +2328,12 @@ fn deleting_connected_component_keeps_connection_cleanup_and_rejects_missing_sel
     app.open_class("A");
     assert_eq!(app.selected_component.as_deref(), Some("x"));
     app.delete_selected_component();
-    assert_eq!(app.pending_edit.as_deref(), Some("A"));
+    assert_eq!(
+        app.pending_edit
+            .as_ref()
+            .map(|pending| pending.class.as_str()),
+        Some("A")
+    );
 }
 
 #[test]
@@ -2318,12 +2353,18 @@ fn rename_dialog_from_another_model_cannot_reassign_the_current_selection() {
     app.open_in_new_tab("B");
     app.selected_component = Some("keep".into());
     app.submit_component_rename(dialog);
-    assert_eq!(app.pending_edit.as_deref(), Some("A"));
+    assert_eq!(
+        app.pending_edit
+            .as_ref()
+            .map(|pending| pending.class.as_str()),
+        Some("A")
+    );
     assert_eq!(app.selected_component.as_deref(), Some("keep"));
     app.selected_connection = Some(3);
     app.pending_placement = Some(("keep".into(), crate::diagram::Placement::default()));
     let before = app.documents[1].text.clone();
     app.handle_model_edited_event(Event::ModelEdited {
+        request_id: app.pending_edit.as_ref().unwrap().request_id,
         class: "A".into(),
         result: Ok("model A\n  Real renamed;\nend A;".into()),
     });
@@ -2350,7 +2391,8 @@ fn rename_selection_is_remapped_only_on_accepted_success_and_if_still_selected()
         old: "old".into(),
         new_text: "renamed".into(),
     };
-    let outcome = || Event::ModelEdited {
+    let outcome = |request_id| Event::ModelEdited {
+        request_id,
         class: "A".into(),
         result: Ok("model A\n  Real renamed;\n  Real keep;\nend A;".into()),
     };
@@ -2362,6 +2404,7 @@ fn rename_selection_is_remapped_only_on_accepted_success_and_if_still_selected()
     });
     assert_eq!(app.selected_component.as_deref(), Some("old"));
     app.handle_model_edited_event(Event::ModelEdited {
+        request_id: app.pending_edit.as_ref().unwrap().request_id,
         class: "A".into(),
         result: Err("rename failed".into()),
     });
@@ -2369,7 +2412,7 @@ fn rename_selection_is_remapped_only_on_accepted_success_and_if_still_selected()
     assert!(app.documents[0].text.contains("Real old;"));
 
     app.submit_component_rename(dialog());
-    app.handle_model_edited_event(outcome());
+    app.handle_model_edited_event(outcome(app.pending_edit.as_ref().unwrap().request_id));
     assert_eq!(app.selected_component.as_deref(), Some("renamed"));
     assert!(app.documents[0].text.contains("Real renamed;"));
     app.undo();
@@ -2377,14 +2420,14 @@ fn rename_selection_is_remapped_only_on_accepted_success_and_if_still_selected()
     app.selected_component = Some("old".into());
     app.submit_component_rename(dialog());
     app.selected_component = Some("keep".into());
-    app.handle_model_edited_event(outcome());
+    app.handle_model_edited_event(outcome(app.pending_edit.as_ref().unwrap().request_id));
     assert_eq!(app.selected_component.as_deref(), Some("keep"));
 
     app.undo();
     app.selected_component = Some("old".into());
     app.submit_component_rename(dialog());
     app.documents[0].text.push_str("// changed meanwhile");
-    app.handle_model_edited_event(outcome());
+    app.handle_model_edited_event(outcome(app.pending_edit.as_ref().unwrap().request_id));
     assert_eq!(app.selected_component.as_deref(), Some("old"));
     assert!(app.documents[0].text.contains("changed meanwhile"));
 }
@@ -2444,4 +2487,187 @@ fn history_source_replacement_invalidates_component_and_connection_selection() {
     app.redo();
     assert!(app.selected_component.is_none());
     assert!(app.selected_connection.is_none());
+}
+
+fn take_edit_request(jobs: &std::sync::mpsc::Receiver<Job>) -> RequestId {
+    jobs.try_iter()
+        .filter_map(|job| match job {
+            Job::EditModel { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .last()
+        .expect("worker received edit")
+}
+
+#[test]
+fn queued_edit_cannot_mutate_a_reopened_same_named_document_or_consume_new_request() {
+    let (worker, events, jobs) = Worker::replay_events();
+    let mut app = OmolaApp::with_worker(worker);
+    let original = "model A\n  Real x;\nend A;\n";
+    app.documents.push(Document::new_untitled(original));
+    let old_doc_id = app.documents[0].id;
+    app.refresh_outline();
+    app.open_in_new_tab("A");
+    assert!(app.apply_edit(
+        "A",
+        vec![EditOp::RenameComponent {
+            old: "x".into(),
+            new: "wrong".into()
+        }]
+    ));
+    let first = take_edit_request(&jobs);
+    app.documents[0].text = "model B\nend B;\n".into();
+    app.user_text_changed(0);
+    app.close_document(0);
+    assert_eq!(
+        app.documents[0].id, old_doc_id,
+        "owner cannot close after class was removed"
+    );
+    events
+        .send(Event::ModelEdited {
+            request_id: first,
+            class: "A".into(),
+            result: Ok("model A\n  Real wrong;\nend A;".into()),
+        })
+        .unwrap();
+    app.handle_events();
+    assert_eq!(app.documents[0].text, "model B\nend B;\n");
+    assert!(app.pending_edit.is_none());
+    app.close_document(0);
+    assert!(app.documents.is_empty());
+    app.documents.push(Document::new_untitled(original));
+    assert_ne!(app.documents[0].id, old_doc_id);
+    app.refresh_outline();
+    app.open_in_new_tab("A");
+    assert!(app.apply_edit(
+        "A",
+        vec![EditOp::RenameComponent {
+            old: "x".into(),
+            new: "right".into()
+        }]
+    ));
+    let second = take_edit_request(&jobs);
+    assert_ne!(first, second);
+    for result in [
+        Ok("model A\n  Real wrong;\nend A;".into()),
+        Err("old failure".into()),
+    ] {
+        events
+            .send(Event::ModelEdited {
+                request_id: first,
+                class: "A".into(),
+                result,
+            })
+            .unwrap();
+        app.handle_events();
+        assert_eq!(app.documents[0].text, original);
+        assert_eq!(app.pending_edit.as_ref().unwrap().request_id, second);
+    }
+    events
+        .send(Event::ModelEdited {
+            request_id: second,
+            class: "B".into(),
+            result: Err("wrong owner".into()),
+        })
+        .unwrap();
+    app.handle_events();
+    assert_eq!(app.pending_edit.as_ref().unwrap().request_id, second);
+    events
+        .send(Event::ModelEdited {
+            request_id: second,
+            class: "A".into(),
+            result: Ok("model A\n  Real right;\nend A;".into()),
+        })
+        .unwrap();
+    app.handle_events();
+    assert!(app.pending_edit.is_none());
+    assert!(app.documents[0].text.contains("Real right;"));
+}
+
+#[test]
+fn pending_edit_follows_document_identity_across_unrelated_close_and_save_as() {
+    let (worker, events, jobs) = Worker::replay_events();
+    let mut app = OmolaApp::with_worker(worker);
+    app.documents
+        .push(Document::new_untitled("model Earlier\nend Earlier;"));
+    app.documents
+        .push(Document::new_untitled("model A\n  Real x;\nend A;\n"));
+    let id = app.documents[1].id;
+    app.refresh_outline();
+    app.open_in_new_tab("A");
+    assert!(app.apply_edit("A", vec![]));
+    let request_id = take_edit_request(&jobs);
+    app.close_document(0);
+    assert_eq!(app.documents[0].id, id);
+    let dir = test_dir("edit-owner-save-as");
+    let path = dir.join("A-renamed.mo");
+    app.request_write(PendingWrite::SaveAs(path.clone()), false);
+    assert_eq!(app.documents[0].id, id);
+    assert_eq!(app.documents[0].path.as_ref(), Some(&path));
+    events
+        .send(Event::ModelEdited {
+            request_id,
+            class: "A".into(),
+            result: Ok("model A\n  Real y;\nend A;".into()),
+        })
+        .unwrap();
+    app.handle_events();
+    assert!(app.documents[0].text.contains("Real y;"));
+    assert!(app.documents[0].dirty);
+    assert!(app.save_document(0, false));
+    let reopened = Document::open(path).unwrap();
+    assert_ne!(reopened.id, id);
+    assert!(reopened.text.contains("Real y;"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn source_revision_rejects_edit_even_if_source_is_restored_byte_for_byte() {
+    let (worker, events, jobs) = Worker::replay_events();
+    let mut app = OmolaApp::with_worker(worker);
+    let original = "model A\n  Real x;\nend A;\n";
+    app.documents.push(Document::new_untitled(original));
+    app.refresh_outline();
+    app.open_in_new_tab("A");
+    assert!(app.apply_edit("A", vec![]));
+    let request_id = take_edit_request(&jobs);
+    app.documents[0].text.push_str("// edited");
+    app.user_text_changed(0);
+    app.documents[0].text = original.into();
+    app.user_text_changed(0);
+    events
+        .send(Event::ModelEdited {
+            request_id,
+            class: "A".into(),
+            result: Ok("model A\n  Real wrong;\nend A;".into()),
+        })
+        .unwrap();
+    app.handle_events();
+    assert!(app.pending_edit.is_none());
+    assert_eq!(app.documents[0].text, original);
+    assert!(app.documents[0].undo.is_empty());
+}
+
+#[test]
+fn matching_edit_event_never_retargets_a_different_document_id() {
+    let (worker, events, jobs) = Worker::replay_events();
+    let mut app = OmolaApp::with_worker(worker);
+    let original = "model A\n  Real x;\nend A;\n";
+    app.documents.push(Document::new_untitled(original));
+    app.refresh_outline();
+    assert!(app.apply_edit("A", vec![]));
+    let request_id = take_edit_request(&jobs);
+    // Simulate owner invalidation independently of the normal close guard.
+    app.documents[0] = Document::new_untitled(original);
+    app.refresh_outline();
+    events
+        .send(Event::ModelEdited {
+            request_id,
+            class: "A".into(),
+            result: Ok("model A\n  Real wrong;\nend A;".into()),
+        })
+        .unwrap();
+    app.handle_events();
+    assert!(app.pending_edit.is_none());
+    assert_eq!(app.documents[0].text, original);
 }
