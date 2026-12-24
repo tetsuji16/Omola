@@ -8,8 +8,8 @@ use crate::text_editor::{draw_readonly_text_editor, draw_text_editor, lines_for_
 use crate::theme;
 use egui::{Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Vec2};
 use egui_material_icons::icons::*;
-use omola_core::plot::{axis_fraction, axis_value, nondegenerate_range, range_step};
-pub use omola_core::plot::{format_tick, minor_step, nice_range, ticks};
+use omola_core::plot::{axis_fraction, axis_value, nondegenerate_range, range_step, visible_axis};
+pub use omola_core::plot::{format_tick, minor_step, ticks};
 
 /// Curve colours in plot order.
 pub const CURVE_COLORS: [Color32; 6] = [
@@ -879,7 +879,7 @@ impl OmolaApp {
                 })
                 .collect();
             let mut left_margin = 53.0_f32;
-            let (rows, frame, y_range, y_step, fit) = loop {
+            let (rows, frame, y_axis, fit) = loop {
                 let rows = if style.legend == crate::plot::LegendPos::Hidden {
                     Vec::new()
                 } else {
@@ -905,21 +905,14 @@ impl OmolaApp {
                     ),
                 );
                 if frame.width() < 40.0 || frame.height() < 40.0 {
-                    break (rows, frame, None, None, false);
+                    break (rows, frame, None, false);
                 }
-                let fitted = bounds.map(|(_, _, y0, y1)| {
-                    let (y0, y1, step) = nice_range(y0, y1, frame.height() / 50.0);
-                    ((y0, y1), step)
-                });
-                let y_range = self.diagrams[index]
-                    .y_view
-                    .or(fitted.map(|(range, _)| range));
-                let y_step = fitted.map(|(_, step)| step);
-                let required = y_range.map_or(53.0, |(y0, y1)| {
-                    let (y0, y1) = sane(y0, y1);
-                    let step = y_step.unwrap_or_else(|| {
-                        range_step(y0, y1, (frame.height() / 50.0).max(1.0) as f64)
-                    });
+                let y_axis = visible_axis(
+                    self.diagrams[index].y_view,
+                    bounds.map(|(_, _, y0, y1)| (y0, y1)),
+                    frame.height() / 50.0,
+                );
+                let required = y_axis.map_or(53.0, |(y0, y1, step)| {
                     let label_width = ticks(y0, y1, step)
                         .iter()
                         .map(|v| {
@@ -936,7 +929,7 @@ impl OmolaApp {
                     required_y_margin(label_width)
                 });
                 if required <= left_margin {
-                    break (rows, frame, y_range, y_step, true);
+                    break (rows, frame, y_axis, true);
                 }
                 left_margin = required;
             };
@@ -995,7 +988,7 @@ impl OmolaApp {
                 );
                 continue;
             };
-            let Some(y_range) = y_range else {
+            let Some((y0, y1, y_step)) = y_axis else {
                 painter.rect_stroke(
                     frame,
                     0.0,
@@ -1007,7 +1000,7 @@ impl OmolaApp {
             let map = Mapping {
                 frame,
                 x: sane(x0, x1),
-                y: sane(y_range.0, y_range.1),
+                y: (y0, y1),
             };
             draw_diagram(
                 &painter,
@@ -1272,7 +1265,7 @@ fn draw_diagram(
     slot: egui::Rect,
     map: &Mapping,
     curves: &[Curve<'_>],
-    y_step: Option<f64>,
+    y_major: f64,
     grid_visible: bool,
     line_width: f32,
 ) {
@@ -1280,8 +1273,6 @@ fn draw_diagram(
     let (x0, x1) = map.x;
     let (y0, y1) = map.y;
     let x_major = range_step(x0, x1, (frame.width() / 130.0).max(1.0) as f64);
-    let y_major =
-        y_step.unwrap_or_else(|| range_step(y0, y1, (frame.height() / 50.0).max(1.0) as f64));
     let grid = Stroke::new(1.0, Color32::from_rgb(0xEA, 0xEA, 0xEA));
     let axis = Color32::from_rgb(0x3A, 0x3A, 0x3A);
     if grid_visible {
@@ -1699,6 +1690,104 @@ mod tests {
     }
 
     #[test]
+    fn plot_window_manual_y_bounds_paint_visible_major_labels_and_grid() {
+        use crate::app::OmolaApp;
+        use crate::backend::{SimulationOutcome, Worker};
+        use omola_core::mat::{ResultVariable, TrajectoryResult};
+
+        fn text_in_shape(shape: &egui::Shape, needle: &str, clip: egui::Rect) -> bool {
+            match shape {
+                egui::Shape::Text(t) => {
+                    t.galley.text() == needle
+                        && clip.contains_rect(egui::Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().any(|s| text_in_shape(s, needle, clip)),
+                _ => false,
+            }
+        }
+        fn horizontal_grid(shape: &egui::Shape) -> bool {
+            match shape {
+                egui::Shape::LineSegment { points, stroke } => {
+                    points[0].y == points[1].y
+                        && points[0].x != points[1].x
+                        && stroke.color == egui::Color32::from_rgb(0xEA, 0xEA, 0xEA)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().any(horizontal_grid),
+                _ => false,
+            }
+        }
+
+        let (worker, _events, _jobs) = Worker::replay_events();
+        let mut app = OmolaApp::with_worker(worker);
+        app.add_run(SimulationOutcome {
+            class: "ZoomFixture".into(),
+            result_file: "unused.mat".into(),
+            result: TrajectoryResult {
+                variables: vec![
+                    ResultVariable {
+                        name: "time".into(),
+                        description: String::new(),
+                        is_parameter: false,
+                    },
+                    ResultVariable {
+                        name: "x".into(),
+                        description: String::new(),
+                        is_parameter: false,
+                    },
+                ],
+                time: vec![0.0, 1.0, 2.0, 3.0],
+                values: vec![vec![0.0, 1.0, 2.0, 3.0], vec![0.0, 41.01, 41.09, 100.0]],
+            },
+            elapsed_seconds: 0.0,
+        });
+        assert_eq!(app.diagrams[0].signals.len(), 1);
+        app.diagrams[0].style.legend = crate::plot::LegendPos::Hidden;
+        let ctx = egui::Context::default();
+        let draw = |app: &mut OmolaApp| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.plot_window(ui),
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        for (view, labels) in [
+            ((41.01, 41.09), ["41.02", "41.08"]),
+            ((-1_000_000.0, 1_000_000.0), ["-400000", "400000"]),
+        ] {
+            app.diagrams[0].y_view = Some(view);
+            let shapes = draw(&mut app);
+            for label in labels {
+                assert!(
+                    shapes
+                        .iter()
+                        .any(|s| text_in_shape(&s.shape, label, s.clip_rect)),
+                    "missing Y label {label} for {view:?}"
+                );
+            }
+            assert!(
+                shapes.iter().any(|s| horizontal_grid(&s.shape)),
+                "missing Y grid for {view:?}"
+            );
+        }
+        app.diagrams[0].rescale();
+        let shapes = draw(&mut app);
+        assert!(app.diagrams[0].y_view.is_none());
+        assert!(shapes
+            .iter()
+            .any(|s| text_in_shape(&s.shape, "20", s.clip_rect)));
+        assert!(shapes
+            .iter()
+            .any(|s| text_in_shape(&s.shape, "100", s.clip_rect)));
+    }
+
+    #[test]
     fn mapping_round_trips_finite_extreme_axes() {
         let frame = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 100.0));
         let map = Mapping {
@@ -1777,8 +1866,8 @@ mod tests {
 
     #[test]
     fn nice_ranges_match_reference_axes() {
-        use super::{minor_step, nice_range};
-        use omola_core::plot::nice_step;
+        use super::minor_step;
+        use omola_core::plot::{nice_range, nice_step};
         // Pendulum: phi in [-0.1, 0.1] over 330 px -> [-0.12, 0.12] with 0.04 labels.
         let (a, b, step) = nice_range(-0.1, 0.1, 330.0 / 50.0);
         assert!(
