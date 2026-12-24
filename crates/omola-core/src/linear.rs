@@ -19,6 +19,11 @@ pub struct LinearModel {
     pub b: Vec<Vec<f64>>,
     pub c: Vec<Vec<f64>>,
     pub d: Vec<Vec<f64>>,
+    /// Operating state and input vectors written by OMC, in matrix order.
+    /// None means the artifact does not declare that vector; an empty vector
+    /// is a distinct, explicitly declared zero-length operating point.
+    pub x0: Option<Vec<f64>>,
+    pub u0: Option<Vec<f64>>,
     /// Names of the states, inputs and outputs in matrix order, where OMC lists them.
     pub states: Vec<String>,
     pub inputs: Vec<String>,
@@ -40,6 +45,9 @@ pub fn parse_linear_model(text: &str) -> Result<LinearModel, String> {
     let n = integer_parameter(text, "n")?;
     let m = integer_parameter(text, "m")?;
     let p = integer_parameter(text, "p")?;
+    let declarations = operating_point_declarations(text)?;
+    let x0 = operating_point_vector(&declarations, "x0", "n", n)?;
+    let u0 = operating_point_vector(&declarations, "u0", "m", m)?;
     let a = matrix_parameter(text, "A", n, n)?;
     let b = matrix_parameter(text, "B", n, m)?;
     let c = matrix_parameter(text, "C", p, n)?;
@@ -52,10 +60,185 @@ pub fn parse_linear_model(text: &str) -> Result<LinearModel, String> {
         b,
         c,
         d,
+        x0,
+        u0,
         states: names(text, "x", n),
         inputs: names(text, "u", m),
         outputs: names(text, "y", p),
     })
+}
+
+/// Mask quoted contents and remove comments for declaration matching.
+/// The generated format uses unquoted x0/u0 names. Do not accidentally report
+/// values from a comment or a quoted description containing declaration text.
+fn operating_point_declarations(text: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '/' if chars.peek() == Some(&'/') => {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next == '\n' {
+                        break;
+                    }
+                }
+                out.push('\n');
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut depth = 1usize;
+                while depth > 0 {
+                    match chars.next() {
+                        Some('/') if chars.peek() == Some(&'*') => {
+                            chars.next();
+                            depth += 1;
+                        }
+                        Some('*') if chars.peek() == Some(&'/') => {
+                            chars.next();
+                            depth -= 1;
+                        }
+                        Some(_) => {}
+                        None => return Err("unterminated comment in linear model".into()),
+                    }
+                }
+                out.push(' ');
+            }
+            quote @ ('"' | '\'') => {
+                loop {
+                    match chars.next() {
+                        Some('\\') => {
+                            chars.next();
+                        }
+                        Some(next) if next == quote => break,
+                        Some(_) => {}
+                        None => return Err("unterminated quoted token in linear model".into()),
+                    }
+                }
+                // Keep the token boundaries: a string or quoted identifier is
+                // not whitespace and cannot be part of a numeric expression.
+                out.push(quote);
+                out.push(quote);
+            }
+            _ => out.push(ch),
+        }
+    }
+    Ok(out)
+}
+
+// Scope: numeric literal vectors and explicitly sized zeros/fill emitted by
+// generated linear models, not a general Modelica expression evaluator.
+fn operating_point_vector(
+    declarations: &str,
+    name: &str,
+    dimension: &str,
+    count: usize,
+) -> Result<Option<Vec<f64>>, String> {
+    const MAX_VALUES: usize = 1_000_000;
+    let fail = |message: &str| format!("operating point `{name}`: {message}");
+    let dimension_matches = |value: &str| {
+        let value = value.trim();
+        value == dimension || value.parse::<usize>() == Ok(count)
+    };
+    let number = |value: &str| {
+        value
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
+            .ok_or_else(|| fail("expected a finite numeric literal"))
+    };
+    let mut found = None;
+    for (index, statement) in declarations.split(';').enumerate() {
+        // The generated OMC artifact normally declares dimensions first. Also
+        // accept a first vector declaration directly after the model header.
+        let statement = statement.trim();
+        let statement = if index == 0 && statement.starts_with("model ") {
+            statement
+                .split_once('\n')
+                .map_or(statement, |(_, body)| body.trim_start())
+        } else {
+            statement
+        };
+        let Some(rest) = statement
+            .trim()
+            .strip_prefix("parameter")
+            .filter(|s| s.starts_with(char::is_whitespace))
+        else {
+            continue;
+        };
+        let Some(rest) = rest
+            .trim_start()
+            .strip_prefix("Real")
+            .filter(|s| s.starts_with(char::is_whitespace))
+        else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix(name) else {
+            continue;
+        };
+        if rest.starts_with(|ch: char| ch.is_alphanumeric() || ch == '_') {
+            continue; // a different variable, e.g. x0_extra
+        }
+        if found.is_some() {
+            return Err(fail("duplicate declaration"));
+        }
+        if count > MAX_VALUES {
+            return Err(fail("vector dimension exceeds the supported value limit"));
+        }
+        let (declared, rhs) = rest
+            .trim_start()
+            .strip_prefix('[')
+            .and_then(|rest| rest.split_once(']'))
+            .ok_or_else(|| fail("missing vector dimension"))?;
+        if !dimension_matches(declared) {
+            return Err(fail("declaration dimension does not match the model"));
+        }
+        let rhs = rhs
+            .trim_start()
+            .strip_prefix('=')
+            .ok_or_else(|| fail("missing vector value"))?
+            .trim();
+        // Modelica allows a description string after the binding. Only one
+        // trailing double-quoted token is permitted; quoted identifiers and
+        // strings inside the expression still fail numeric/shape checks.
+        let rhs = rhs.strip_suffix("\"\"").map(str::trim_end).unwrap_or(rhs);
+        let values = if let Some(body) = rhs.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+            if body.trim().is_empty() {
+                Vec::new()
+            } else {
+                body.split(',').map(number).collect::<Result<Vec<_>, _>>()?
+            }
+        } else if let Some(args) = rhs
+            .strip_prefix("fill")
+            .and_then(|s| s.trim_start().strip_prefix('('))
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let (value, size) = args
+                .split_once(',')
+                .ok_or_else(|| fail("fill requires a value and one dimension"))?;
+            if !dimension_matches(size) {
+                return Err(fail("fill dimension does not match the model"));
+            }
+            vec![number(value)?; count]
+        } else if let Some(size) = rhs
+            .strip_prefix("zeros")
+            .and_then(|s| s.trim_start().strip_prefix('('))
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            if !dimension_matches(size) {
+                return Err(fail("zeros dimension does not match the model"));
+            }
+            vec![0.0; count]
+        } else {
+            return Err(fail("unsupported vector expression"));
+        };
+        if values.len() != count {
+            return Err(fail("vector length does not match the model"));
+        }
+        found = Some(values);
+    }
+    Ok(found)
 }
 
 /// `parameter Integer NAME = VALUE`.
@@ -226,6 +409,8 @@ end linear_FirstOrder;
         assert!(model.b.iter().all(Vec::is_empty) && model.b.len() == 1);
         assert!(model.c.is_empty() && model.d.is_empty());
         assert_eq!(model.states, ["x"]);
+        assert_eq!(model.x0, Some(vec![1.0]));
+        assert_eq!(model.u0, Some(vec![]));
         assert_eq!(format_matrix(&model.a), "[-1]");
     }
 
@@ -259,6 +444,48 @@ end linear_M;";
         assert_eq!(model.inputs, ["f"]);
         assert_eq!(model.outputs, ["pos"]);
         assert_eq!(format_matrix(&model.a), "[0, 1; -2, -0.5]");
+    }
+
+    #[test]
+    fn operating_points_distinguish_missing_empty_and_explicit_values() {
+        let absent = FIRST_ORDER
+            .replace(
+                "parameter Real x0[n] = {1};",
+                "/* parameter Real x0[n] = {99}; */",
+            )
+            .replace(
+                "parameter Real u0[m] = fill(0.0, 0);",
+                "// parameter Real u0[m] = {99};",
+            );
+        let model = parse_linear_model(&absent).unwrap();
+        assert_eq!(model.x0, None);
+        assert_eq!(model.u0, None);
+        let explicit = FIRST_ORDER
+            .replace("{1}", "zeros(n)")
+            .replace("fill(0.0, 0)", "{}");
+        let model = parse_linear_model(&explicit).unwrap();
+        assert_eq!(model.x0, Some(vec![0.0]));
+        assert_eq!(model.u0, Some(vec![]));
+    }
+
+    #[test]
+    fn operating_point_rejects_malformed_declarations_and_nonfinite_values() {
+        for (old, replacement) in [
+            ("x0[n]", "x0[m]"),
+            ("{1}", "{1, 2}"),
+            ("{1}", "{NaN}"),
+            ("{1}", "{1e400}"),
+            ("{1}", "fill(0, 2)"),
+            ("{1}", "zeros(2)"),
+            ("{1}", "unknown()"),
+            ("{1};", "{1}; parameter Real x0[n] = {2};"),
+        ] {
+            let bad = FIRST_ORDER.replace(old, replacement);
+            assert!(
+                parse_linear_model(&bad).unwrap_err().contains("x0"),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
