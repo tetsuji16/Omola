@@ -1159,18 +1159,13 @@ fn simulate(
         .as_millis();
     // Stage the replacement in a sibling directory, so a compilation,
     // simulation or override-validation failure cannot erase the last result.
-    struct Stage(PathBuf);
-    impl Drop for Stage {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+    let stage = match omola_core::TempDir::new_in(&session.cwd, "script-result") {
+        Ok(stage) => stage,
+        Err(error) => {
+            return Outcome::Done(false, vec![format!("could not stage result: {error}")])
         }
-    }
-    let stage = session.cwd.join(omola_core::unique_name("script-result"));
-    if let Err(error) = std::fs::create_dir(&stage) {
-        return Outcome::Done(false, vec![format!("could not stage result: {error}")]);
-    }
-    let stage = Stage(stage);
-    let prefix = stage.0.join(&request.result_file);
+    };
+    let prefix = stage.path().join(&request.result_file);
     let result_path = session.cwd.join(format!("{}.mat", request.result_file));
     let sidecar = result_path.with_extension("json");
     let mut messages = Vec::new();

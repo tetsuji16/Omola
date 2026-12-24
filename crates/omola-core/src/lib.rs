@@ -14,6 +14,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -431,14 +432,16 @@ impl Omc {
         } else {
             "mat"
         };
-        let result_path = prefix.with_file_name(result_file_path(&prefix, result_file, extension));
+        let mut result_path =
+            prefix.with_file_name(result_file_path(&prefix, result_file, extension));
+        let automatic_result = config.result.is_none() && result_file.is_none();
         // With a Dymola `resultFile` the `<prefix>_res` file is never written, so only
         // the result file actually produced (and its run sidecar) counts as existing.
         let taken = match result_file {
             Some(_) => result_path.exists() || result_path.with_extension("json").exists(),
             None => prefix.exists() || result_path.exists(),
         };
-        if taken {
+        if taken && !automatic_result {
             return Err(BackendError::InvalidInput(format!(
                 "simulation output already exists for prefix: {}",
                 prefix.display()
@@ -508,19 +511,29 @@ impl Omc {
             });
         }
         let mut source_file = fs::File::open(&generated)?;
-        let mut destination = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&result_path)
-            .map_err(|error| {
-                BackendError::Io(io::Error::new(
-                    error.kind(),
-                    format!(
-                        "could not create simulation result {}: {error}",
-                        result_path.display()
-                    ),
-                ))
-            })?;
+        let destination = if automatic_result {
+            let parent = prefix.parent().expect("absolute automatic output prefix");
+            reserve_automatic_result(parent, prefix.clone(), extension).map(
+                |(allocated_path, file)| {
+                    result_path = allocated_path;
+                    file
+                },
+            )
+        } else {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&result_path)
+        };
+        let mut destination = destination.map_err(|error| {
+            BackendError::Io(io::Error::new(
+                error.kind(),
+                format!(
+                    "could not create simulation result {}: {error}",
+                    result_path.display()
+                ),
+            ))
+        })?;
         if let Err(error) = io::copy(&mut source_file, &mut destination) {
             let _ = fs::remove_file(&result_path);
             return Err(BackendError::Io(io::Error::new(
@@ -1093,19 +1106,36 @@ fn kill_tree(child: &mut std::process::Child, job: Option<&JobHandle>) {
     }
 }
 
-struct TempDir {
+/// A scratch directory owned exclusively by this operation.
+pub struct TempDir {
     path: PathBuf,
 }
 impl TempDir {
     fn new(kind: &str) -> Result<Self, BackendError> {
-        let path = env::temp_dir().join(unique_name(kind));
-        fs::create_dir(&path)?;
-        Ok(Self { path })
+        Ok(Self::new_in(&env::temp_dir(), kind)?)
+    }
+
+    /// Reserve a unique scratch directory in an existing parent directory.
+    pub fn new_in(parent: &Path, kind: &str) -> io::Result<Self> {
+        Ok(Self {
+            path: create_unique_directory(parent, kind)?,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Relinquish automatic cleanup while preserving the caller-owned directory.
+    pub fn persist(mut self) -> PathBuf {
+        std::mem::take(&mut self.path)
     }
 }
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -1490,13 +1520,109 @@ fn absolute_output(path: &Path) -> Result<PathBuf, BackendError> {
         Ok(env::current_dir()?.join(path))
     }
 }
-/// Unique name for a temporary file or folder; never reused across runs.
+/// Candidate name for a temporary file or folder. Unique within this process,
+/// even when the clock has not advanced; callers must reserve it atomically.
 pub fn unique_name(kind: &str) -> String {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("omola-{kind}-{n}-{}", std::process::id())
+    unique_name_at(
+        kind,
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+    )
+}
+
+fn unique_name_at(kind: &str, nanos: u128) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut observed = NEXT.load(Ordering::Relaxed);
+    let sequence = loop {
+        let next = observed
+            .checked_add(1)
+            .expect("unique name sequence exhausted");
+        match NEXT.compare_exchange_weak(observed, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break observed,
+            Err(current) => observed = current,
+        }
+    };
+    format!("omola-{kind}-{nanos}-{}-{sequence}", std::process::id())
+}
+
+// Only an exclusive reservation is ownership. Collisions can still arise across
+// processes/reused PIDs or when an earlier artifact remains in the parent.
+const MAX_RESERVATION_ATTEMPTS: usize = 128;
+fn reserve_unique_path<T>(
+    mut candidate: impl FnMut() -> PathBuf,
+    mut reserve: impl FnMut(&Path) -> io::Result<T>,
+) -> io::Result<(PathBuf, T)> {
+    for _ in 0..MAX_RESERVATION_ATTEMPTS {
+        let path = candidate();
+        match reserve(&path) {
+            Ok(value) => return Ok((path, value)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not reserve a unique Omola output after 128 attempts",
+    ))
+}
+
+/// Reserve a new directory in an existing parent; the caller owns its lifetime.
+/// Never reuses an existing directory, file, or symlink.
+pub fn create_unique_directory(parent: &Path, kind: &str) -> io::Result<PathBuf> {
+    if kind.is_empty()
+        || !kind
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid output kind",
+        ));
+    }
+    reserve_unique_path(
+        || parent.join(unique_name(kind)),
+        |path| fs::create_dir(path),
+    )
+    .map(|(path, ())| path)
+}
+
+fn entry_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn reserve_automatic_result(
+    parent: &Path,
+    first_prefix: PathBuf,
+    extension: &str,
+) -> io::Result<(PathBuf, fs::File)> {
+    let mut first = Some(first_prefix);
+    let (prefix, file) = reserve_unique_path(
+        || {
+            first
+                .take()
+                .unwrap_or_else(|| parent.join(unique_name("result")))
+        },
+        |prefix| {
+            let result = prefix.with_file_name(result_file_path(prefix, None, extension));
+            if entry_exists(prefix)? || entry_exists(&result.with_extension("json"))? {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(result)
+        },
+    )?;
+    Ok((
+        prefix.with_file_name(result_file_path(&prefix, None, extension)),
+        file,
+    ))
 }
 fn has_error_diagnostic(text: &str) -> bool {
     text.contains("Error:")
@@ -2063,6 +2189,121 @@ mod tests {
     }
 
     #[test]
+    fn fixed_clock_names_and_parallel_directory_reservations_are_unique() {
+        let root = TempDir::new("reservation-test").unwrap();
+        let mut names = std::collections::HashSet::new();
+        for _ in 0..100 {
+            assert!(names.insert(unique_name_at("query", 42)));
+        }
+        let barrier = std::sync::Barrier::new(16);
+        let owners = std::thread::scope(|scope| {
+            let workers = (0..16)
+                .map(|i| {
+                    let parent = root.path();
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let scratch = TempDir::new_in(parent, "query").unwrap();
+                        fs::write(scratch.path().join("owner"), i.to_string()).unwrap();
+                        (i, scratch)
+                    })
+                })
+                .collect::<Vec<_>>();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        // Keep every guard alive while independently observing all owners.
+        let paths = owners
+            .iter()
+            .map(|(i, scratch)| {
+                assert_eq!(
+                    fs::read_to_string(scratch.path().join("owner")).unwrap(),
+                    i.to_string()
+                );
+                scratch.path().to_owned()
+            })
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(paths.len(), 16);
+        drop(owners);
+        assert!(paths.iter().all(|path| !path.exists()));
+    }
+
+    #[test]
+    fn exclusive_reservation_skips_existing_entries_and_propagates_other_errors() {
+        let root = TempDir::new("collision-test").unwrap();
+        let occupied = root.path().join("existing-directory");
+        fs::create_dir(&occupied).unwrap();
+        fs::write(occupied.join("sentinel"), "untouched").unwrap();
+        let file = root.path().join("existing-file");
+        fs::write(&file, "untouched file").unwrap();
+        let available = root.path().join("available");
+        let mut candidates = [occupied.clone(), file.clone(), available.clone()].into_iter();
+        let (path, ()) =
+            reserve_unique_path(|| candidates.next().unwrap(), |path| fs::create_dir(path))
+                .unwrap();
+        assert_eq!(path, available);
+        let owner = TempDir { path };
+        drop(owner);
+        assert!(!available.exists());
+        assert_eq!(
+            fs::read_to_string(occupied.join("sentinel")).unwrap(),
+            "untouched"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "untouched file");
+        let mut attempts = 0;
+        let err = reserve_unique_path(
+            || {
+                attempts += 1;
+                occupied.clone()
+            },
+            |path| fs::create_dir(path),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(attempts, MAX_RESERVATION_ATTEMPTS);
+        let missing = root.path().join("missing-parent");
+        assert_eq!(
+            create_unique_directory(&missing, "build")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            create_unique_directory(root.path(), "../outside")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let persistent = create_unique_directory(root.path(), "build").unwrap();
+        assert!(persistent.is_dir());
+        assert_ne!(persistent, occupied);
+    }
+
+    #[test]
+    fn automatic_result_reservation_does_not_touch_existing_result_or_sidecar() {
+        let root = TempDir::new("result-collision").unwrap();
+        for suffix in ["mat", "json"] {
+            let candidate = root.path().join(format!("existing-{suffix}"));
+            let destination = root.path().join(format!("existing-{suffix}_res.{suffix}"));
+            fs::write(&destination, "existing").unwrap();
+            let (path, mut file) = reserve_automatic_result(root.path(), candidate, "mat").unwrap();
+            use std::io::Write;
+            file.write_all(b"new").unwrap();
+            drop(file);
+            assert_ne!(path, destination);
+            assert!(path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("_res.mat"));
+            assert_eq!(fs::read_to_string(path).unwrap(), "new");
+            assert_eq!(fs::read_to_string(destination).unwrap(), "existing");
+        }
+    }
+
+    #[test]
     fn fake_executable_receives_script_and_is_cleaned_after_success_and_failure() {
         let _env_lock = ENV_LOCK.lock().unwrap();
         struct RestoreEnv(Vec<(&'static str, Option<OsString>)>);
@@ -2138,6 +2379,27 @@ fn main() {
         let mos = PathBuf::from(fs::read_to_string(&log).unwrap());
         assert!(!mos.exists());
         assert!(!mos.parent().unwrap().exists());
+
+        // Concurrent real query entry points each use their own scratch script
+        // and working directory, even when requests start together.
+        let paths = std::thread::scope(|scope| {
+            let handles = (0..8)
+                .map(|i| {
+                    let omc = &omc;
+                    scope.spawn(move || {
+                        let marker = format!("print({i});");
+                        let result = omc.run_query_script(&marker).unwrap();
+                        assert!(result.output.contains(&marker));
+                        result.output.lines().next().unwrap().to_owned()
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<std::collections::HashSet<_>>()
+        });
+        assert_eq!(paths.len(), 8);
 
         env::set_var("OMOLA_FAKE_MODE", "exit");
         let failed_run = omc.run_script("print(2);");
