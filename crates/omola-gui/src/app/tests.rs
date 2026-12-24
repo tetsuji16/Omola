@@ -2671,3 +2671,28 @@ fn matching_edit_event_never_retargets_a_different_document_id() {
     assert!(app.pending_edit.is_none());
     assert_eq!(app.documents[0].text, original);
 }
+
+#[test]
+fn startup_doctor_never_steals_navigation_and_terminal_failure_releases_it() {
+    let (worker, events, jobs) = Worker::replay_events();
+    let mut app = OmolaApp::with_worker(worker);
+    // The startup route queues Doctor without the user's follow-view intent.
+    app.doctor_pending = app.worker.try_submit(Job::Doctor);
+    assert!(matches!(jobs.try_recv(), Ok(Job::Doctor)));
+    app.docks.bottom = false;
+    app.bottom_pane = BottomPane::Commands;
+    app.log_tab = LogTab::Syntax;
+    assert!(!app.can_locate_omc());
+    events
+        .send(Event::DoctorFinished(Err("test failure".into())))
+        .unwrap();
+    app.handle_events();
+    assert!(app.can_locate_omc());
+    assert!(!app.docks.bottom);
+    assert_eq!(app.bottom_pane, BottomPane::Commands);
+    assert_eq!(app.log_tab, LogTab::Syntax);
+    assert!(app
+        .logs
+        .iter()
+        .any(|entry| entry.text == "test failure" && entry.tab == LogTab::Version));
+}

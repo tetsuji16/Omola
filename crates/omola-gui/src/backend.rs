@@ -307,6 +307,8 @@ pub enum Event {
     /// Output of a command-window line (echoed command first).
     Command(String),
     OmcVersion(Option<String>),
+    /// Exactly one terminal result for a requested Doctor job.
+    DoctorFinished(Result<(String, PathBuf), String>),
     /// A job started (`true`) or finished (`false`); drives the busy indicator.
     Busy(bool),
     LibraryLoaded(LibrarySpec, Result<LoadedLibrary, String>),
@@ -461,6 +463,16 @@ fn run_job(
 ) {
     // Reading a result file needs no OMC, so it also works before OpenModelica is set up.
     let job = match job {
+        Job::Doctor => {
+            let result = Omc::discover()
+                .map(|omc| omc.with_cancel_flag(cancel.clone()))
+                .and_then(|omc| {
+                    let version = omc.version()?;
+                    Ok((version, omc.executable().to_path_buf()))
+                })
+                .map_err(|error| error.to_string());
+            return send(Event::DoctorFinished(result));
+        }
         Job::LoadResult { path } => return load_result(&path, send),
         Job::CopyResult { source, dest } => {
             let result = copy_result_file(&source, &dest, true);
@@ -484,28 +496,7 @@ fn run_job(
         }
     };
     match job {
-        Job::Doctor => match omc.version() {
-            Ok(version) => {
-                send(Event::Log(
-                    LogTab::Version,
-                    LogLevel::Info,
-                    format!(
-                        "Backend: {}\nCompiler: {}",
-                        version,
-                        omc.executable().display()
-                    ),
-                ));
-                send(Event::OmcVersion(Some(version)));
-            }
-            Err(error) => {
-                send(Event::OmcVersion(None));
-                send(Event::Log(
-                    LogTab::Version,
-                    LogLevel::Error,
-                    error.to_string(),
-                ));
-            }
-        },
+        Job::Doctor => unreachable!("doctor handled before shared OMC discovery"),
         Job::LoadLibrary(spec) => {
             let result = library::library_index_script(&spec)
                 .map_err(|e| e.to_string())

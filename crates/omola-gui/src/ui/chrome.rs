@@ -79,30 +79,35 @@ impl OmolaApp {
                 let can_save = self.active_doc().is_some();
                 if icon_button(ui, ICON_SAVE, BLUE, 16.0, can_save, false)
                     .on_hover_text("Save")
+                    .on_disabled_hover_text("Open a user model to save it")
                     .clicked()
                 {
                     self.save();
                 }
                 if icon_button(ui, ICON_UNDO, DARK, 16.0, self.can_undo(), false)
                     .on_hover_text("Undo")
+                    .on_disabled_hover_text("Nothing to undo in the active model")
                     .clicked()
                 {
                     self.undo();
                 }
                 if icon_button(ui, ICON_REDO, DARK, 16.0, self.can_redo(), false)
                     .on_hover_text("Redo")
+                    .on_disabled_hover_text("Nothing to redo in the active model")
                     .clicked()
                 {
                     self.redo();
                 }
                 if icon_button(ui, ICON_PLAY_CIRCLE, DARK, 17.0, !self.busy, false)
                     .on_hover_text("Simulate (F9)")
+                    .on_disabled_hover_text("Wait for the current backend operation to finish")
                     .clicked()
                 {
                     self.simulate();
                 }
                 let stop = icon_button(ui, ICON_CANCEL, DARK, 17.0, self.busy, false)
-                    .on_hover_text("Stop");
+                    .on_hover_text("Stop")
+                    .on_disabled_hover_text("No backend operation is running");
                 if stop.clicked() {
                     self.worker.cancel();
                 }
@@ -269,6 +274,7 @@ impl OmolaApp {
                 self.active_doc().is_some(),
                 egui::Button::new("Save   Ctrl+S"),
             )
+            .on_disabled_hover_text("Open a user model to save it")
             .clicked()
         {
             self.save();
@@ -278,18 +284,21 @@ impl OmolaApp {
                 self.active_doc().is_some(),
                 egui::Button::new("Save As...   Ctrl+Shift+S"),
             )
+            .on_disabled_hover_text("Open a user model to save it")
             .clicked()
         {
             self.request_save_as_dialog();
         }
         if ui
             .add_enabled(self.can_save_all(), egui::Button::new("Save All"))
+            .on_disabled_hover_text("No modified user models to save")
             .clicked()
         {
             self.save_all();
         }
         if ui
             .add_enabled(self.active.is_some(), egui::Button::new("Close   Ctrl+W"))
+            .on_disabled_hover_text("No class is open")
             .clicked()
         {
             self.close_active();
@@ -312,6 +321,7 @@ impl OmolaApp {
                     if ui
                         .add_enabled(exists, egui::Button::new(&label))
                         .on_hover_text(&full)
+                        .on_disabled_hover_text("The recent file is no longer available")
                         .clicked()
                     {
                         ui.close();
@@ -402,6 +412,7 @@ impl OmolaApp {
                     self.diagrams.len() > 1,
                     false,
                 )
+                .on_disabled_hover_text("The plot window always keeps one diagram")
             })
             .clicked()
             {
@@ -416,6 +427,7 @@ impl OmolaApp {
                     !self.active_signals().is_empty(),
                     false,
                 )
+                .on_disabled_hover_text("The active diagram has no curves")
             })
             .clicked()
             {
@@ -562,7 +574,8 @@ impl OmolaApp {
                     "Recent\n▾",
                     !self.history.is_empty(),
                     false,
-                );
+                )
+                .on_disabled_hover_text("No recently opened classes");
                 self.recent_popup(&recent);
                 if big_button(ui, ICON_ARROW_BACK, BLUE, "Back", back, false)
                     .on_disabled_hover_text("No earlier class in this session")
@@ -585,7 +598,8 @@ impl OmolaApp {
                         "Recent",
                         !self.history.is_empty(),
                         false,
-                    );
+                    )
+                    .on_disabled_hover_text("No recently opened classes");
                     self.recent_popup(&recent);
                     if small_button(ui, ICON_ARROW_BACK, BLUE, "Back", back, false)
                         .on_disabled_hover_text("No earlier class in this session")
@@ -663,7 +677,9 @@ impl OmolaApp {
                         if ui.button("Fit to window").clicked() {
                             self.reset_diagram_view();
                         }
-                    });
+                    })
+                    .response
+                    .on_disabled_hover_text("Zoom works in the Diagram layer");
                 });
             });
             column(ui, |ui| {
@@ -678,10 +694,16 @@ impl OmolaApp {
         });
         group(ui, "History", |ui| {
             column(ui, |ui| {
-                if small_button(ui, ICON_UNDO, DARK, "Undo", self.can_undo(), false).clicked() {
+                if small_button(ui, ICON_UNDO, DARK, "Undo", self.can_undo(), false)
+                    .on_disabled_hover_text("Nothing to undo in the active model")
+                    .clicked()
+                {
                     self.undo();
                 }
-                if small_button(ui, ICON_REDO, DARK, "Redo", self.can_redo(), false).clicked() {
+                if small_button(ui, ICON_REDO, DARK, "Redo", self.can_redo(), false)
+                    .on_disabled_hover_text("Nothing to redo in the active model")
+                    .clicked()
+                {
                     self.redo();
                 }
             });
@@ -731,6 +753,7 @@ impl OmolaApp {
                 small_button(ui, ICON_CALL_SPLIT, DARK, "Split Model", false, false)
                     .on_disabled_hover_text("Not available: splitting a class is not implemented");
                 if small_button(ui, ICON_CHECK_CIRCLE, GREEN, "Check  ▾", !self.busy, false)
+                    .on_disabled_hover_text("Wait for the current backend operation to finish")
                     .clicked()
                 {
                     self.check();
@@ -824,10 +847,16 @@ impl OmolaApp {
         self.model_group(ui, false);
         group(ui, "History", |ui| {
             column(ui, |ui| {
-                if small_button(ui, ICON_UNDO, DARK, "Undo", self.can_undo(), false).clicked() {
+                if small_button(ui, ICON_UNDO, DARK, "Undo", self.can_undo(), false)
+                    .on_disabled_hover_text("Nothing to undo in the active model")
+                    .clicked()
+                {
                     self.undo();
                 }
-                if small_button(ui, ICON_REDO, DARK, "Redo", self.can_redo(), false).clicked() {
+                if small_button(ui, ICON_REDO, DARK, "Redo", self.can_redo(), false)
+                    .on_disabled_hover_text("Nothing to redo in the active model")
+                    .clicked()
+                {
                     self.redo();
                 }
             });
@@ -858,7 +887,10 @@ impl OmolaApp {
             });
         });
         group(ui, "Tools", |ui| {
-            if big_button(ui, ICON_CHECK_CIRCLE, GREEN, "Check", !self.busy, false).clicked() {
+            if big_button(ui, ICON_CHECK_CIRCLE, GREEN, "Check", !self.busy, false)
+                .on_disabled_hover_text("Wait for the current backend operation to finish")
+                .clicked()
+            {
                 self.check();
             }
             if big_button(ui, ICON_SAVE, BLUE, "Save", editable, false)
@@ -900,6 +932,7 @@ impl OmolaApp {
             let translate = place(ui, o, (6.0, 6.0, 90.0, 22.0), |ui| {
                 small_button(ui, ICON_BUILD, BLUE, "Translate", !self.busy, false)
                     .on_hover_text("Translate (build the model without simulating)")
+                    .on_disabled_hover_text("Wait for the current backend operation to finish")
             });
             if translate.clicked() {
                 self.translate();
@@ -907,12 +940,15 @@ impl OmolaApp {
             let simulate = place(ui, o, (6.0, 31.0, 90.0, 22.0), |ui| {
                 small_button(ui, ICON_PLAY_CIRCLE, BLUE, "Simulate", !self.busy, false)
                     .on_hover_text("Simulate (F9)")
+                    .on_disabled_hover_text("Wait for the current backend operation to finish")
             });
             if simulate.clicked() {
                 self.simulate();
             }
             let stop = place(ui, o, (6.0, 56.0, 90.0, 22.0), |ui| {
-                small_button(ui, ICON_CANCEL, DARK, "Stop", self.busy, false).on_hover_text("Stop")
+                small_button(ui, ICON_CANCEL, DARK, "Stop", self.busy, false)
+                    .on_hover_text("Stop")
+                    .on_disabled_hover_text("No backend operation is running")
             });
             if stop.clicked() {
                 self.worker.cancel();
@@ -927,6 +963,7 @@ impl OmolaApp {
                     false,
                 )
                 .on_hover_text("Simulate once per value of one parameter")
+                .on_disabled_hover_text("Wait for the current backend operation to finish")
             });
             if sweep.clicked() {
                 self.open_sweep_dialog();
@@ -997,7 +1034,11 @@ impl OmolaApp {
                     egui::Button::new("Save in Model").frame(false),
                 )
                 .on_hover_text("Store the setup in the experiment annotation of the model")
-                .on_disabled_hover_text("Open a user model to store the setup")
+                .on_disabled_hover_text(if self.pending_edit.is_some() {
+                    "Wait for the pending model edit to finish"
+                } else {
+                    "Open a user model to store the setup"
+                })
             });
             if store.clicked() {
                 self.save_setup_in_model();
@@ -1035,6 +1076,7 @@ impl OmolaApp {
                     false,
                 )
                 .on_hover_text("Remove every curve of the active diagram")
+                .on_disabled_hover_text("The active diagram has no curves")
             });
             if erase.clicked() {
                 self.erase_curves();
@@ -1063,6 +1105,7 @@ impl OmolaApp {
                     false,
                 )
                 .on_hover_text("Export selected curves over a time range or at specified times")
+                .on_disabled_hover_text("The active diagram has no curves")
             });
             if query.clicked() {
                 self.request_query_csv();
@@ -1095,9 +1138,18 @@ impl OmolaApp {
 
     fn tools_ribbon(&mut self, ui: &mut egui::Ui) {
         group(ui, "Backend", |ui| {
-            if big_button(ui, ICON_SETTINGS, DARK, "Locate\nOMC", true, false).clicked() {
-                self.worker.submit(crate::backend::Job::Doctor);
-                self.log_tab = crate::backend::LogTab::Version;
+            if big_button(
+                ui,
+                ICON_SETTINGS,
+                DARK,
+                "Locate\nOMC",
+                self.can_locate_omc(),
+                false,
+            )
+            .on_disabled_hover_text("Wait for the current backend operation to finish")
+            .clicked()
+            {
+                self.locate_omc();
             }
             if big_button(
                 ui,
@@ -1117,6 +1169,7 @@ impl OmolaApp {
                 .on_hover_text(
                     "Install Modelica Standard Library 4.1.0 and ModelicaReference with the OpenModelica package manager",
                 )
+.on_disabled_hover_text("Wait for the current backend operation to finish")
                 .clicked()
             {
                 self.worker.submit(crate::backend::Job::InstallLibraries);
@@ -1372,5 +1425,376 @@ mod tests {
             "the ribbon must not keep buttons that only log `{needle}`; remove the button \
              or wire it up"
         );
+    }
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+    use crate::app::BottomPane;
+    use crate::backend::{Event as WorkerEvent, Job, LogLevel, LogTab, Worker};
+    use egui::{Event, Modifiers, PointerButton, Pos2, Rect, Shape};
+
+    fn frame(
+        app: &mut OmolaApp,
+        ctx: &egui::Context,
+        events: Vec<Event>,
+        time: f64,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1500.0, 700.0))),
+            events,
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            app.ribbon_tabs(ui);
+            app.ribbon(ui);
+        });
+        output.textures_delta.clear();
+        output.shapes
+    }
+
+    fn text_point(shape: &Shape, needle: &str) -> Option<Pos2> {
+        match shape {
+            Shape::Text(t) if t.galley.text() == needle => Some(t.pos + t.galley.size() * 0.5),
+            Shape::Vec(shapes) => shapes.iter().find_map(|s| text_point(s, needle)),
+            _ => None,
+        }
+    }
+
+    fn label_pos(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Pos2 {
+        shapes
+            .iter()
+            .find_map(|s| text_point(&s.shape, needle))
+            .unwrap_or_else(|| panic!("missing ribbon label {needle}"))
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn click(app: &mut OmolaApp, ctx: &egui::Context, needle: &str, time: &mut f64) {
+        let shapes = frame(app, ctx, vec![], *time);
+        let pos = label_pos(&shapes, needle);
+        *time += 0.1;
+        frame(
+            app,
+            ctx,
+            vec![Event::PointerMoved(pos), button(pos, true)],
+            *time,
+        );
+        *time += 0.1;
+        frame(app, ctx, vec![button(pos, false)], *time);
+        *time += 0.1;
+    }
+
+    fn hover(
+        app: &mut OmolaApp,
+        ctx: &egui::Context,
+        needle: &str,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let shapes = frame(app, ctx, vec![], 0.0);
+        let pos = label_pos(&shapes, needle);
+        frame(app, ctx, vec![Event::PointerMoved(pos)], 0.1);
+        frame(app, ctx, vec![], 0.4);
+        frame(app, ctx, vec![], 1.0);
+        frame(app, ctx, vec![], 2.0)
+    }
+
+    fn shows(shapes: &[egui::epaint::ClippedShape], needle: &str) -> bool {
+        shapes
+            .iter()
+            .any(|s| text_point(&s.shape, needle).is_some())
+    }
+
+    #[test]
+    fn actual_disabled_stop_shows_why_no_operation_is_available() {
+        let (worker, _events, jobs) = Worker::replay_events();
+        let mut app = OmolaApp::with_worker(worker);
+        app.tab = RibbonTab::Simulation;
+        let known = hover(&mut app, &egui::Context::default(), "Remove diagram");
+        assert!(
+            shows(&known, "The plot window always keeps one diagram"),
+            "positive tooltip control"
+        );
+        let disabled = hover(&mut app, &egui::Context::default(), "Stop");
+        assert!(
+            shows(&disabled, "No backend operation is running"),
+            "disabled Stop must explain its state"
+        );
+        let mut time = 0.0;
+        click(&mut app, &egui::Context::default(), "Stop", &mut time);
+        assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn actual_locate_omc_reveals_version_output_even_when_logs_are_hidden() {
+        for hidden in [true, false] {
+            let (worker, events, jobs) = Worker::replay_events();
+            let mut app = OmolaApp::with_worker(worker);
+            app.tab = RibbonTab::Tools;
+            app.bottom_pane = BottomPane::Commands;
+            app.docks.bottom = !hidden;
+            let mut time = 0.0;
+            click(&mut app, &egui::Context::default(), "Locate", &mut time);
+            assert!(
+                matches!(jobs.try_recv(), Ok(Job::Doctor)),
+                "actual click must queue Doctor"
+            );
+            assert_eq!(app.log_tab, LogTab::Version);
+            assert!(app.docks.bottom, "Locate OMC must reveal result pane");
+            assert_eq!(app.bottom_pane, BottomPane::Logs);
+            events
+                .send(WorkerEvent::DoctorFinished(Ok((
+                    "replay version".into(),
+                    std::path::PathBuf::from("replay-omc"),
+                ))))
+                .unwrap();
+            app.handle_events();
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1500.0, 700.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    if app.docks.bottom {
+                        app.bottom_window(ui);
+                    }
+                },
+            );
+            output.textures_delta.clear();
+            assert!(shows(
+                &output.shapes,
+                "Backend: replay version\nCompiler: replay-omc"
+            ));
+            assert!(jobs.try_recv().is_err());
+        }
+    }
+
+    fn click_bottom(app: &mut OmolaApp, needle: &str, tabs: bool) {
+        let ctx = egui::Context::default();
+        let mut draw = |events, time| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1500.0, 700.0))),
+                    events,
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    if tabs {
+                        app.bottom_window(ui);
+                    } else {
+                        app.bottom_bar(ui);
+                    }
+                },
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let pos = label_pos(&draw(vec![], 0.0), needle);
+        draw(vec![Event::PointerMoved(pos), button(pos, true)], 0.1);
+        draw(vec![button(pos, false)], 0.2);
+    }
+
+    #[test]
+    fn actual_locate_omc_owns_pending_result_without_stealing_later_navigation() {
+        let (worker, events, jobs) = Worker::replay_events();
+        let mut app = OmolaApp::with_worker(worker);
+        app.tab = RibbonTab::Tools;
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        click(&mut app, &ctx, "Locate", &mut time);
+        assert!(matches!(jobs.try_recv(), Ok(Job::Doctor)));
+        // A second physical click before Busy is consumed must not queue another.
+        assert!(!app.busy && !app.can_locate_omc());
+        click(&mut app, &ctx, "Locate", &mut time);
+        assert!(jobs.try_recv().is_err());
+        for (tab, level, message) in [
+            (LogTab::Simulation, LogLevel::Info, "previous simulation"),
+            (LogTab::Translation, LogLevel::Error, "previous translation"),
+        ] {
+            events
+                .send(WorkerEvent::Log(tab, level, message.into()))
+                .unwrap();
+        }
+        events.send(WorkerEvent::Busy(true)).unwrap();
+        app.handle_events();
+        assert_eq!(app.log_tab, LogTab::Version);
+        assert!(app.docks.bottom && app.bottom_pane == BottomPane::Logs);
+        assert!(app
+            .logs
+            .iter()
+            .any(|entry| entry.text == "previous translation"));
+        events
+            .send(WorkerEvent::DoctorFinished(Ok((
+                "replay version".into(),
+                std::path::PathBuf::from("replay-omc"),
+            ))))
+            .unwrap();
+        events.send(WorkerEvent::Busy(false)).unwrap();
+        app.handle_events();
+        assert!(app.can_locate_omc());
+        assert_eq!(app.log_tab, LogTab::Version);
+        assert_eq!(app.omc_version.as_deref(), Some("replay version"));
+
+        // Each later choice is a real egui click; even a Doctor failure must
+        // stay in Version's log rather than reopen or replace the chosen view.
+        for (label, tabs) in [("Commands", false), ("Logs", false), ("Syntax", true)] {
+            click(&mut app, &ctx, "Locate", &mut time);
+            assert!(matches!(jobs.try_recv(), Ok(Job::Doctor)));
+            click_bottom(&mut app, label, tabs);
+            let chosen = (app.docks.bottom, app.bottom_pane, app.log_tab);
+            match label {
+                "Commands" => assert_eq!(app.bottom_pane, BottomPane::Commands),
+                "Logs" => assert!(!app.docks.bottom),
+                "Syntax" => assert_eq!(app.log_tab, LogTab::Syntax),
+                _ => unreachable!(),
+            }
+            events
+                .send(WorkerEvent::DoctorFinished(
+                    Err("replay unavailable".into()),
+                ))
+                .unwrap();
+            app.handle_events();
+            assert_eq!((app.docks.bottom, app.bottom_pane, app.log_tab), chosen);
+            assert!(app.can_locate_omc());
+            assert!(app
+                .logs
+                .iter()
+                .any(|entry| entry.text == "replay unavailable" && entry.tab == LogTab::Version));
+        }
+        app.busy = true;
+        click(&mut app, &ctx, "Locate", &mut time);
+        assert!(jobs.try_recv().is_err());
+    }
+
+    #[test]
+    fn actual_ribbon_disabled_controls_have_contextual_reasons() {
+        let busy = "Wait for the current backend operation to finish";
+        let no_curves = "The active diagram has no curves";
+        for (tab, plot, running, needle, expected) in [
+            (
+                RibbonTab::Graphics,
+                false,
+                false,
+                "Recent",
+                "No recently opened classes",
+            ),
+            (
+                RibbonTab::Graphics,
+                false,
+                false,
+                "Undo",
+                "Nothing to undo in the active model",
+            ),
+            (
+                RibbonTab::Graphics,
+                false,
+                false,
+                "Redo",
+                "Nothing to redo in the active model",
+            ),
+            (
+                RibbonTab::Documentation,
+                false,
+                false,
+                "Recent",
+                "No recently opened classes",
+            ),
+            (
+                RibbonTab::Text,
+                false,
+                false,
+                "Undo",
+                "Nothing to undo in the active model",
+            ),
+            (
+                RibbonTab::Text,
+                false,
+                false,
+                "Redo",
+                "Nothing to redo in the active model",
+            ),
+            (
+                RibbonTab::Simulation,
+                false,
+                false,
+                "Erase curves",
+                no_curves,
+            ),
+            (RibbonTab::Simulation, false, false, "Query CSV", no_curves),
+            (
+                RibbonTab::Simulation,
+                true,
+                false,
+                "Remove diagram",
+                "The plot window always keeps one diagram",
+            ),
+            (
+                RibbonTab::Simulation,
+                true,
+                false,
+                "Erase curves",
+                no_curves,
+            ),
+            (RibbonTab::Simulation, false, true, "Translate", busy),
+            (RibbonTab::Simulation, false, true, "Simulate", busy),
+            (RibbonTab::Simulation, false, true, "Sweep Parameters", busy),
+            (RibbonTab::Text, false, true, "Check", busy),
+            (RibbonTab::Tools, false, true, "Install", busy),
+        ] {
+            let (worker, _events, jobs) = Worker::replay_events();
+            let mut app = OmolaApp::with_worker(worker);
+            app.tab = tab;
+            app.plot_options = plot;
+            app.busy = running;
+            let shapes = hover(&mut app, &egui::Context::default(), needle);
+            assert!(
+                shows(&shapes, expected),
+                "{tab:?} {needle}: missing {expected}"
+            );
+            assert!(jobs.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn actual_representative_tab_routes_change_visible_state() {
+        let (worker, _events, jobs) = Worker::replay_events();
+        let mut app = OmolaApp::with_worker(worker);
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        click(&mut app, &ctx, "Graphics", &mut time);
+        assert_eq!(app.tab, RibbonTab::Graphics);
+        click(&mut app, &ctx, "Icon", &mut time);
+        assert_eq!(app.graphics_layer, Layer::Icon);
+        click(&mut app, &ctx, "Diagram", &mut time);
+        assert_eq!(app.graphics_layer, Layer::Diagram);
+        click(&mut app, &ctx, "Documentation", &mut time);
+        assert_eq!(app.tab, RibbonTab::Documentation);
+        click(&mut app, &ctx, "Info", &mut time);
+        assert_eq!(app.doc_view, DocView::InfoSource);
+        click(&mut app, &ctx, "Text", &mut time);
+        assert_eq!(app.tab, RibbonTab::Text);
+        click(&mut app, &ctx, "Find", &mut time);
+        assert!(app.find_open);
+        click(&mut app, &ctx, "Simulation", &mut time);
+        assert_eq!(app.tab, RibbonTab::Simulation);
+        click(&mut app, &ctx, "Setup", &mut time);
+        assert!(app.show_setup);
+        click(&mut app, &ctx, "New diagram", &mut time);
+        assert_eq!(app.diagrams.len(), 2);
+        click(&mut app, &ctx, "Remove diagram", &mut time);
+        assert_eq!(app.diagrams.len(), 1);
+        click(&mut app, &ctx, "Tools", &mut time);
+        assert_eq!(app.tab, RibbonTab::Tools);
+        assert!(jobs.try_recv().is_err());
     }
 }
