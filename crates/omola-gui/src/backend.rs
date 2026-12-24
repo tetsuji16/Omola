@@ -184,6 +184,10 @@ pub struct ClassContext {
     pub other_sources: Vec<String>,
 }
 
+/// Opaque identity of an asynchronous UI operation, echoed by the worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestId(pub u64);
+
 pub enum Job {
     /// Locate OMC and report its version.
     Doctor,
@@ -247,6 +251,7 @@ pub enum Job {
         libraries: Vec<LibrarySpec>,
     },
     EditModel {
+        request_id: RequestId,
         doc_text: String,
         file_name: String,
         class: String,
@@ -330,6 +335,7 @@ pub enum Event {
         result: Result<(), String>,
     },
     ModelEdited {
+        request_id: RequestId,
         class: String,
         result: Result<String, String>,
     },
@@ -345,6 +351,21 @@ pub struct Worker {
 }
 
 impl Worker {
+    #[cfg(test)]
+    pub fn replay_events() -> (Self, Sender<Event>, Receiver<Job>) {
+        let (jobs, job_rx) = mpsc::channel();
+        let (event_tx, events) = mpsc::channel();
+        (
+            Self {
+                jobs,
+                events,
+                cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            },
+            event_tx,
+            job_rx,
+        )
+    }
+
     /// Spawn the worker. `wake` is called after every event so the UI repaints.
     pub fn spawn(work_root: PathBuf, wake: impl Fn() + Send + 'static) -> Self {
         let (jobs, job_rx) = mpsc::channel::<Job>();
@@ -749,6 +770,7 @@ fn run_job(
             send(Event::Command(format!("{text}\n{output}")));
         }
         Job::EditModel {
+            request_id,
             doc_text,
             file_name,
             class,
@@ -793,7 +815,11 @@ fn run_job(
                     + begin;
                 Ok(output[begin..end].trim().to_owned())
             });
-            send(Event::ModelEdited { class, result });
+            send(Event::ModelEdited {
+                request_id,
+                class,
+                result,
+            });
         }
     }
 }
@@ -848,7 +874,10 @@ fn fail_job(job: Job, message: String, send: &dyn Fn(Event)) {
         }),
         Job::LoadIcon { class, .. } => send(Event::Icon(class, Err(message))),
         Job::Command { text, .. } => send(Event::Command(format!("{text}\n  {message}"))),
-        Job::EditModel { class, .. } => send(Event::ModelEdited {
+        Job::EditModel {
+            request_id, class, ..
+        } => send(Event::ModelEdited {
+            request_id,
             class,
             result: Err(message),
         }),
