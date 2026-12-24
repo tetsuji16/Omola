@@ -523,6 +523,8 @@ pub struct OmolaApp {
     /// Text of the document when the running edit was submitted: a result for an
     /// older text is not applied (G53).
     pub pending_edit_text: Option<String>,
+    /// Selection remap requested by an accepted component rename edit.
+    pub pending_rename_selection: Option<(String, String)>,
     /// The native "Save as" dialog that is still open belongs to a document whose
     /// index is no longer valid; its answer is ignored (G53).
     pub stale_save_as: bool,
@@ -687,6 +689,7 @@ impl OmolaApp {
             pending_result_copies: 0,
             result_copy_close_warned: false,
             pending_edit_text: None,
+            pending_rename_selection: None,
             stale_save_as: false,
             edit_close_warned: false,
             rename_dialog: None,
@@ -835,8 +838,6 @@ impl OmolaApp {
                     }
                 }
                 Event::ModelEdited { class, result } => {
-                    self.pending_placement = None;
-                    self.selected_connection = None;
                     self.handle_model_edited_event(Event::ModelEdited { class, result });
                 }
             }

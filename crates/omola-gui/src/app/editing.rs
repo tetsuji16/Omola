@@ -4,21 +4,26 @@ use super::*;
 
 impl OmolaApp {
     /// Apply graphical edits to a user-owned class through OMC.
-    pub fn apply_edit(&mut self, class: &str, ops: Vec<EditOp>) {
+    pub fn apply_edit(&mut self, class: &str, ops: Vec<EditOp>) -> bool {
         if !self.is_user_class(class) {
-            return self.error(LogTab::Syntax, "Library classes are read-only".into());
+            self.error(LogTab::Syntax, "Library classes are read-only".into());
+            return false;
         }
         if self.pending_edit.is_some() {
-            return self.error(LogTab::Syntax, "A model edit is already running".into());
+            self.error(LogTab::Syntax, "A model edit is already running".into());
+            return false;
         }
         let Some(doc) = self.doc_of(class) else {
-            return;
+            return false;
         };
-        self.pending_edit = Some(class.to_owned());
-        self.pending_edit_text = Some(self.documents[doc].text.clone());
+        let rename = match ops.as_slice() {
+            [EditOp::RenameComponent { old, new }] => Some((old.clone(), new.clone())),
+            _ => None,
+        };
+        let text = self.documents[doc].text.clone();
         let libs = self.loaded_specs();
-        self.worker.submit(Job::EditModel {
-            doc_text: self.documents[doc].text.clone(),
+        if !self.worker.try_submit(Job::EditModel {
+            doc_text: text.clone(),
             file_name: self.documents[doc]
                 .path
                 .as_ref()
@@ -26,7 +31,28 @@ impl OmolaApp {
             class: class.to_owned(),
             ops,
             libraries: libs,
-        });
+        }) {
+            self.error(
+                LogTab::Syntax,
+                "Could not queue the model edit: worker stopped.".into(),
+            );
+            return false;
+        }
+        self.pending_edit = Some(class.to_owned());
+        self.pending_edit_text = Some(text);
+        self.pending_rename_selection = rename;
+        true
+    }
+
+    /// Submit the rename against the class captured by the dialog, not the current tab.
+    pub fn submit_component_rename(&mut self, dialog: RenameDialog) {
+        self.apply_edit(
+            &dialog.class,
+            vec![EditOp::RenameComponent {
+                old: dialog.old,
+                new: dialog.new_text,
+            }],
+        );
     }
 
     pub fn delete_selected_component(&mut self) {
@@ -42,10 +68,34 @@ impl OmolaApp {
         let Some(Loadable::Ready(diagram)) = self.model_diagrams.get(&class) else {
             return;
         };
+        if !diagram
+            .components
+            .iter()
+            .any(|component| component.name == name)
+        {
+            return;
+        }
         let ops = crate::diagram::delete_component_ops(diagram, &name);
-        if ops.len() > 1 {
-            self.apply_edit(&class, ops);
+        if self.apply_edit(&class, ops) {
             self.selected_component = None;
+        }
+    }
+
+    /// A modeless dialog must not survive the end of its owner's source lifetime.
+    pub(super) fn invalidate_model_dialogs(&mut self, classes: &[String]) {
+        if self
+            .rename_dialog
+            .as_ref()
+            .is_some_and(|dialog| classes.contains(&dialog.class))
+        {
+            self.rename_dialog = None;
+        }
+        if self
+            .parameter_dialog
+            .as_ref()
+            .is_some_and(|dialog| classes.contains(&dialog.class))
+        {
+            self.parameter_dialog = None;
         }
     }
 
@@ -112,6 +162,8 @@ impl OmolaApp {
         let Some(replacement) = replacement else {
             return;
         };
+        // Replacing source can change component identities and connection ordering.
+        self.clear_diagram_interaction();
         self.documents[doc].text = replacement;
         self.user_text_changed(doc);
         self.model_diagrams.remove(&class);
@@ -129,6 +181,10 @@ impl OmolaApp {
         self.pending_edit = None;
         self.edit_close_warned = false;
         let submitted = self.pending_edit_text.take();
+        let rename = self.pending_rename_selection.take();
+        if self.active.as_deref() == Some(&class) {
+            self.pending_placement = None;
+        }
         match result {
             Ok(source) => {
                 if let Some(doc) = self.doc_of(&class) {
@@ -149,6 +205,14 @@ impl OmolaApp {
                         self.record_undo_snapshot(doc, old_text);
                         self.documents[doc].text = updated;
                         self.user_text_changed(doc);
+                        if self.active.as_deref() == Some(&class) {
+                            self.selected_connection = None;
+                            if let Some((old, new)) = rename {
+                                if self.selected_component.as_deref() == Some(&old) {
+                                    self.selected_component = Some(new);
+                                }
+                            }
+                        }
                         self.model_diagrams.remove(&class);
                         self.icons.remove(&class);
                         self.forget_instance(&class);

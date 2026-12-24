@@ -38,6 +38,7 @@ impl OmolaApp {
         self.active = Some(class.to_owned());
         if changed {
             self.reset_diagram_view();
+            self.clear_diagram_interaction();
         }
         if let Some(Loadable::Ready(page)) = self.docs.get(class) {
             let restriction = page.doc.restriction.clone();
@@ -74,8 +75,18 @@ impl OmolaApp {
                 self.navigate(&next);
             } else {
                 self.active = None;
+                self.clear_diagram_interaction();
             }
         }
+    }
+
+    // These names and indices belong to the previous model, not the next tab.
+    pub(super) fn clear_diagram_interaction(&mut self) {
+        self.selected_component = None;
+        self.selected_connection = None;
+        self.diagram_drag = None;
+        self.connection_drag = None;
+        self.pending_placement = None;
     }
 
     pub fn can_go_back(&self) -> bool {
