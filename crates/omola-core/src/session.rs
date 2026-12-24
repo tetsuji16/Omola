@@ -30,7 +30,8 @@ pub struct OmcSession {
     child: Child,
     stream: TcpStream,
     port_file: Option<PathBuf>,
-    log_file: Option<PathBuf>,
+    port_suffix: Option<String>,
+    _log_file: Option<SessionLog>,
     /// On Windows the process is put in a kill-on-close job object, so it ends with the
     /// workbench even when the workbench itself is killed.
     #[cfg(windows)]
@@ -41,17 +42,28 @@ impl OmcSession {
     /// Start `executable` in ZeroMQ interactive mode with `cwd` as its working directory
     /// and connect to it.
     pub fn start(executable: &Path, cwd: &Path) -> Result<Self, BackendError> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let suffix = format!(
-            "omola{}x{}",
+            "omola{}x{}x{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         );
+        if !port_file_paths(&suffix).is_empty() {
+            return Err(session_error(
+                "OMC port file already exists for this session".into(),
+            ));
+        }
         // OMC's own messages go to a log next to its working directory, so a start that
         // fails can say why. The file is small: OMC prints little in this mode.
         let log_path = cwd.join(format!("{suffix}.log"));
-        let log = std::fs::File::create(&log_path)?;
+        let stream = placeholder_stream()?;
+        // Declare ownership before handles so Windows closes them before removal on error.
+        let file = std::fs::File::create_new(&log_path)?;
+        let log_guard = SessionLog(log_path.clone());
+        let log = file;
         let mut command = Command::new(executable);
         command
             .arg("--interactive=zmq")
@@ -67,20 +79,21 @@ impl OmcSession {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        let child = command
-            .spawn()
-            .map_err(|source| BackendError::LaunchFailed {
-                executable: executable.to_path_buf(),
-                source,
-            })?;
+        let spawned = command.spawn();
+        drop(command);
+        let child = spawned.map_err(|source| BackendError::LaunchFailed {
+            executable: executable.to_path_buf(),
+            source,
+        })?;
         #[cfg(windows)]
         let job = crate::JobHandle::create().filter(|job| job.assign(&child));
         let mut session = Self {
             child,
             // Replaced below; a placeholder keeps `Drop` responsible for the child.
-            stream: placeholder_stream()?,
+            stream,
             port_file: None,
-            log_file: Some(log_path.clone()),
+            port_suffix: Some(suffix.clone()),
+            _log_file: Some(log_guard),
             #[cfg(windows)]
             _job: job,
         };
@@ -167,9 +180,24 @@ impl Drop for OmcSession {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        for file in [&self.port_file, &self.log_file].into_iter().flatten() {
+        if let Some(file) = &self.port_file {
             let _ = std::fs::remove_file(file);
+        } else if let Some(suffix) = &self.port_suffix {
+            // The child may have created an empty or unreadable port file before exit.
+            // Only clean up a unique matching path; never guess among multiple matches.
+            let paths = port_file_paths(suffix);
+            if let [file] = paths.as_slice() {
+                let _ = std::fs::remove_file(file);
+            }
         }
+    }
+}
+
+struct SessionLog(PathBuf);
+
+impl Drop for SessionLog {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -187,12 +215,13 @@ fn placeholder_stream() -> Result<TcpStream, BackendError> {
 /// OMC names its port file `openmodelica.<user>.port.<suffix>` on Unix and
 /// `openmodelica.port.<suffix>` on Windows, in its temp directory. The user name and the
 /// temp directory OMC picks can differ from ours (TMPDIR), so look for the suffix.
-fn find_port_file(suffix: &str) -> Option<(PathBuf, String)> {
+fn port_file_paths(suffix: &str) -> Vec<PathBuf> {
     let mut dirs = vec![std::env::temp_dir()];
     if cfg!(unix) {
         dirs.push(PathBuf::from("/tmp"));
     }
     let wanted = format!(".port.{suffix}");
+    let mut paths = Vec::new();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -202,15 +231,20 @@ fn find_port_file(suffix: &str) -> Option<(PathBuf, String)> {
             let name = name.to_string_lossy();
             if name.starts_with("openmodelica.") && name.ends_with(&wanted) {
                 let path = entry.path();
-                if let Ok(text) = std::fs::read_to_string(&path) {
-                    if !text.trim().is_empty() {
-                        return Some((path, text));
-                    }
+                if !paths.contains(&path) {
+                    paths.push(path);
                 }
             }
         }
     }
-    None
+    paths
+}
+
+fn find_port_file(suffix: &str) -> Option<(PathBuf, String)> {
+    port_file_paths(suffix).into_iter().find_map(|path| {
+        let text = std::fs::read_to_string(&path).ok()?;
+        (!text.trim().is_empty()).then_some((path, text))
+    })
 }
 
 /// ZMTP 3.0 greeting and NULL-mechanism READY exchange for a REQ socket.
@@ -389,7 +423,8 @@ mod tests {
             child: listener_child,
             stream,
             port_file: None,
-            log_file: None,
+            port_suffix: None,
+            _log_file: None,
             #[cfg(windows)]
             _job: None,
         };
@@ -397,6 +432,64 @@ mod tests {
         let long = "y".repeat(1000);
         assert_eq!(session.eval(&long).unwrap(), format!("echo:{long}"));
         assert_eq!(session.eval_string("big()").unwrap().len(), 100_000);
+    }
+
+    fn startup_fixture_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("omola-{name}-test-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn failed_launch_leaves_no_session_log() {
+        let dir = startup_fixture_dir("launch");
+        let result = OmcSession::start(&dir.join("missing-omc"), &dir);
+        let files = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(matches!(result, Err(BackendError::LaunchFailed { .. })));
+        assert_eq!(files, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_exit_removes_empty_port_and_log_and_keeps_diagnostic() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = startup_fixture_dir("exit");
+        let executable = dir.join("fake-omc");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+port="${TMPDIR:-/tmp}/openmodelica.omola-test.port.${2#-z=}"
+printf '%s' "$port" > port-path
+: > "$port"
+echo "fixture startup failure" >&2
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let result = OmcSession::start(&executable, &dir);
+        let port = std::fs::read_to_string(dir.join("port-path")).unwrap();
+        let port_exists = Path::new(&port).exists();
+        let logs_exist = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .any(|entry| entry.path().extension().is_some_and(|ext| ext == "log"));
+        // Clean up the fixture independently, including on the old implementation.
+        if port_exists {
+            std::fs::remove_file(&port).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            matches!(result, Err(BackendError::Io(e)) if e.to_string().contains("fixture startup failure"))
+        );
+        assert!(!port_exists, "empty startup port file was left behind");
+        assert!(!logs_exist, "startup log was left behind");
     }
 
     #[test]
