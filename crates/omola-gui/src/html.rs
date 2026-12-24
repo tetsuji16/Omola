@@ -282,7 +282,13 @@ pub fn decode_entities(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         let tail = &rest[amp..];
-        let semi = tail[..tail.len().min(12)].find(';');
+        // Scan only for the ASCII delimiter within the existing byte limit.
+        // Cutting the UTF-8 string at byte 12 can split a localized character.
+        let semi = tail
+            .as_bytes()
+            .iter()
+            .take(12)
+            .position(|&byte| byte == b';');
         if let Some(semi) = semi {
             let name = &tail[1..semi];
             if let Some(c) = entity(name) {
@@ -889,5 +895,46 @@ mod tests {
     #[test]
     fn decodes_numeric_entities() {
         assert_eq!(decode_entities("&#169; &#x3A9; &bogus; &"), "© Ω &bogus; &");
+    }
+}
+
+#[cfg(test)]
+mod unicode_entity_regression {
+    use super::*;
+
+    #[test]
+    fn literal_ampersands_before_unicode_never_cut_a_character() {
+        for unicode in ['é', 'あ', '😀'] {
+            for prefix in 0..12 {
+                let input = format!("&{}{unicode}{unicode}{unicode}&amp;", "a".repeat(prefix));
+                let expected = format!("&{}{unicode}{unicode}{unicode}&", "a".repeat(prefix));
+                assert_eq!(decode_entities(&input), expected, "{input:?}");
+            }
+        }
+        assert_eq!(decode_entities("測定&日本語あ"), "測定&日本語あ");
+        assert_eq!(
+            decode_entities("&abcdefghijklmnop; &日本語; &amp;"),
+            "&abcdefghijklmnop; &日本語; &"
+        );
+        assert_eq!(
+            decode_entities("A &amp; B &#x1F600; &unknown; &日本語あ &lt;"),
+            "A & B 😀 &unknown; &日本語あ <"
+        );
+    }
+
+    #[test]
+    fn literal_unicode_ampersands_are_preserved_in_documentation_text_and_attributes() {
+        let href = "https://example.test/?q=&日本語あ";
+        let src = "modelica://P/Resources/図.png?x=&日本語あ";
+        let blocks = parse(&format!(
+            r#"<p><a href="{href}">A &日本語あ</a><img src="{src}" alt="&日本語あ"></p>"#
+        ));
+        let Block::Paragraph(inlines) = &blocks[0] else {
+            panic!("expected paragraph")
+        };
+        assert!(inlines.iter().any(|i| matches!(i, Inline::Text{text,link:Some(link),..} if text=="A &日本語あ" && link==href)));
+        assert!(inlines.iter().any(
+            |i| matches!(i, Inline::Image(image) if image.src==src && image.alt=="&日本語あ")
+        ));
     }
 }
