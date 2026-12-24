@@ -472,6 +472,14 @@ impl Omc {
             format!("-override={}", overrides.join(","))
         };
         script.push_str(&user_sources_script(&sources));
+        // Verify the actual loaded version after the user source and its uses
+        // dependencies were processed, not just the requested selection.
+        for (name, version) in libraries {
+            script.push_str(&format!(
+                "if getVersion({name}) <> \"{version}\" then print(\"Error: exact library {name} {version} loaded version \" + getVersion({name}) + \"\\n\"); end if;\n",
+                version = modelica_string(version),
+            ));
+        }
         script.push_str(&simulate_call(class, &output_prefix, &config, &simflags)?);
         let (mut result, workspace, _cleanup) = self.run_script_in_temp(&script)?;
         // A simulation can complete after OMC ignores an override. Verify the
@@ -1394,7 +1402,9 @@ fn load_libraries_script(libraries: &[(String, String)]) -> Result<String, Backe
             )));
         }
         script.push_str(&format!(
-            "packageLoaded := loadModel({}, {{\"{}\"}});\nif not packageLoaded then print(getErrorString()); end if;\n",
+            "packageLoaded := loadModel({}, {{\"{}\"}}, requireExactVersion=true);\nif not packageLoaded then print(getErrorString()); print(\"Error: exact library {} {} could not be loaded\\n\"); end if;\n",
+            name,
+            modelica_string(version),
             name,
             modelica_string(version)
         ));

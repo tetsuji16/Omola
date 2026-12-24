@@ -103,6 +103,8 @@ struct FixtureResult {
     message: String,
     omc_version: Option<String>,
     libraries: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_solver: Option<String>,
     solver: Option<String>,
     solver_version: String,
     provenance: String,
@@ -194,10 +196,8 @@ pub fn run(args: &[String]) -> Result<(String, bool), BackendError> {
                 Some("check") => omc
                     .check_model(&source, class)
                     .map(|command| (command, None)),
-                Some("simulate") => {
-                    simulate_fixture(omc, &source, class, fixture.stop_time.unwrap_or(1.0))
-                        .map(|(command, temp)| (command, Some(temp)))
-                }
+                Some("simulate") => simulate_fixture(omc, &source, class, fixture)
+                    .map(|(command, temp)| (command, Some(temp))),
                 Some("translate") => translate_fixture(omc, &source, class)
                     .map(|(command, temp)| (command, Some(temp))),
                 Some("linearize") => linearize_fixture(
@@ -248,8 +248,19 @@ pub fn run(args: &[String]) -> Result<(String, bool), BackendError> {
                             result.message = message;
                         }
                     }
-                    result.solver = reported_solver(&command).or_else(|| fixture.solver.clone());
+                    result.solver = reported_solver(&command);
                     result.solver_version = solver_version(&result.solver);
+                    if fixture.operation.as_deref() == Some("simulate")
+                        && fixture.solver.is_some()
+                        && result.solver != fixture.solver
+                    {
+                        result.outcome = "fail".into();
+                        result.message = format!(
+                            "declared solver {:?} differs from backend-reported solver {:?}",
+                            fixture.solver, result.solver
+                        );
+                        result.numeric_comparison = None;
+                    }
                     drop(temp);
                 }
                 Err(_) if fixture.expected == "fail" => {
@@ -260,9 +271,9 @@ pub fn run(args: &[String]) -> Result<(String, bool), BackendError> {
                     result.outcome = "fail".into();
                     result.message = "expected backend failure but operation succeeded".into();
                 }
-                Err(_) => {
+                Err(error) => {
                     result.outcome = "fail".into();
-                    result.message = "backend operation failed unexpectedly".into();
+                    result.message = format!("backend operation failed unexpectedly: {error}");
                 }
             }
         }
@@ -495,6 +506,20 @@ fn validate_manifest(manifest: &Manifest, path: &Path) -> Result<(), BackendErro
                 return Err(invalid(&field("stop_time"), "must be finite"));
             }
         }
+        if fixture.expected != "skip" && fixture.operation.as_deref() == Some("simulate") {
+            if fixture
+                .solver
+                .as_deref()
+                .is_some_and(|method| !omola_core::SIMULATION_METHODS.contains(&method))
+            {
+                return Err(invalid(
+                    &field("solver"),
+                    "unsupported OpenModelica integration method",
+                ));
+            }
+            simulation_library_pins(fixture)
+                .map_err(|error| invalid(&field("libraries"), &error.to_string()))?;
+        }
         if let Some(comparison) = &fixture.comparison {
             if comparison.variables.is_empty()
                 || comparison.absolute_tolerance < 0.0
@@ -539,7 +564,8 @@ fn base_result(fixture: &Fixture, spec_version: &str, manifest_path: &Path) -> F
         message: String::new(),
         omc_version: None,
         libraries: fixture.libraries.clone(),
-        solver: fixture.solver.clone(),
+        requested_solver: fixture.solver.clone(),
+        solver: None,
         solver_version: "not reported".into(),
         provenance: fixture.provenance.clone(),
         license: fixture.license.clone(),
@@ -604,18 +630,51 @@ fn translate_fixture(
     ))
 }
 
+/// Simulate fixtures use explicit library/version pairs, not arbitrary textual labels.
+fn simulation_library_pins(fixture: &Fixture) -> Result<Vec<(String, String)>, BackendError> {
+    let mut seen = std::collections::BTreeSet::new();
+    let pins = fixture
+        .libraries
+        .iter()
+        .map(|label| {
+            let parts: Vec<_> = label.split_whitespace().collect();
+            if parts.len() != 2 || !seen.insert(parts[0]) {
+                return Err(BackendError::InvalidInput(format!(
+                    "simulation library must be a unique NAME VERSION pair: {label}"
+                )));
+            }
+            Ok((parts[0].to_owned(), parts[1].to_owned()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    omola_core::validate_library_pins(&pins)?;
+    Ok(pins)
+}
+
 fn simulate_fixture(
     omc: &Omc,
     source: &Path,
     class: &str,
-    stop_time: f64,
+    fixture: &Fixture,
 ) -> Result<(CommandResult, TempResult), BackendError> {
     let temp = temp_result()?;
-    let result = omc.simulate(
+    let libraries = simulation_library_pins(fixture)?;
+    let result = omc.simulate_project_model_with_parameters(
         source,
         class,
-        stop_time,
-        Some(&temp.directory.join("result")),
+        SimulationConfig {
+            stop_time: fixture.stop_time.unwrap_or(1.0),
+            start_time: None,
+            number_of_intervals: None,
+            csv_output: None,
+            tolerance: None,
+            method: fixture.solver.as_deref(),
+            result: Some(&temp.directory.join("result")),
+            result_file: None,
+            libraries: &libraries,
+            package_roots: &[],
+            parameters: &[],
+            initial: &[],
+        },
     )?;
     Ok((result, temp))
 }
@@ -1085,7 +1144,14 @@ fn render_markdown(report: &Report) -> String {
             fixture.message,
             fixture.omc_version.as_deref().unwrap_or("not run"),
             fixture.modelica_spec_version,
-            fixture.solver.as_deref().unwrap_or("not set"),
+            format_args!(
+                "{}{}",
+                fixture.solver.as_deref().unwrap_or("not reported"),
+                fixture
+                    .requested_solver
+                    .as_ref()
+                    .map_or_else(String::new, |method| format!(" (requested: {method})"))
+            ),
             fixture.solver_version,
             if fixture.libraries.is_empty() {
                 "none".into()
