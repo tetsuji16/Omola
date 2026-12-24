@@ -152,6 +152,28 @@ fn bridge_defaults_explicit_options_invalid_ranges_and_terminal_rows() {
         "preserve the post-event terminal sample: {at_stop:?}"
     );
 
+    let stdout = successful_stdout(fixture.bridge(
+        "uniform-interval",
+        &[
+            "--start-time",
+            "0.25",
+            "--stop-time",
+            "0.75",
+            "--output-interval",
+            "0.125",
+            "--method",
+            "Euler",
+        ],
+    ));
+    assert_eq!(solver_option(&stdout, "numberOfIntervals"), 4.0);
+    let uniform = fixture.read("uniform-interval");
+    let mut grid = uniform.time.clone();
+    grid.dedup();
+    assert_eq!(grid, [0.25, 0.375, 0.5, 0.625, 0.75]);
+    for (&time, &value) in uniform.time.iter().zip(uniform.series("y").unwrap()) {
+        assert!((value - (2.0 * time + 1.0)).abs() < 1e-8);
+    }
+
     for (index, (options, error)) in [
         (
             vec!["--start-time", "2", "--stop-time", "1"],
@@ -161,6 +183,11 @@ fn bridge_defaults_explicit_options_invalid_ranges_and_terminal_rows() {
             vec!["--tolerance", "1"],
             "tolerance must be greater than 0 and smaller than 1",
         ),
+        (
+            vec!["--stop-time", "1", "--output-interval", "0.3"],
+            "partial final interval",
+        ),
+        (vec!["--method", "Heun"], "Heun"),
         (
             vec!["--number-of-intervals", "4294967296"],
             "--number-of-intervals",

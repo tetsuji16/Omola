@@ -435,9 +435,80 @@ fn parse_finite_option(
 
 /// Resolve the two ways Dymola describes the output grid.
 ///
+/// Check the shortest round-tripping decimal values without a subtraction.
+/// This is only a secondary proof for translated intervals where binary
+/// subtraction loses precision. Checked arithmetic rejects unrepresentable
+/// cases instead of accepting an endpoint merely because it rounds the same.
+fn decimal_grid_matches(start: f64, stop: f64, interval: f64, count: u32) -> Option<bool> {
+    fn parts(value: f64) -> Option<(i128, i32)> {
+        let scientific = format!("{value:e}");
+        let (mantissa, exponent) = scientific.split_once('e')?;
+        let fraction_digits = mantissa.split_once('.').map_or(0, |(_, frac)| frac.len());
+        let exponent = exponent.parse::<i32>().ok()? - i32::try_from(fraction_digits).ok()?;
+        let significand = mantissa.replace('.', "").parse::<i128>().ok()?;
+        Some((significand, exponent))
+    }
+    let start = parts(start)?;
+    let stop = parts(stop)?;
+    let interval = parts(interval)?;
+    let exponent = start.1.min(stop.1).min(interval.1);
+    let align = |(significand, power): (i128, i32)| {
+        significand.checked_mul(10_i128.checked_pow(u32::try_from(power - exponent).ok()?)?)
+    };
+    Some(
+        align(start)?.checked_add(align(interval)?.checked_mul(i128::from(count))?)?
+            == align(stop)?,
+    )
+}
+
+/// OMC's numberOfIntervals describes a uniform grid. Do not round a genuinely
+/// non-integral ratio: that would silently move every requested sample.
+fn uniform_interval_count(start: f64, stop: f64, interval: f64) -> Result<u32, &'static str> {
+    let span = stop - start;
+    let ratio = span / interval;
+    let count = ratio.round();
+    if !start.is_finite()
+        || !stop.is_finite()
+        || !interval.is_finite()
+        || span <= 0.0
+        || interval <= 0.0
+        || !ratio.is_finite()
+        || count < 1.0
+        || count > f64::from(u32::MAX)
+    {
+        return Err("does not fit within the simulation time span");
+    }
+    // Reject grids whose step is smaller than the spacing of representable
+    // times on this interval; otherwise distinct requested samples may collide.
+    let resolution = (start.next_up() - start).max(stop - stop.next_down());
+    if interval < resolution {
+        return Err("output interval is smaller than the representable time resolution");
+    }
+    let reconstructed = interval.mul_add(count, start);
+    // Subtracting translated endpoints can lose precision (100 -> 100.3
+    // with a .1 interval). The shortest round-tripping decimals must agree
+    // exactly, and the fused binary endpoint can differ by at most one adjacent
+    // float (e.g. 100.1 + 3 * 0.1 is rounded one ULP below 100.4).
+    if (ratio - count).abs() > 4.0 * f64::EPSILON * count {
+        if !(stop.next_down()..=stop.next_up()).contains(&reconstructed)
+            || decimal_grid_matches(start, stop, interval, count as u32) != Some(true)
+        {
+            return Err("requires a partial final interval; this backend cannot preserve the requested output grid");
+        }
+        // When cancellation prevents using the interval count itself as evidence,
+        // the reconstructed endpoint must identify one unique count.
+        if interval.mul_add(count - 1.0, start) == stop
+            || interval.mul_add(count + 1.0, start) == stop
+        {
+            return Err("output interval count is ambiguous at the representable time resolution");
+        }
+    }
+    Ok(count as u32)
+}
+
 /// `--number-of-intervals` is OMC's own control. `--output-interval` is the Dymola
 /// `OutputInterval`, the spacing between result rows, which OMC expresses as a count:
-/// `round((stop - start) / outputInterval)`. Both may be given; they must agree,
+/// an integral `(stop - start) / outputInterval`. Both may be given; they must agree,
 /// because OMC can only follow one of them.
 fn output_sampling<'a>(
     values: &'a std::collections::HashMap<String, String>,
@@ -471,14 +542,13 @@ fn output_sampling<'a>(
                     "--output-interval needs a stop time later than the start time".into(),
                 ));
             }
-            let count = (span / length).round();
-            if count < 1.0 || count > f64::from(u32::MAX) {
-                return Err(BackendError::InvalidInput(format!(
-                    "--output-interval {length} does not fit between {} s and {stop_time} s",
-                    start_time.unwrap_or(0.0)
-                )));
-            }
-            Some(count as u32)
+            Some(
+                uniform_interval_count(start_time.unwrap_or(0.0), stop_time, length).map_err(
+                    |reason| {
+                        BackendError::InvalidInput(format!("--output-interval {length}: {reason}"))
+                    },
+                )?,
+            )
         }
         None => None,
     };
@@ -680,6 +750,60 @@ mod tests {
     #[test]
     fn output_interval_and_interval_count_must_agree() {
         // Dymola spells the grid as a spacing; OMC wants a count. 10 s / 0.1 s = 100.
+        assert_eq!(
+            output_sampling(&options(&[("--output-interval", "0.1")]), None, 0.3)
+                .unwrap()
+                .0,
+            Some(3)
+        );
+        assert!(
+            output_sampling(&options(&[("--output-interval", "0.3")]), None, 1.0)
+                .unwrap_err()
+                .to_string()
+                .contains("partial final interval")
+        );
+        let translated = options(&[("--output-interval", "0.1")]);
+        assert_eq!(
+            output_sampling(&translated, Some(100.0), 100.3).unwrap().0,
+            Some(3)
+        );
+        assert!(output_sampling(&translated, Some(100.0), 100.30000000000002).is_err());
+        let too_fine = options(&[("--output-interval", "0.1")]);
+        assert!(output_sampling(&too_fine, Some(1e16), 1e16 + 2.0)
+            .unwrap_err()
+            .to_string()
+            .contains("time resolution"));
+        assert_eq!(
+            output_sampling(
+                &options(&[("--output-interval", "1")]),
+                Some(9007199254740991.0),
+                9007199254740992.0
+            )
+            .unwrap()
+            .0,
+            Some(1)
+        );
+        assert_eq!(
+            output_sampling(&translated, Some(100.1), 100.4).unwrap().0,
+            Some(3)
+        );
+        assert!(output_sampling(&translated, Some(100.1), 100.4_f64.next_up()).is_err());
+        assert!(output_sampling(&translated, Some(100.1), 100.4_f64.next_down()).is_err());
+        let near_resolution = options(&[("--output-interval", "2.9")]);
+        assert!(output_sampling(&near_resolution, Some(1e16), 1e16 + 6.0)
+            .unwrap_err()
+            .to_string()
+            .contains("partial final interval"));
+        assert_eq!(
+            output_sampling(
+                &options(&[("--output-interval", "3")]),
+                Some(1e16),
+                1e16 + 6.0
+            )
+            .unwrap()
+            .0,
+            Some(2)
+        );
         let spacing = options(&[("--output-interval", "0.1")]);
         let (intervals, _) = output_sampling(&spacing, None, 10.0).unwrap();
         assert_eq!(intervals, Some(100));

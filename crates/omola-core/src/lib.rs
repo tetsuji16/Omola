@@ -106,68 +106,37 @@ pub const SIMULATION_METHODS: &[&str] = &[
     "qss",
 ];
 
-/// Dymola `__Dymola_Algorithm` names and the OMC `method` each one maps to.
-///
-/// The mapping is by solver family, which is what a script ported from Dymola
-/// expects: DASSL is OMC's `dassl`, CVODE its `cvode`, and the fixed-step explicit
-/// Euler, RK4 and Heun methods share OMC's `euler`, `rungekutta` and `rungekutta`.
-/// Every other name is an implicit or adaptive algorithm that OMC's `dassl` (the
-/// DASSL/IDA family) covers; `"auto"` lets OMC pick. A name that is not listed here
-/// is rejected instead of being guessed, because the integrators are not
-/// interchangeable. `none` is accepted only when nothing has to be integrated.
+/// Algorithm names mapped without substituting a different solver family or
+/// order. OMC's `rungekutta` is classical RK4, not Heun or RungeKutta34.
+/// Unmapped algorithms are rejected until their exact configuration is supported.
 pub const DYMOLA_METHOD_ALIASES: &[(&str, &str)] = &[
     ("dassl", "dassl"),
-    ("dassl2", "dassl"),
-    ("dasslrt", "dassl"),
     ("ida", "ida"),
     ("cvode", "cvode"),
     ("euler", "euler"),
-    ("heun", "rungekutta"),
     ("rk4", "rungekutta"),
     ("rungekutta", "rungekutta"),
-    ("rungekutta34", "rungekutta"),
-    ("radau", "dassl"),
-    ("radau2", "dassl"),
-    ("radau5", "dassl"),
-    ("lobatto", "dassl"),
-    ("dopri45", "dassl"),
-    ("dopri853", "dassl"),
-    ("dopri", "dassl"),
-    ("adams", "dassl"),
-    ("bdf", "dassl"),
-    ("implicitadams", "dassl"),
-    ("esdirk23a", "dassl"),
-    ("esdirk34a", "dassl"),
-    ("esdirk45a", "dassl"),
-    ("sdirk34", "dassl"),
-    ("trapezoid", "dassl"),
-    ("impeuler", "dassl"),
-    ("imprungekutta", "dassl"),
-    ("auto", "dassl"),
+    ("gbode", "gbode"),
+    ("symsolverssc", "symSolverSsc"),
+    ("qss", "qss"),
 ];
 
-/// Translate a Dymola `__Dymola_Algorithm` value into an OMC `method`.
-///
-/// Names are matched case-insensitively and `_`/`-` are ignored, so `Dassl`,
-/// `dassl2` and `Radau5` all work. `none` returns `Ok(None)`: the caller then omits
-/// `method=` and OMC still starts the solver it needs, which is the only honest
-/// behaviour for a model with continuous states. Unknown names list the accepted set.
+/// Translate an explicitly requested algorithm to an OMC method.
+/// Names are matched case-insensitively and underscores/hyphens are ignored.
+/// Omitting the method is handled by callers; explicit unsupported methods
+/// must not silently fall back to a default.
 pub fn dymola_method_alias(name: &str) -> Result<Option<&'static str>, BackendError> {
     let key: String = name
         .chars()
         .filter(|c| *c != '_' && *c != '-')
         .flat_map(char::to_lowercase)
         .collect();
-    if key == "none" {
-        return Ok(None);
-    }
     DYMOLA_METHOD_ALIASES
         .iter()
         .find(|(alias, _)| *alias == key)
         .map(|(_, method)| Some(*method))
         .ok_or_else(|| {
-            let mut names: Vec<&str> = DYMOLA_METHOD_ALIASES.iter().map(|(a, _)| *a).collect();
-            names.push("none");
+            let names: Vec<&str> = DYMOLA_METHOD_ALIASES.iter().map(|(a, _)| *a).collect();
             BackendError::InvalidInput(format!(
                 "unknown Dymola integration algorithm {name:?}; accepted names are {}",
                 names.join(", ")
@@ -1940,14 +1909,13 @@ mod tests {
     fn dymola_algorithm_names_map_to_the_omc_method_family() {
         assert_eq!(dymola_method_alias("Dassl").unwrap(), Some("dassl"));
         assert_eq!(dymola_method_alias("DASSL").unwrap(), Some("dassl"));
-        assert_eq!(dymola_method_alias("dassl2").unwrap(), Some("dassl"));
-        assert_eq!(dymola_method_alias("Radau5").unwrap(), Some("dassl"));
         assert_eq!(dymola_method_alias("CVode").unwrap(), Some("cvode"));
         assert_eq!(dymola_method_alias("Euler").unwrap(), Some("euler"));
         assert_eq!(dymola_method_alias("Rk4").unwrap(), Some("rungekutta"));
-        assert_eq!(dymola_method_alias("Heun").unwrap(), Some("rungekutta"));
-        // `none` means "no integrator requested": OMC still picks the one the model needs.
-        assert_eq!(dymola_method_alias("None").unwrap(), None);
+        for algorithm in ["Heun", "Radau5", "RungeKutta34", "Dassl2", "None", "auto"] {
+            let error = dymola_method_alias(algorithm).unwrap_err().to_string();
+            assert!(error.contains(algorithm), "{error}");
+        }
         let error = dymola_method_alias("simpson").unwrap_err().to_string();
         assert!(error.contains("unknown Dymola integration algorithm"));
         assert!(error.contains("dassl"));
