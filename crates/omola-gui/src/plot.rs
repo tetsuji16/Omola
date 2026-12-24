@@ -108,6 +108,44 @@ pub fn plotted_csv(time: &[f64], columns: &[(&str, &[f64])]) -> String {
     out
 }
 
+/// One selected curve from a particular simulation run.
+pub struct ComparisonCurve<'a> {
+    pub run_id: u64,
+    pub run_label: &'a str,
+    pub variable: &'a str,
+    pub time: &'a [f64],
+    pub values: &'a [f64],
+}
+
+/// Mixed-run plots have independent time grids. Export each curve in selection
+/// order, each of its stored samples in original order (including event sides).
+/// A zero-based sample_index disambiguates multiple samples at the same time.
+pub fn comparison_csv(curves: &[ComparisonCurve<'_>]) -> Result<String, String> {
+    let mut out = String::from("run_id,run_label,variable,sample_index,time,value\n");
+    for curve in curves {
+        if curve.time.is_empty() || curve.time.len() != curve.values.len() {
+            return Err(format!(
+                "Incomplete samples for run {}: {}",
+                curve.run_id, curve.variable
+            ));
+        }
+        for (index, (&time, &value)) in curve.time.iter().zip(curve.values).enumerate() {
+            write_record(
+                &mut out,
+                &[
+                    curve.run_id.to_string(),
+                    curve.run_label.to_owned(),
+                    curve.variable.to_owned(),
+                    index.to_string(),
+                    time.to_string(),
+                    value.to_string(),
+                ],
+            );
+        }
+    }
+    Ok(out)
+}
+
 /// One CSV record: fields with a comma, quote or line break are quoted, quotes doubled.
 fn write_record(out: &mut String, fields: &[String]) {
     for (index, field) in fields.iter().enumerate() {
