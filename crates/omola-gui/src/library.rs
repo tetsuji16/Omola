@@ -532,7 +532,7 @@ pub fn parse_sections(output: &str) -> BTreeMap<String, String> {
 /// What a documentation link points to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkTarget {
-    /// `modelica://A.B.C` without a path: another class.
+    /// `modelica:/A.B.C` or legacy `modelica://A.B.C` without a path: another class.
     Class(String),
     /// A local file (resource inside a library, or `file://`).
     File(PathBuf),
@@ -560,31 +560,15 @@ pub fn resolve_link(
     if let Some(path) = href.strip_prefix("file://") {
         return LinkTarget::File(PathBuf::from(path));
     }
-    if lower.starts_with("modelica://") {
-        let rest = &href["modelica://".len()..];
-        let (host, path) = match rest.find('/') {
-            Some(i) => (&rest[..i], Some(&rest[i + 1..])),
-            None => (rest, None),
+    // Modelica 3.7 uses modelica:/; retain the older modelica:// convention.
+    if lower.starts_with("modelica:/") {
+        let scheme_len = if lower.starts_with("modelica://") {
+            "modelica://".len()
+        } else {
+            "modelica:/".len()
         };
-        let host = host.split('#').next().unwrap_or(host);
-        match path.filter(|p| !p.is_empty()) {
-            None => return LinkTarget::Class(host.into()),
-            Some(path) => {
-                let mut segments = host.split('.');
-                let top = segments.next().unwrap_or_default();
-                let Some(root) = roots.get(top) else {
-                    return LinkTarget::Unsupported(href.into());
-                };
-                let mut file = root.clone();
-                for segment in segments {
-                    file.push(segment);
-                }
-                for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
-                    file.push(part);
-                }
-                return LinkTarget::File(file);
-            }
-        }
+        return resolve_modelica_link(&href[scheme_len..], roots)
+            .unwrap_or_else(|| LinkTarget::Unsupported(href.into()));
     }
     if href.contains("://") {
         return LinkTarget::Unsupported(href.into());
@@ -594,6 +578,105 @@ pub fn resolve_link(
         Some(root) => LinkTarget::File(root.join(href)),
         None => LinkTarget::Unsupported(href.into()),
     }
+}
+
+/// Decode one URI component exactly once as UTF-8. Raw UTF-8 and spaces are
+/// retained for older Modelica documentation which used literal file names.
+fn decode_uri_component(component: &str) -> Option<String> {
+    let mut result = Vec::with_capacity(component.len());
+    let bytes = component.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = |byte: u8| (byte as char).to_digit(16).map(|digit| digit as u8);
+            let high = hex(*bytes.get(i + 1)?)?;
+            let low = hex(*bytes.get(i + 2)?)?;
+            result.push(high * 16 + low);
+            i += 3;
+        } else {
+            result.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(result).ok()?;
+    (!decoded.chars().any(char::is_control)).then_some(decoded)
+}
+
+/// A decoded resource segment must remain one relative file name. Never
+/// reinterpret escaped separators, Windows path prefixes or parent components.
+fn resource_segment(raw: &str) -> Option<String> {
+    let decoded = decode_uri_component(raw)?;
+    if decoded.contains(['/', '\\']) {
+        return None;
+    }
+    let mut parts = Path::new(&decoded).components();
+    if matches!(parts.next(), Some(std::path::Component::Normal(_))) && parts.next().is_none() {
+        Some(decoded)
+    } else {
+        None
+    }
+}
+
+fn resolve_modelica_link(rest: &str, roots: &BTreeMap<String, PathBuf>) -> Option<LinkTarget> {
+    // Raw URI metadata is not part of the resource name. A literal '#'/'?'
+    // in a file name must be escaped as %23/%3F and is decoded later.
+    let rest = rest.split(['#', '?']).next()?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if host.is_empty() {
+        return None;
+    }
+    if path.is_empty() {
+        let class = decode_uri_component(host)?;
+        if class.contains(['/', '\\']) || class.is_empty() {
+            return None;
+        }
+        return Some(LinkTarget::Class(class));
+    }
+
+    let mut package = host.split('.');
+    let top = resource_segment(package.next()?)?;
+    let root = roots.get(&top)?;
+    let mut file = root.clone();
+    for segment in package {
+        file.push(resource_segment(segment)?);
+    }
+    for segment in path
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+    {
+        file.push(resource_segment(segment)?);
+    }
+    resource_within_root(root, &file).then_some(LinkTarget::File(file))
+}
+
+/// Keep historical lexical resolution of missing resources, but refuse existing
+/// symlinks/ancestors that resolve outside the package's actual root. A package
+/// root may itself be a symlink (e.g. an installed library alias).
+fn resource_within_root(root: &Path, file: &Path) -> bool {
+    use std::io::ErrorKind;
+    let canonical_root = match root.canonicalize() {
+        Ok(root) => root,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            // A missing library is normally shown as a missing resource. A
+            // dangling symlink, however, is not a trustworthy library root.
+            return matches!(root.symlink_metadata(), Err(error) if error.kind() == ErrorKind::NotFound);
+        }
+        Err(_) => return false,
+    };
+    // If the final target is absent, check the nearest existing ancestor so a
+    // symlink pointing outside cannot be used even for a not-yet-existing file.
+    for ancestor in file.ancestors() {
+        match ancestor.symlink_metadata() {
+            Ok(_) => {
+                return ancestor
+                    .canonicalize()
+                    .is_ok_and(|resolved| resolved.starts_with(&canonical_root));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -856,5 +939,162 @@ mod tests {
             "Translate must not run the model"
         );
         assert!(translate_script("bad name;", &[], None, Path::new("/tmp")).is_err());
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod modelica_uri_regression {
+    use super::*;
+    use std::{
+        fs,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    pub(crate) struct Fixture(pub(crate) PathBuf);
+    impl Fixture {
+        pub(crate) fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let path = std::env::temp_dir().join(format!(
+                    "omola-uri-test-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                match fs::create_dir(&path) {
+                    Ok(()) => return Self(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn relocated_unicode_resource_resolves_in_both_modelica_uri_forms() {
+        let fixture = Fixture::new();
+        let original = fixture.0.join("original").join("Demo");
+        fs::create_dir_all(original.join("Resources")).unwrap();
+        fs::write(original.join("Resources/測定 データ.png"), b"image data").unwrap();
+        fs::write(original.join("Resources/literal%20#name.png"), b"literal").unwrap();
+        let moved = fixture.0.join("移動 project").join("Demo");
+        fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        fs::rename(&original, &moved).unwrap();
+        let roots = BTreeMap::from([("Demo".into(), moved.clone())]);
+        for uri in [
+            "modelica://Demo/Resources/測定 データ.png",
+            "modelica://Demo/Resources/%E6%B8%AC%E5%AE%9A%20%E3%83%87%E3%83%BC%E3%82%BF.png",
+            "modelica:/Demo/Resources/%e6%b8%ac%e5%ae%9a%20%e3%83%87%e3%83%bc%e3%82%bf.png",
+            "MODELICA:/Demo/Resources/測定%20データ.png#info",
+        ] {
+            let expected = moved.join("Resources/測定 データ.png");
+            let actual = resolve_link(uri, "Demo.Example", &roots);
+            assert_eq!(actual, LinkTarget::File(expected.clone()), "{uri}");
+            assert_eq!(fs::read(expected).unwrap(), b"image data");
+        }
+        assert_eq!(
+            resolve_link(
+                "modelica:/Demo/Resources/literal%2520%23name.png?query#info",
+                "Demo.Example",
+                &roots
+            ),
+            LinkTarget::File(moved.join("Resources/literal%20#name.png"))
+        );
+    }
+
+    #[test]
+    fn invalid_modelica_resource_segments_cannot_escape_package() {
+        let roots = BTreeMap::from([("Demo".into(), PathBuf::from("root/Demo"))]);
+        for uri in [
+            "modelica://Demo/Resources/bad%",
+            "modelica://Demo/Resources/bad%2",
+            "modelica://Demo/Resources/%zz",
+            "modelica://Demo/Resources/%FF",
+            "modelica://Demo/Resources/%00",
+            "modelica://Demo/../outside",
+            "modelica:/Demo/%2e%2e/outside",
+            "modelica:/Demo/%2fetc/passwd",
+            "modelica:/Demo/Resources/a%5cb.png",
+            "modelica://Demo.%2e%2e/outside",
+            "modelica:///Demo/Resources/a.png",
+        ] {
+            assert_eq!(
+                resolve_link(uri, "Demo.Example", &roots),
+                LinkTarget::Unsupported(uri.into()),
+                "{uri}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_and_missing_targets_below_symlink_cannot_escape_package() {
+        use std::os::unix::fs::symlink;
+        let fixture = Fixture::new();
+        let root = fixture.0.join("Demo");
+        let outside = fixture.0.join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("secret.png"), b"outside").unwrap();
+        symlink(&outside, root.join("escape")).unwrap();
+        symlink(outside.join("not-there"), root.join("dangling")).unwrap();
+        fs::create_dir(root.join("Resources")).unwrap();
+        symlink(root.join("Resources"), root.join("alias")).unwrap();
+        let roots = BTreeMap::from([("Demo".into(), root.clone())]);
+        for uri in [
+            "modelica:/Demo/escape/secret.png",
+            "modelica:/Demo/escape/missing.png",
+            "modelica:/Demo/dangling",
+        ] {
+            assert_eq!(
+                resolve_link(uri, "Demo.Example", &roots),
+                LinkTarget::Unsupported(uri.into())
+            );
+        }
+        assert_eq!(
+            resolve_link("modelica:/Demo/alias/missing.png", "Demo.Example", &roots),
+            LinkTarget::File(root.join("alias/missing.png"))
+        );
+    }
+
+    #[test]
+    fn modelica_classes_and_non_modelica_links_keep_existing_routes() {
+        let root = PathBuf::from("root/Demo");
+        let roots = BTreeMap::from([("Demo".into(), root.clone())]);
+        for uri in [
+            "modelica:/Demo.Example#info",
+            "modelica://Demo.Example#diagram",
+        ] {
+            assert_eq!(
+                resolve_link(uri, "Demo.Example", &roots),
+                LinkTarget::Class("Demo.Example".into())
+            );
+        }
+        assert_eq!(
+            resolve_link(
+                "modelica:/Demo.Sub/Resources/image.png",
+                "Demo.Example",
+                &roots
+            ),
+            LinkTarget::File(root.join("Sub/Resources/image.png"))
+        );
+        for uri in ["https://example.test/a%20b", "mailto:a@example.test"] {
+            assert_eq!(
+                resolve_link(uri, "Demo.Example", &roots),
+                LinkTarget::External(uri.into())
+            );
+        }
+        assert_eq!(
+            resolve_link("literal%20.png", "Demo.Example", &roots),
+            LinkTarget::File(root.join("literal%20.png"))
+        );
+        assert_eq!(
+            resolve_link("file:///tmp/literal%20.png", "Demo.Example", &roots),
+            LinkTarget::File(PathBuf::from("/tmp/literal%20.png"))
+        );
     }
 }
