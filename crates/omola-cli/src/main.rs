@@ -269,6 +269,41 @@ pub(crate) fn simulate(args: &[String]) -> Result<String, BackendError> {
     ))
 }
 
+// Explicit output paths retain their existing caller-owned lifecycle. Automatic
+// output starts as an exclusive reservation; early errors leave no empty folder.
+// Keep nonempty failure artifacts (e.g. generated compiler logs) for diagnosis.
+fn with_output_directory<T>(
+    requested: Option<&String>,
+    kind: &str,
+    run: impl FnOnce(&std::path::Path) -> Result<T, BackendError>,
+) -> Result<T, BackendError> {
+    if let Some(path) = requested {
+        return run(&std::path::absolute(PathBuf::from(path))?);
+    }
+    with_automatic_output_directory(&std::env::current_dir()?, kind, run)
+}
+
+fn with_automatic_output_directory<T>(
+    parent: &std::path::Path,
+    kind: &str,
+    run: impl FnOnce(&std::path::Path) -> Result<T, BackendError>,
+) -> Result<T, BackendError> {
+    // Automatic persistent outputs are not scratch trees. Relinquish recursive
+    // cleanup before the compiler can write anything into the reservation.
+    let path = omola_core::TempDir::new_in(parent, kind)?.persist();
+    let result = run(&path);
+    if result.is_err() {
+        remove_empty_output_directory(&path);
+    }
+    result
+}
+
+fn remove_empty_output_directory(path: &std::path::Path) {
+    // Atomically remove only an empty directory. A compiler subprocess may
+    // still publish diagnostics after an error; never recursively delete them.
+    let _ = std::fs::remove_dir(path);
+}
+
 /// Translate a model with `buildModel` without running it (the CLI side of the GUI
 /// `Translate` button and of Dymola's `translateModel`).
 ///
@@ -341,20 +376,22 @@ pub(crate) fn translate(args: &[String]) -> Result<String, BackendError> {
         }
     }
     dependencies.push(model);
-    let directory = match values.get("--output") {
-        Some(path) => std::path::absolute(PathBuf::from(path))?,
-        None => std::env::current_dir()?.join(omola_core::unique_name("build")),
-    };
-    std::fs::create_dir_all(&directory)?;
-    let built =
-        Omc::discover()?.translate_with_sources(&dependencies, &libraries, &class, &directory)?;
-    Ok(format!(
-        "{}\nTranslation: succeeded\nExecutable: {}\nInit file: {}\nDirectory: {}\n",
-        built.omc_version,
-        built.executable.display(),
-        built.init_file.display(),
-        built.executable.parent().unwrap_or(&directory).display()
-    ))
+    with_output_directory(values.get("--output"), "build", |directory| {
+        std::fs::create_dir_all(directory)?;
+        let built = Omc::discover()?.translate_with_sources(
+            &dependencies,
+            &libraries,
+            &class,
+            directory,
+        )?;
+        Ok(format!(
+            "{}\nTranslation: succeeded\nExecutable: {}\nInit file: {}\nDirectory: {}\n",
+            built.omc_version,
+            built.executable.display(),
+            built.init_file.display(),
+            built.executable.parent().unwrap_or(directory).display()
+        ))
+    })
 }
 
 /// `omola linearize --model FILE.mo --class C [--time T] [--output DIR]`.
@@ -393,10 +430,6 @@ pub(crate) fn linearize(args: &[String]) -> Result<String, BackendError> {
             model.display()
         )));
     }
-    let directory = match values.get("--output") {
-        Some(path) => std::path::absolute(PathBuf::from(path))?,
-        None => std::env::current_dir()?.join(omola_core::unique_name("linearize")),
-    };
     let libraries = if std::fs::read_to_string(&model).is_ok_and(|text| text.contains("Modelica."))
         || class.starts_with("Modelica.")
     {
@@ -404,9 +437,16 @@ pub(crate) fn linearize(args: &[String]) -> Result<String, BackendError> {
     } else {
         Vec::new()
     };
-    let linear =
-        Omc::discover()?.linearize_with_sources(&[model], &libraries, &class, time, &directory)?;
-    Ok(linearization_report(&linear, time))
+    with_output_directory(values.get("--output"), "linearize", |directory| {
+        let linear = Omc::discover()?.linearize_with_sources(
+            &[model],
+            &libraries,
+            &class,
+            time,
+            directory,
+        )?;
+        Ok(linearization_report(&linear, time))
+    })
 }
 
 /// Dimensions, matrices and file of a linearization, one fact per line.
@@ -737,6 +777,59 @@ fn parse_named_overrides(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn automatic_output_empty_cleanup_preserves_entries_written_after_observation() {
+        let root = omola_core::TempDir::new_in(&std::env::temp_dir(), "cli-output-race").unwrap();
+        let path = omola_core::TempDir::new_in(root.path(), "linearize")
+            .unwrap()
+            .persist();
+        // Reproduce the exact former check-then-recursive-delete window:
+        // a writer creates a diagnostic after the directory looked empty.
+        assert!(std::fs::read_dir(&path).unwrap().next().is_none());
+        std::fs::write(path.join("late.log"), "late diagnostic").unwrap();
+        super::remove_empty_output_directory(&path);
+        assert_eq!(
+            std::fs::read_to_string(path.join("late.log")).unwrap(),
+            "late diagnostic"
+        );
+        let empty = omola_core::TempDir::new_in(root.path(), "build")
+            .unwrap()
+            .persist();
+        super::remove_empty_output_directory(&empty);
+        assert!(!empty.exists());
+    }
+
+    #[test]
+    fn automatic_output_lifetime_distinguishes_success_empty_failure_and_diagnostics() {
+        let root = omola_core::TempDir::new_in(&std::env::temp_dir(), "cli-output-test").unwrap();
+        let failed =
+            super::with_automatic_output_directory(root.path(), "linearize", |_directory| {
+                Err::<(), _>(super::BackendError::InvalidInput("early failure".into()))
+            });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+
+        let successful =
+            super::with_automatic_output_directory(root.path(), "linearize", |directory| {
+                Ok(directory.to_path_buf())
+            })
+            .unwrap();
+        assert!(successful.is_dir());
+
+        let mut diagnostic_path = None;
+        let failed =
+            super::with_automatic_output_directory(root.path(), "linearize", |directory| {
+                std::fs::write(directory.join("compiler.log"), "diagnostic")?;
+                diagnostic_path = Some(directory.to_path_buf());
+                Err::<(), _>(super::BackendError::InvalidInput("compiler failure".into()))
+            });
+        assert!(failed.is_err());
+        assert_eq!(
+            std::fs::read_to_string(diagnostic_path.unwrap().join("compiler.log")).unwrap(),
+            "diagnostic"
+        );
+    }
+
     use super::*;
 
     #[test]
