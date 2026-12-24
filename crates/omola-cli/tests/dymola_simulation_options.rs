@@ -1,23 +1,17 @@
+mod support;
 use std::{
     fs,
-    path::PathBuf,
     process::{Command, Output},
-    time::{SystemTime, UNIX_EPOCH},
 };
+use support::TestDir;
 
 use omola_core::mat::{read_csv_trajectory_file, TrajectoryResult};
 
-struct Fixture(PathBuf);
+struct Fixture(TestDir);
 
 impl Fixture {
     fn new() -> Self {
-        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        let path = std::env::temp_dir().join(format!(
-            "omola-dymola-simulation-{}-{}",
-            std::process::id(),
-            timestamp.as_nanos()
-        ));
-        fs::create_dir(&path).unwrap();
+        let path = TestDir::new("dymola-simulation");
         fs::write(
             path.join("D04Timing.mo"),
             r#"model D04Timing
@@ -59,12 +53,6 @@ end D04Timing;
 
     fn read(&self, prefix: &str) -> TrajectoryResult {
         read_csv_trajectory_file(&self.0.join(format!("{prefix}_res.csv"))).unwrap()
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
