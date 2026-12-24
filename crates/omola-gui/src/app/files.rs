@@ -229,7 +229,7 @@ impl OmolaApp {
         if self
             .pending_edit
             .as_ref()
-            .is_some_and(|c| classes.contains(c))
+            .is_some_and(|pending| pending.document_id == self.documents[doc].id)
         {
             return self.error(LogTab::Syntax, "A model edit is still running.".into());
         }
@@ -448,6 +448,10 @@ impl OmolaApp {
     pub fn user_text_changed(&mut self, doc: usize) {
         if let Some(d) = self.documents.get_mut(doc) {
             d.dirty = true;
+            d.revision = d
+                .revision
+                .checked_add(1)
+                .expect("source revision exhausted");
         }
         let before: Vec<String> = self
             .user_classes

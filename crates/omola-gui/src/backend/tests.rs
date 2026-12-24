@@ -249,6 +249,7 @@ fn set_experiment_keeps_other_annotations_with_real_omc() {
         std::env::temp_dir().join(format!("omola-gui-real-experiment-{}", std::process::id()));
     let worker = Worker::spawn(root.join("work"), || {});
     worker.submit(Job::EditModel {
+        request_id: crate::backend::RequestId(1),
             doc_text: "model M\n  Real x;\nequation\n  x = 1;\n  annotation(Icon(graphics = {Rectangle(extent = {{-100, -100}, {100, 100}})}), experiment(StopTime = 1));\nend M;\n".into(),
             file_name: "M.mo".into(),
             class: "M".into(),
@@ -558,6 +559,7 @@ fn edit_model_adds_component_with_real_omc() {
     let root = std::env::temp_dir().join(format!("omola-gui-edit-{}", std::process::id()));
     let worker = Worker::spawn(root.join("work"), || {});
     worker.submit(Job::EditModel {
+        request_id: crate::backend::RequestId(2),
         doc_text: "model A Real x; equation der(x)=-x; end A;".into(),
         file_name: "A.mo".into(),
         class: "A".into(),
@@ -739,6 +741,7 @@ fn diagram_edit_flow_with_real_omc() {
     let mut source = "model A end A;".to_owned();
 
     worker.submit(Job::EditModel {
+        request_id: crate::backend::RequestId(3),
         doc_text: source.clone(),
         file_name: "A.mo".into(),
         class: "A".into(),
@@ -770,6 +773,7 @@ fn diagram_edit_flow_with_real_omc() {
     );
 
     worker.submit(Job::EditModel {
+        request_id: crate::backend::RequestId(4),
         doc_text: source.clone(),
         file_name: "A.mo".into(),
         class: "A".into(),
@@ -790,6 +794,7 @@ fn diagram_edit_flow_with_real_omc() {
     assert!(source.contains("rotation = 90"), "{source}");
 
     worker.submit(Job::EditModel {
+        request_id: crate::backend::RequestId(5),
         doc_text: source.clone(),
         file_name: "A.mo".into(),
         class: "A".into(),
@@ -835,6 +840,7 @@ fn diagram_edit_flow_with_real_omc() {
     assert!(outcome.result.series("firstOrder.y").is_some());
 
     worker.submit(Job::EditModel {
+        request_id: crate::backend::RequestId(6),
         doc_text: source.clone(),
         file_name: "A.mo".into(),
         class: "A".into(),
@@ -851,6 +857,7 @@ fn diagram_edit_flow_with_real_omc() {
     assert!(source.contains("connect(sine.y, filter.u)"), "{source}");
 
     worker.submit(Job::EditModel {
+        request_id: crate::backend::RequestId(7),
         doc_text: source.clone(),
         file_name: "A.mo".into(),
         class: "A".into(),
@@ -1006,4 +1013,62 @@ fn msl_browse_document_and_simulate_with_real_omc() {
         "drive never spun up"
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn failed_model_edit_preserves_the_request_id() {
+    let id = RequestId(654);
+    let events = std::cell::RefCell::new(Vec::new());
+    fail_job(
+        Job::EditModel {
+            request_id: id,
+            doc_text: "model A end A;".into(),
+            file_name: "A.mo".into(),
+            class: "A".into(),
+            ops: vec![],
+            libraries: vec![],
+        },
+        "OMC missing".into(),
+        &|event| events.borrow_mut().push(event),
+    );
+    assert!(events.borrow().iter().any(|event| matches!(event,Event::ModelEdited{request_id,class,result:Err(message)} if *request_id==id && class=="A" && message=="OMC missing")));
+}
+
+#[test]
+#[cfg(unix)]
+fn successful_model_edit_worker_echoes_request_id() {
+    let _env = FAKE_OMC.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!("omola-gui-edit-token-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let fake = root.join("fake-omc");
+    std::fs::write(&fake,"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'OpenModelica 1.27.1 (fake)'; exit 0; fi\nprintf 'OMOLA_EDIT_BEGIN\\nmodel A Real y; end A;\\nOMOLA_EDIT_END\\n'\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let previous = std::env::var_os("OMOLA_OMC");
+    std::env::set_var("OMOLA_OMC", &fake);
+    let worker = Worker::spawn(root.join("work"), || {});
+    let id = RequestId(789);
+    worker.submit(Job::EditModel {
+        request_id: id,
+        doc_text: "model A Real x; end A;".into(),
+        file_name: "A.mo".into(),
+        class: "A".into(),
+        ops: vec![],
+        libraries: vec![],
+    });
+    let (returned, class, result) = wait_for(&worker, 20, |event| match event {
+        Event::ModelEdited {
+            request_id,
+            class,
+            result,
+        } => Some((request_id, class, result)),
+        _ => None,
+    });
+    match previous {
+        Some(value) => std::env::set_var("OMOLA_OMC", value),
+        None => std::env::remove_var("OMOLA_OMC"),
+    }
+    assert_eq!(returned, id);
+    assert_eq!(class, "A");
+    assert_eq!(result.unwrap(), "model A Real y; end A;");
+    let _ = std::fs::remove_dir_all(root);
 }
