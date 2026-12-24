@@ -1,16 +1,10 @@
-use std::{fs, path::PathBuf, process::Command, time::SystemTime};
-struct Dir(PathBuf);
+mod support;
+use std::{fs, path::PathBuf, process::Command};
+use support::TestDir;
+struct Dir(TestDir);
 impl Dir {
     fn new() -> Self {
-        let p = std::env::temp_dir().join(format!(
-            "omola-multi-final-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&p).unwrap();
+        let p = TestDir::new("multi-final");
         Self(p)
     }
     fn run(&self, extra: &[&str]) -> std::process::Output {
@@ -37,11 +31,6 @@ impl Dir {
             .args(extra)
             .output()
             .unwrap()
-    }
-}
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
