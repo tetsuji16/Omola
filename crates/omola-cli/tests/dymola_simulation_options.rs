@@ -281,6 +281,19 @@ end D06Overrides;
     assert_eq!(trace.series("y").unwrap()[0], 62.5);
     let final_x = 3.0 * (-0.4_f64).exp();
     assert!((trace.series("part.x").unwrap().last().unwrap() - final_x).abs() < 1e-3);
+    let meta: serde_json::Value =
+        serde_json::from_slice(&fs::read(path.with_extension("json")).unwrap()).unwrap();
+    let observations = meta["override_observations"].as_array().unwrap();
+    assert_eq!(observations.len(), 5);
+    for row in observations {
+        let name = row["name"].as_str().unwrap();
+        assert_eq!(row["source"], "mat_first_stored_sample");
+        assert_eq!(row["observed_time"].as_f64(), Some(trace.time[0]));
+        assert_eq!(
+            row["observed_value"].as_f64(),
+            Some(trace.series(name).unwrap()[0])
+        );
+    }
     let original = fs::read(&path).unwrap();
     let sidecar = fs::read(path.with_extension("json")).unwrap();
     for (name, option) in [
