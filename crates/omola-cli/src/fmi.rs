@@ -755,6 +755,41 @@ fn parse_model_description(xml: &str) -> Result<FmuReport, BackendError> {
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| invalid("has no modelName"))?
         .to_owned();
+    if fmi_version == "1.0" {
+        // FMI 1.0 Model Exchange identifies the exported implementation
+        // with root modelIdentifier, not FMI 2.0 interface elements. FMI
+        // 1.0 Co-Simulation extends this schema with Implementation.
+        // References: FMI for ME 1.0 §3.1 and FMI for CS 1.0 §3.1.
+        for child in root.children().filter(roxmltree::Node::is_element) {
+            match child.tag_name().name() {
+                "Implementation" => return Err(invalid(
+                    "FMI 1.0 Co-Simulation Implementation is unsupported; only Model Exchange is supported",
+                )),
+                "ModelExchange" | "CoSimulation" | "ScheduledExecution" => return Err(invalid(
+                    "FMI 1.0 may not declare later-version interface elements",
+                )),
+                _ => {}
+            }
+        }
+        let identifier = root
+            .attribute("modelIdentifier")
+            .ok_or_else(|| invalid("FMI 1.0 Model Exchange requires root modelIdentifier"))?;
+        let mut bytes = identifier.bytes();
+        if !bytes
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+            || !bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return Err(invalid(
+                "FMI 1.0 root modelIdentifier must be a nonempty C identifier",
+            ));
+        }
+        return Ok(FmuReport {
+            fmi_version,
+            model_name,
+            interfaces: vec!["Model Exchange".into()],
+        });
+    }
     let mut interfaces = Vec::new();
     for child in root.children().filter(roxmltree::Node::is_element) {
         let tag = child.tag_name();
