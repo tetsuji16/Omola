@@ -384,13 +384,19 @@ pub(crate) fn translate(args: &[String]) -> Result<String, BackendError> {
             &class,
             directory,
         )?;
-        Ok(format!(
+        let mut report = format!(
             "{}\nTranslation: succeeded\nExecutable: {}\nInit file: {}\nDirectory: {}\n",
             built.omc_version,
             built.executable.display(),
             built.init_file.display(),
             built.executable.parent().unwrap_or(directory).display()
-        ))
+        );
+        let diagnostics = built.diagnostics();
+        if !diagnostics.is_empty() {
+            report.push_str(diagnostics);
+            report.push('\n');
+        }
+        Ok(report)
     })
 }
 
