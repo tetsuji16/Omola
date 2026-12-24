@@ -1,22 +1,14 @@
+mod support;
 use omola_core::mat::read_csv_trajectory_file;
 use std::{
     fs,
-    path::PathBuf,
     process::{Command, Output},
-    time::SystemTime,
 };
-struct Dir(PathBuf);
+use support::TestDir;
+struct Dir(TestDir);
 impl Dir {
     fn new() -> Self {
-        let p = std::env::temp_dir().join(format!(
-            "omola-scalar-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&p).unwrap();
+        let p = TestDir::new("scalar");
         Self(p)
     }
     fn run(&self, args: &[&str]) -> Output {
@@ -30,11 +22,6 @@ impl Dir {
         let result = self.run(args);
         assert!(result.status.success(), "{result:?}");
         String::from_utf8(result.stdout).unwrap()
-    }
-}
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
     }
 }
 #[test]
