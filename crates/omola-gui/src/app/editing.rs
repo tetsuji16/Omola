@@ -20,10 +20,19 @@ impl OmolaApp {
             [EditOp::RenameComponent { old, new }] => Some((old.clone(), new.clone())),
             _ => None,
         };
-        let text = self.documents[doc].text.clone();
+        let request_id = self.allocate_request_id();
+        let pending = PendingModelEdit {
+            request_id,
+            document_id: self.documents[doc].id,
+            revision: self.documents[doc].revision,
+            class: class.to_owned(),
+            source: self.documents[doc].text.clone(),
+            rename_selection: rename,
+        };
         let libs = self.loaded_specs();
         if !self.worker.try_submit(Job::EditModel {
-            doc_text: text.clone(),
+            request_id,
+            doc_text: pending.source.clone(),
             file_name: self.documents[doc]
                 .path
                 .as_ref()
@@ -38,9 +47,7 @@ impl OmolaApp {
             );
             return false;
         }
-        self.pending_edit = Some(class.to_owned());
-        self.pending_edit_text = Some(text);
-        self.pending_rename_selection = rename;
+        self.pending_edit = Some(pending);
         true
     }
 
@@ -175,20 +182,36 @@ impl OmolaApp {
     }
 
     pub(super) fn handle_model_edited_event(&mut self, event: Event) {
-        let Event::ModelEdited { class, result } = event else {
+        let Event::ModelEdited {
+            request_id,
+            class,
+            result,
+        } = event
+        else {
             return;
         };
-        self.pending_edit = None;
+        if !self
+            .pending_edit
+            .as_ref()
+            .is_some_and(|pending| pending.request_id == request_id && pending.class == class)
+        {
+            return;
+        }
+        let pending = self.pending_edit.take().expect("matching pending edit");
         self.edit_close_warned = false;
-        let submitted = self.pending_edit_text.take();
-        let rename = self.pending_rename_selection.take();
-        if self.active.as_deref() == Some(&class) {
+        let owner = self
+            .documents
+            .iter()
+            .position(|doc| doc.id == pending.document_id);
+        if self.active.as_deref() == Some(&class) && self.active_doc() == owner && owner.is_some() {
             self.pending_placement = None;
         }
         match result {
             Ok(source) => {
-                if let Some(doc) = self.doc_of(&class) {
-                    if submitted.is_some_and(|text| text != self.documents[doc].text) {
+                if let Some(doc) = owner {
+                    if pending.revision != self.documents[doc].revision
+                        || pending.source != self.documents[doc].text
+                    {
                         // The result was computed from an older text: applying it would
                         // drop what was typed (or undone) in the meantime.
                         self.warn(
@@ -205,9 +228,10 @@ impl OmolaApp {
                         self.record_undo_snapshot(doc, old_text);
                         self.documents[doc].text = updated;
                         self.user_text_changed(doc);
-                        if self.active.as_deref() == Some(&class) {
+                        if self.active.as_deref() == Some(&class) && self.active_doc() == Some(doc)
+                        {
                             self.selected_connection = None;
-                            if let Some((old, new)) = rename {
+                            if let Some((old, new)) = pending.rename_selection {
                                 if self.selected_component.as_deref() == Some(&old) {
                                     self.selected_component = Some(new);
                                 }
