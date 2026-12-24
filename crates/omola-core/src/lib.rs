@@ -752,16 +752,13 @@ impl Omc {
             .iter()
             .map(|path| readable_model(path))
             .collect::<Result<Vec<_>, _>>()?;
-        fs::create_dir_all(directory)?;
-        let directory = directory.canonicalize()?;
-        for stale in linear::candidate_files(&directory, class) {
-            if stale.is_file() {
-                fs::remove_file(&stale)?;
-            }
-        }
+        // OMC can generate either candidate name, plus incidental build artifacts.
+        // Never let it write into a user directory containing a model or old result.
+        let stage = TempDir::new("linearize")?;
+        let stage_path = stage.path.canonicalize()?;
         let mut script = format!(
             "clearMessages();\ncd(\"{}\");\n",
-            modelica_string(&directory.to_string_lossy())
+            modelica_string(&stage_path.to_string_lossy())
         );
         script.push_str(&load_libraries_script(libraries)?);
         script.push_str(&user_sources_script(&sources));
@@ -769,11 +766,34 @@ impl Omc {
             "omolaLinear := linearize({class}, stopTime={time:?});\nprint(\"OMOLA_LINEARIZE_RESULT:\" + omolaLinear.resultFile + \"\\n\");\nprint(\"OMOLA_LINEARIZE_MESSAGES:\" + omolaLinear.messages + \"\\n\");\nprint(getErrorString());\n"
         ));
         let result = self.run_query_script(&script)?;
-        let Some(file) = linear::candidate_files(&directory, class)
-            .into_iter()
-            .find(|path| path.is_file())
-        else {
-            let mut written: Vec<String> = fs::read_dir(&directory)?
+        let mut generated = Vec::new();
+        for candidate in linear::candidate_files(&stage_path, class) {
+            match fs::symlink_metadata(&candidate) {
+                Ok(metadata) if metadata.is_file() => generated.push(candidate),
+                Ok(_) => {
+                    return Err(BackendError::InvalidCompilerResponse {
+                        version: result.omc_version,
+                        output: format!(
+                            "linear model candidate is not a regular file: {}",
+                            candidate.display()
+                        ),
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(BackendError::Io(error)),
+            }
+        }
+        if generated.len() > 1 {
+            return Err(BackendError::InvalidCompilerResponse {
+                version: result.omc_version,
+                output: format!(
+                    "OMC wrote multiple ambiguous linear models in {}",
+                    stage_path.display()
+                ),
+            });
+        }
+        let Some(staged_file) = generated.pop() else {
+            let mut written: Vec<String> = fs::read_dir(&stage_path)?
                 .filter_map(|entry| entry.ok())
                 .map(|entry| entry.file_name().to_string_lossy().into_owned())
                 .filter(|name| {
@@ -786,24 +806,32 @@ impl Omc {
                 output: format!(
                     "{}\nOMC wrote no linear model file ({}) in {}; model, script and result files there: {}",
                     result.output,
-                    linear::candidate_files(&directory, class)
+                    linear::candidate_files(&stage_path, class)
                         .iter()
                         .filter_map(|path| path.file_name())
                         .map(|name| name.to_string_lossy().into_owned())
                         .collect::<Vec<_>>()
                         .join(" or "),
-                    directory.display(),
+                    stage_path.display(),
                     if written.is_empty() { "none".to_owned() } else { written.join(", ") }
                 ),
             });
         };
-        let text = fs::read_to_string(&file)?;
-        let model = linear::parse_linear_model(&text).map_err(|message| {
+        let bytes = fs::read(&staged_file)?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|error| BackendError::Io(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+        let model = linear::parse_linear_model(text).map_err(|message| {
             BackendError::InvalidCompilerResponse {
                 version: result.omc_version.clone(),
-                output: format!("{}: {message}\n{}", file.display(), result.output),
+                output: format!("{}: {message}\n{}", staged_file.display(), result.output),
             }
         })?;
+        let file = publish_linear_model(
+            directory,
+            staged_file.file_name().expect("linear model filename"),
+            &bytes,
+            |path, bytes| fs::write(path, bytes),
+        )?;
         Ok(Linearization {
             omc_version: result.omc_version,
             output: result.output,
@@ -1789,6 +1817,33 @@ fn simulate_call(
     Ok(call)
 }
 
+// Write into an owned directory on the destination filesystem and publish
+// atomically without replacing any existing entry. Unsupported hard links are
+// an explicit error, never a fallback to a racy or partially visible write.
+fn publish_linear_model(
+    directory: &Path,
+    name: &std::ffi::OsStr,
+    bytes: &[u8],
+    write: impl FnOnce(&Path, &[u8]) -> io::Result<()>,
+) -> Result<PathBuf, BackendError> {
+    fs::create_dir_all(directory)?;
+    let directory = directory.canonicalize()?;
+    let publish = TempDir::new_in(&directory, "linearize-publish")?;
+    let staged = publish.path().join("model.mo");
+    write(&staged, bytes)?;
+    let destination = directory.join(name);
+    fs::hard_link(&staged, &destination).map_err(|error| {
+        BackendError::Io(io::Error::new(
+            error.kind(),
+            format!(
+                "could not publish linear model {} atomically without overwriting: {error}",
+                destination.display()
+            ),
+        ))
+    })?;
+    Ok(destination)
+}
+
 fn absolute_output(path: &Path) -> Result<PathBuf, BackendError> {
     if path.is_absolute() {
         Ok(path.to_path_buf())
@@ -2725,6 +2780,198 @@ mod tests {
             assert_eq!(fs::read_to_string(path).unwrap(), "new");
             assert_eq!(fs::read_to_string(destination).unwrap(), "existing");
         }
+    }
+
+    #[test]
+    fn linearization_publishes_only_fresh_parsed_model_without_overwriting() {
+        let fixture = TempDir::new("linearize-publication").unwrap();
+        let fake_source = fixture.path.join("stand_in.rs");
+        let fake_executable = fixture.path.join(if cfg!(windows) {
+            "stand in.exe"
+        } else {
+            "stand in"
+        });
+        // Deterministic backend exercises the production script/cwd/publication
+        // boundary, not the numerical correctness of an actual OMC run.
+        fs::write(
+            &fake_source,
+            r#"
+use std::{env, fs, path::PathBuf, process};
+fn main() {
+    let arg = env::args().nth(1).unwrap();
+    if arg == "--version" { println!("Fake OMC 1.0"); return; }
+    let script = fs::read_to_string(arg).unwrap();
+    let cwd = script.lines().filter_map(|line|
+        line.strip_prefix("cd(\"").and_then(|line| line.strip_suffix("\");"))
+    ).last().unwrap().replace("\\\\", "\\").replace("\\\"", "\"");
+    let cwd = PathBuf::from(cwd);
+    fs::write(env::current_exe().unwrap().with_file_name("last-stage"), cwd.to_string_lossy().as_bytes()).unwrap();
+    if script.contains("linearize(Missing,") { return; }
+    let model = if script.contains("linearize(Malformed,") {
+        "not a valid linear model"
+    } else {
+        "model Linearized\nparameter Integer n = 1;\nparameter Integer m = 0;\nparameter Integer p = 0;\nparameter Real A[1,1] = [-1];\nparameter Real B[1,0] = zeros(1,0);\nparameter Real C[0,1] = zeros(0,1);\nparameter Real D[0,0] = zeros(0,0);\nend Linearized;\n"
+    };
+    let name = if script.contains("linearize(Alternate,") {
+        "linear_Alternate.mo"
+    } else {
+        "linearized_model.mo"
+    };
+    fs::write(cwd.join(name), model).unwrap();
+    if script.contains("linearize(Ambiguous,") {
+        fs::write(cwd.join("linear_Ambiguous.mo"), model).unwrap();
+    }
+    #[cfg(unix)]
+    if script.contains("linearize(Symlink,") {
+        fs::remove_file(cwd.join(name)).unwrap();
+        std::os::unix::fs::symlink("absent", cwd.join(name)).unwrap();
+    }
+    fs::write(cwd.join("incidental.c"), "private scratch").unwrap();
+    if script.contains("linearize(Failure,") { process::exit(7); }
+}
+"#,
+        )
+        .unwrap();
+        assert!(Command::new("rustc")
+            .args([
+                "--edition=2021",
+                fake_source.to_str().unwrap(),
+                "-o",
+                fake_executable.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+        let omc = Omc::with_executable(fake_executable);
+        let output = fixture.path.join("output with spaces");
+        fs::create_dir(&output).unwrap();
+        let source = output.join("linearized_model.mo");
+        let original = b"model Original\n Real x;\nequation der(x)=-x;\nend Original;\n";
+        fs::write(&source, original).unwrap();
+        let sentinel = output.join("unrelated.txt");
+        fs::write(&sentinel, "sentinel").unwrap();
+
+        let assert_stage_cleaned = || {
+            let stage = PathBuf::from(fs::read_to_string(fixture.path.join("last-stage")).unwrap());
+            assert_ne!(stage, output.canonicalize().unwrap());
+            assert!(!stage.exists(), "private stage remains: {stage:?}");
+        };
+        // Even if the backend writes a result before failing, or writes no
+        // result at all, the original source and unrelated files survive.
+        for class in ["Failure", "Missing", "Malformed", "Ambiguous", "Success"] {
+            let result =
+                omc.linearize_with_sources(std::slice::from_ref(&source), &[], class, 0.0, &output);
+            assert!(result.is_err(), "{class}: {result:?}");
+            if class == "Success" {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("without overwriting"));
+            }
+            assert_eq!(fs::read(&source).unwrap(), original);
+            assert_eq!(fs::read_to_string(&sentinel).unwrap(), "sentinel");
+            assert_eq!(fs::read_dir(&output).unwrap().count(), 2);
+            assert_stage_cleaned();
+        }
+        #[cfg(unix)]
+        {
+            assert!(omc
+                .linearize_with_sources(std::slice::from_ref(&source), &[], "Symlink", 0.0, &output)
+                .is_err());
+            assert_eq!(fs::read(&source).unwrap(), original);
+            assert_stage_cleaned();
+        }
+        // Both backend filename conventions work, and the report/file
+        // contain the same numeric result parsed from the fresh stage.
+        for (class, filename) in [
+            ("Success", "linearized_model.mo"),
+            ("Alternate", "linear_Alternate.mo"),
+        ] {
+            let fresh = fixture.path.join(class);
+            let linear = omc
+                .linearize_with_sources(std::slice::from_ref(&source), &[], class, 0.0, &fresh)
+                .unwrap();
+            assert_eq!(linear.file, fresh.canonicalize().unwrap().join(filename));
+            assert_eq!(linear.model.a, vec![vec![-1.0]]);
+            let bytes = fs::read(&linear.file).unwrap();
+            assert_eq!(
+                linear::parse_linear_model(std::str::from_utf8(&bytes).unwrap()).unwrap(),
+                linear.model
+            );
+            assert_eq!(fs::read_dir(&fresh).unwrap().count(), 1);
+            let repeated =
+                omc.linearize_with_sources(std::slice::from_ref(&source), &[], class, 0.0, &fresh);
+            assert!(repeated.is_err());
+            assert_eq!(fs::read(&linear.file).unwrap(), bytes);
+            assert_stage_cleaned();
+        }
+        // An alternative filename may be emitted alongside a previously
+        // existing, unrelated model; neither candidate is deleted.
+        let linear = omc
+            .linearize_with_sources(
+                std::slice::from_ref(&source),
+                &[],
+                "Alternate",
+                0.0,
+                &output,
+            )
+            .unwrap();
+        assert_eq!(
+            linear.file,
+            output.canonicalize().unwrap().join("linear_Alternate.mo")
+        );
+        assert_eq!(fs::read(&source).unwrap(), original);
+        assert_stage_cleaned();
+    }
+
+    #[test]
+    fn linear_model_atomic_publication_preserves_existing_entries_and_write_failures() {
+        let root = TempDir::new("linear-publication-failure").unwrap();
+        let destination = root.path.join("linearized_model.mo");
+        let unrelated = root.path.join("original.mo");
+        fs::write(&unrelated, b"untouched").unwrap();
+        let name = destination.file_name().unwrap();
+        let failure = publish_linear_model(&root.path, name, b"complete model", |path, _| {
+            assert!(!destination.exists(), "partial output became visible");
+            fs::write(path, b"partial")?;
+            Err(io::Error::other("injected write failure"))
+        });
+        assert!(failure.is_err());
+        assert!(!destination.exists());
+        assert_eq!(fs::read_dir(&root.path).unwrap().count(), 1);
+        let publish = || {
+            publish_linear_model(&root.path, name, b"complete model", |path, bytes| {
+                fs::write(path, bytes)
+            })
+        };
+        fs::hard_link(&unrelated, &destination).unwrap();
+        assert!(publish().is_err());
+        assert_eq!(fs::read(&destination).unwrap(), b"untouched");
+        fs::remove_file(&destination).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&unrelated, &destination).unwrap();
+            assert!(publish().is_err());
+            assert_eq!(fs::read(&destination).unwrap(), b"untouched");
+            fs::remove_file(&destination).unwrap();
+            std::os::unix::fs::symlink(root.path.join("missing.mo"), &destination).unwrap();
+            assert!(publish().is_err());
+            assert!(fs::symlink_metadata(&destination)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert!(!destination.exists());
+            fs::remove_file(&destination).unwrap();
+        }
+        fs::create_dir(&destination).unwrap();
+        assert!(publish().is_err());
+        assert!(destination.is_dir());
+        fs::remove_dir(&destination).unwrap();
+        let result = publish().unwrap();
+        assert_eq!(result, root.path.canonicalize().unwrap().join(name));
+        assert_eq!(fs::read(&destination).unwrap(), b"complete model");
+        assert_eq!(fs::read(&unrelated).unwrap(), b"untouched");
+        assert_eq!(fs::read_dir(&root.path).unwrap().count(), 2);
     }
 
     #[test]
