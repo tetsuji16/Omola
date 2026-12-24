@@ -2158,3 +2158,290 @@ fn query_csv_captures_result_selection_and_preserves_events_across_file_formats(
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn deleting_unconnected_component_queues_an_edit_and_preserves_history() {
+    use crate::diagram::{Diagram, PlacedComponent};
+    let dir = test_dir("delete-unconnected");
+    let (mut app, file, doc) = app_with_file(&dir, "A");
+    let before = "model A\n  Real x;\n  Real y;\nend A;\n";
+    let after = "model A\n  Real y;\nend A;\n";
+    app.documents[doc].text = before.into();
+    assert!(app.save_document(doc, false));
+    app.model_diagrams.insert(
+        "A".into(),
+        Loadable::Ready(Diagram {
+            components: vec![PlacedComponent {
+                name: "x".into(),
+                type_name: "Real".into(),
+                placement: Default::default(),
+                icon: None,
+                connectors: vec![],
+                parameters: Default::default(),
+            }],
+            ..Diagram::default()
+        }),
+    );
+    app.selected_component = Some("x".into());
+    app.delete_selected_component();
+    assert_eq!(app.pending_edit.as_deref(), Some("A"));
+    assert!(app.selected_component.is_none());
+    assert_eq!(app.pending_edit_text.as_deref(), Some(before));
+    // Controlled backend response: verify history and persistence at the actual app event boundary.
+    app.handle_model_edited_event(Event::ModelEdited {
+        class: "A".into(),
+        result: Ok(after.into()),
+    });
+    assert!(app.documents[doc].text.contains("Real y;"));
+    assert!(!app.documents[doc].text.contains("Real x;"));
+    app.undo();
+    assert_eq!(app.documents[doc].text, before);
+    app.redo();
+    assert!(!app.documents[doc].text.contains("Real x;"));
+    assert!(app.save_document(doc, false));
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(!saved.contains("Real x;"));
+    assert!(saved.contains("Real y;"));
+    let reopened = Document::open(file).unwrap();
+    assert_eq!(reopened.text, saved);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn switching_models_does_not_carry_component_selection_into_the_next_model() {
+    use crate::diagram::{Connection, Diagram, PlacedComponent};
+    let mut app = history_app();
+    app.documents
+        .push(Document::new_untitled("model B\n  Modelica.Blocks.Sources.Constant x;\n  Modelica.Blocks.Math.Gain g;\nequation\n  connect(x.y,g.u);\nend B;"));
+    app.refresh_outline();
+    app.selected_component = Some("x".into());
+    app.selected_connection = Some(0);
+    app.open_in_new_tab("B");
+    app.model_diagrams.insert(
+        "B".into(),
+        Loadable::Ready(Diagram {
+            components: vec![PlacedComponent {
+                name: "x".into(),
+                type_name: "Modelica.Blocks.Sources.Constant".into(),
+                placement: Default::default(),
+                icon: None,
+                connectors: vec![],
+                parameters: Default::default(),
+            }],
+            connections: vec![Connection {
+                from: "x.y".into(),
+                to: "g.u".into(),
+                points: vec![],
+                color: [0; 3],
+            }],
+            ..Diagram::default()
+        }),
+    );
+    let before = app.documents[1].text.clone();
+    app.delete_selected_component();
+    assert!(
+        app.pending_edit.is_none(),
+        "navigation must not submit a deletion in model B"
+    );
+    assert!(app.selected_component.is_none());
+    assert!(app.selected_connection.is_none());
+    assert_eq!(app.documents[1].text, before);
+    app.selected_component = Some("x".into());
+    app.selected_connection = Some(0);
+    app.close_tab("B");
+    assert!(app.selected_component.is_none());
+    assert!(app.selected_connection.is_none());
+    app.open_in_new_tab("B");
+    assert!(app.selected_component.is_none());
+    assert!(app.selected_connection.is_none());
+}
+
+#[test]
+fn deleting_connected_component_keeps_connection_cleanup_and_rejects_missing_selection() {
+    use crate::diagram::{Connection, Diagram, PlacedComponent};
+    let mut app = history_app();
+    let diagram = Diagram {
+        components: vec![PlacedComponent {
+            name: "x".into(),
+            type_name: "Real".into(),
+            placement: Default::default(),
+            icon: None,
+            connectors: vec![],
+            parameters: Default::default(),
+        }],
+        connections: vec![
+            Connection {
+                from: "x.y".into(),
+                to: "z.u".into(),
+                points: vec![],
+                color: [0; 3],
+            },
+            Connection {
+                from: "x2.y".into(),
+                to: "z2.u".into(),
+                points: vec![],
+                color: [0; 3],
+            },
+        ],
+        ..Diagram::default()
+    };
+    let ops = crate::diagram::delete_component_ops(&diagram, "x");
+    assert_eq!(ops.len(), 2);
+    assert!(matches!(&ops[0], EditOp::DeleteConnection { from, to } if from=="x.y" && to=="z.u"));
+    assert!(matches!(&ops[1], EditOp::DeleteComponent { name } if name=="x"));
+    app.model_diagrams
+        .insert("A".into(), Loadable::Ready(diagram));
+    app.selected_component = Some("x2".into());
+    app.delete_selected_component();
+    assert!(app.pending_edit.is_none());
+    app.selected_component = Some("x".into());
+    app.open_class("A");
+    assert_eq!(app.selected_component.as_deref(), Some("x"));
+    app.delete_selected_component();
+    assert_eq!(app.pending_edit.as_deref(), Some("A"));
+}
+
+#[test]
+fn rename_dialog_from_another_model_cannot_reassign_the_current_selection() {
+    let mut app = history_app();
+    app.documents[0].text = "model A\n  Real old;\nend A;\n".into();
+    app.documents.push(Document::new_untitled(
+        "model B\n  Real renamed;\n  Real keep;\nend B;",
+    ));
+    app.refresh_outline();
+    app.selected_component = Some("old".into());
+    let dialog = RenameDialog {
+        class: "A".into(),
+        old: "old".into(),
+        new_text: "renamed".into(),
+    };
+    app.open_in_new_tab("B");
+    app.selected_component = Some("keep".into());
+    app.submit_component_rename(dialog);
+    assert_eq!(app.pending_edit.as_deref(), Some("A"));
+    assert_eq!(app.selected_component.as_deref(), Some("keep"));
+    app.selected_connection = Some(3);
+    app.pending_placement = Some(("keep".into(), crate::diagram::Placement::default()));
+    let before = app.documents[1].text.clone();
+    app.handle_model_edited_event(Event::ModelEdited {
+        class: "A".into(),
+        result: Ok("model A\n  Real renamed;\nend A;".into()),
+    });
+    assert!(app.documents[0].text.contains("Real renamed;"));
+    assert_eq!(app.active.as_deref(), Some("B"));
+    assert_eq!(app.selected_component.as_deref(), Some("keep"));
+    assert_eq!(app.selected_connection, Some(3));
+    assert_eq!(
+        app.pending_placement
+            .as_ref()
+            .map(|(name, _)| name.as_str()),
+        Some("keep")
+    );
+    assert_eq!(app.documents[1].text, before);
+}
+
+#[test]
+fn rename_selection_is_remapped_only_on_accepted_success_and_if_still_selected() {
+    let mut app = history_app();
+    app.documents[0].text = "model A\n  Real old;\n  Real keep;\nend A;\n".into();
+    app.selected_component = Some("old".into());
+    let dialog = || RenameDialog {
+        class: "A".into(),
+        old: "old".into(),
+        new_text: "renamed".into(),
+    };
+    let outcome = || Event::ModelEdited {
+        class: "A".into(),
+        result: Ok("model A\n  Real renamed;\n  Real keep;\nend A;".into()),
+    };
+    app.submit_component_rename(dialog());
+    assert_eq!(app.selected_component.as_deref(), Some("old"));
+    app.submit_component_rename(RenameDialog {
+        new_text: "rejected_busy".into(),
+        ..dialog()
+    });
+    assert_eq!(app.selected_component.as_deref(), Some("old"));
+    app.handle_model_edited_event(Event::ModelEdited {
+        class: "A".into(),
+        result: Err("rename failed".into()),
+    });
+    assert_eq!(app.selected_component.as_deref(), Some("old"));
+    assert!(app.documents[0].text.contains("Real old;"));
+
+    app.submit_component_rename(dialog());
+    app.handle_model_edited_event(outcome());
+    assert_eq!(app.selected_component.as_deref(), Some("renamed"));
+    assert!(app.documents[0].text.contains("Real renamed;"));
+    app.undo();
+
+    app.selected_component = Some("old".into());
+    app.submit_component_rename(dialog());
+    app.selected_component = Some("keep".into());
+    app.handle_model_edited_event(outcome());
+    assert_eq!(app.selected_component.as_deref(), Some("keep"));
+
+    app.undo();
+    app.selected_component = Some("old".into());
+    app.submit_component_rename(dialog());
+    app.documents[0].text.push_str("// changed meanwhile");
+    app.handle_model_edited_event(outcome());
+    assert_eq!(app.selected_component.as_deref(), Some("old"));
+    assert!(app.documents[0].text.contains("changed meanwhile"));
+}
+
+#[test]
+fn modeless_edit_dialogs_are_invalidated_on_owner_close_or_source_change() {
+    let mut app = history_app();
+    app.documents[0].text = "model A\n  Real x;\nend A;\n".into();
+    app.rename_dialog = Some(RenameDialog {
+        class: "A".into(),
+        old: "x".into(),
+        new_text: "stale".into(),
+    });
+    app.open_parameter_dialog("A", "x", "Real");
+    app.documents
+        .push(Document::new_untitled("model B\nend B;"));
+    app.refresh_outline();
+    app.open_in_new_tab("B");
+    assert!(app.rename_dialog.is_some());
+    assert!(app.parameter_dialog.is_some());
+    app.close_document(0);
+    assert!(app.rename_dialog.is_none());
+    assert!(app.parameter_dialog.is_none());
+    app.documents
+        .push(Document::new_untitled("model A\n  Real x=2;\nend A;"));
+    app.refresh_outline();
+    app.open_in_new_tab("A");
+    assert!(app.rename_dialog.is_none());
+    assert!(app.parameter_dialog.is_none());
+    assert!(app.pending_edit.is_none());
+
+    app.rename_dialog = Some(RenameDialog {
+        class: "A".into(),
+        old: "x".into(),
+        new_text: "stale".into(),
+    });
+    app.open_parameter_dialog("A", "x", "Real");
+    let doc = app.active_doc().unwrap();
+    app.documents[doc].text = "model C\n  Real x=3;\nend C;".into();
+    app.user_text_changed(doc);
+    assert!(app.rename_dialog.is_none());
+    assert!(app.parameter_dialog.is_none());
+    assert!(app.documents[doc].text.contains("Real x=3;"));
+}
+
+#[test]
+fn history_source_replacement_invalidates_component_and_connection_selection() {
+    let mut app = history_app();
+    apply_snapshot_edit(&mut app, "model A\n  Real x;\nend A;");
+    app.selected_component = Some("x".into());
+    app.selected_connection = Some(0);
+    app.undo();
+    assert!(app.selected_component.is_none());
+    assert!(app.selected_connection.is_none());
+    app.selected_component = Some("old".into());
+    app.selected_connection = Some(1);
+    app.redo();
+    assert!(app.selected_component.is_none());
+    assert!(app.selected_connection.is_none());
+}

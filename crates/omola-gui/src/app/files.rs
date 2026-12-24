@@ -238,6 +238,7 @@ impl OmolaApp {
             .active
             .as_ref()
             .is_some_and(|a| classes.iter().any(|c| c == a));
+        self.invalidate_model_dialogs(&classes);
         for class in &classes {
             self.model_tabs.retain(|t| t != class);
             self.docs.remove(class);
@@ -270,7 +271,7 @@ impl OmolaApp {
         self.refresh_outline();
         if active_closed {
             self.active = None;
-            self.selected_component = None;
+            self.clear_diagram_interaction();
             if let Some(next) = self.model_tabs.last().cloned() {
                 self.open_class(&next);
             }
@@ -462,6 +463,7 @@ impl OmolaApp {
             .filter(|(_, &owner)| owner == doc)
             .map(|(c, _)| c.qualified_name.clone())
             .collect();
+        self.invalidate_model_dialogs(&edited);
         self.stale_instances.extend(edited);
         self.refresh_outline();
         // User-defined icons can change with the source, including nested component types.
