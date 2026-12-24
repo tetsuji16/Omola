@@ -92,3 +92,81 @@ relative_tolerance=0.0
         "{msg}"
     );
 }
+
+#[test]
+#[ignore = "requires real OpenModelica 1.27.x"]
+fn initialization_failure_reports_the_guard_without_publishing_a_partial_run() {
+    let model =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/compat/numerical/InitGuard.mo");
+    let dir = std::env::temp_dir().join(format!(
+        "omola-init-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&dir).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+    let run = |prefix: &str, value: &str| {
+        Command::new(env!("CARGO_BIN_EXE_omola"))
+            .current_dir(&dir)
+            .args(["simulate", "--model"])
+            .arg(&model)
+            .args([
+                "--class",
+                "InitGuard",
+                "--output",
+                prefix,
+                "--parameters",
+                value,
+                "--result-format",
+                "csv",
+                "--number-of-intervals",
+                "4",
+            ])
+            .output()
+            .unwrap()
+    };
+    // The valid model crosses zero later: the assertion is *only* an initial guard.
+    let ok = run("prior", "level=1");
+    assert!(ok.status.success(), "{ok:?}");
+    let prior = dir.join("prior_res.csv");
+    let metadata = dir.join("prior_res.json");
+    let trajectory = omola_core::mat::read_csv_trajectory_file(&prior).unwrap();
+    assert_eq!(trajectory.time.first(), Some(&0.0));
+    assert_eq!(trajectory.time.last(), Some(&1.0));
+    let y = trajectory.series("inventory").unwrap();
+    for (t, v) in trajectory.time.iter().zip(y) {
+        assert!((v - (1.0 - 2.0 * t)).abs() < 1e-8);
+    }
+    let prior_bytes = fs::read(&prior).unwrap();
+    let prior_metadata = fs::read(&metadata).unwrap();
+    let bad = run("retry", "level=-1");
+    assert!(!bad.status.success(), "{bad:?}");
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("OMOLA_D12_INIT_NONPOSITIVE"), "{stderr}");
+    assert!(!String::from_utf8_lossy(&bad.stdout).contains("Run metadata:"));
+    assert!(!dir.join("retry_res.csv").exists());
+    assert!(!dir.join("retry_res.json").exists());
+    assert_eq!(fs::read(&prior).unwrap(), prior_bytes);
+    assert_eq!(fs::read(&metadata).unwrap(), prior_metadata);
+    let retry = run("retry", "level=3");
+    assert!(retry.status.success(), "{retry:?}");
+    assert!(dir.join("retry_res.json").is_file());
+    let restored = omola_core::mat::read_csv_trajectory_file(&dir.join("retry_res.csv")).unwrap();
+    assert_eq!(restored.time, trajectory.time);
+    for (t, v) in restored
+        .time
+        .iter()
+        .zip(restored.series("inventory").unwrap())
+    {
+        assert!((v - (3.0 - 2.0 * t)).abs() < 1e-8);
+    }
+}
