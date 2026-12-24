@@ -47,6 +47,8 @@ struct Summary {
     model: String,
     class: String,
     applied_as: &'static str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    final_names: Vec<String>,
     runs: Vec<RunRecord>,
 }
 
@@ -58,6 +60,10 @@ struct RunRecord {
     result_file: Option<String>,
     run_metadata: Option<String>,
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    final_values: Option<Vec<f64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    final_time: Option<f64>,
 }
 
 pub fn run(args: &[String]) -> Result<String, BackendError> {
@@ -125,6 +131,17 @@ pub(crate) fn run_all(
     kind: OverrideKind,
     output: &Path,
 ) -> Result<String, BackendError> {
+    run_all_with_final_values(passthrough, runs, kind, output, &[])
+}
+
+/// Run an ordered sweep and, optionally, record the last stored post-event sample.
+pub(crate) fn run_all_with_final_values(
+    passthrough: &[(String, String)],
+    runs: &[Vec<(String, f64)>],
+    kind: OverrideKind,
+    output: &Path,
+    final_names: &[String],
+) -> Result<String, BackendError> {
     let model = passthrough
         .iter()
         .find(|(key, _)| key == "--model")
@@ -172,17 +189,36 @@ pub(crate) fn run_all(
                         .map(str::to_owned)
                 };
                 let result_file = line("Result: ");
+                let final_sample = if final_names.is_empty() {
+                    Ok(None)
+                } else {
+                    result_file
+                        .as_deref()
+                        .ok_or_else(|| "simulation returned no result path".to_owned())
+                        .and_then(|path| final_sample(Path::new(path), final_names))
+                        .map(Some)
+                };
+                let (status, error, final_values, final_time) = match final_sample {
+                    Ok(Some((time, row))) => ("ok", None, Some(row), Some(time)),
+                    Ok(None) => ("ok", None, None, None),
+                    Err(error) => {
+                        report.push_str(&format!("{name}: final values unavailable: {error}\n"));
+                        ("failed", Some(error), None, None)
+                    }
+                };
                 report.push_str(&format!(
-                    "{name} {label}: ok, {}\n",
+                    "{name} {label}: {status}, {}\n",
                     result_file.as_deref().unwrap_or("<missing>")
                 ));
                 records.push(RunRecord {
                     run: name,
                     values,
-                    status: "ok",
+                    status,
                     result_file,
                     run_metadata: line("Run metadata: "),
-                    error: None,
+                    error,
+                    final_values,
+                    final_time,
                 });
             }
             Err(error) => {
@@ -198,6 +234,8 @@ pub(crate) fn run_all(
                     result_file: None,
                     run_metadata: None,
                     error: Some(message),
+                    final_values: None,
+                    final_time: None,
                 });
             }
         }
@@ -214,6 +252,7 @@ pub(crate) fn run_all(
             OverrideKind::Parameters => "parameter overrides",
             OverrideKind::Initial => "start values (initialNames)",
         },
+        final_names: final_names.to_vec(),
         runs: records,
     };
     let json = serde_json::to_string_pretty(&summary)
@@ -232,6 +271,39 @@ pub(crate) fn run_all(
     }
 }
 
+fn final_sample(path: &Path, names: &[String]) -> Result<(f64, Vec<f64>), String> {
+    use omola_core::mat::{self, EventSide, Interpolation};
+    let trajectory = match path.extension().and_then(|ext| ext.to_str()) {
+        Some("csv") => mat::read_csv_trajectory_file(path),
+        Some("mat" | "dsres") => mat::read_final_trajectory_file(path, names),
+        _ => {
+            return Err(format!(
+                "unsupported final-value result: {}",
+                path.display()
+            ))
+        }
+    }
+    .map_err(|error| error.to_string())?;
+    let time = *trajectory
+        .time
+        .last()
+        .ok_or_else(|| "no stored result samples".to_owned())?;
+    let sampled = trajectory
+        .sample_at(names, &[time], EventSide::After, Interpolation::Hold)
+        .map_err(|error| error.to_string())?;
+    let row = names
+        .iter()
+        .map(|name| {
+            sampled
+                .series(name)
+                .and_then(|x| x.first())
+                .copied()
+                .ok_or_else(|| format!("final value unavailable for {name}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((time, row))
+}
+
 fn usage() -> BackendError {
     BackendError::InvalidInput(
         "usage: sweep --model FILE.mo --class Modelica.Class --parameter NAME=1,2,3|NAME=from:to:points [--parameter ...] --output DIR [--max-runs N] [--start-time S] [--stop-time S] [--number-of-intervals N | --output-interval S] [--tolerance T] [--method ALGORITHM] [--result-format mat|csv]".into(),
@@ -244,6 +316,20 @@ mod tests {
 
     fn args(text: &[&str]) -> Vec<String> {
         text.iter().map(|text| (*text).to_owned()).collect()
+    }
+
+    #[test]
+    fn final_sample_preserves_requested_order_and_last_event_value() {
+        let dir = std::env::temp_dir().join(format!("omola-final-row-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("result.csv");
+        fs::write(&path, "time,x,y\n0,1,2\n1,3,4\n1,5,6\n").unwrap();
+        let names = args(&["y", "x"]);
+        assert_eq!(final_sample(&path, &names).unwrap(), (1.0, vec![6.0, 5.0]));
+        assert!(final_sample(&path, &args(&["x", "missing"])).is_err());
+        fs::write(&path, "time,x,y\n0,1,2\n1,3,4\n0.5,5,6\n").unwrap();
+        assert!(final_sample(&path, &names).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

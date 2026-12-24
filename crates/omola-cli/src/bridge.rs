@@ -86,7 +86,7 @@ const MAPPINGS: &[Mapping] = &[
         dymola_function: "simulateMultiExtendedModel",
         status: "partial",
         omola_equivalent: Some("omola sweep runs: one omola simulate per row of initialValues, each in its own folder, listed in sweep.json"),
-        limitation: "Maps the model file, class, startTime, stopTime, numberOfIntervals/outputInterval, tolerance, method and initialNames with one row of initialValues per run (applied as start values, as for simulateModel). finalNames and Dymola's returned final-value matrix are not mapped; each run's values are in its result file. At most 100 runs.",
+        limitation: "Maps the model file, class, startTime, stopTime, numberOfIntervals/outputInterval, tolerance, method and initialNames with one row of initialValues per run (applied as start values, as for simulateModel). Optional finalNames returns ordered last stored samples per successful run in sweep.json, with failed rows explicitly marked. A native Dymola matrix is not returned. At most 100 runs.",
         evidence_fixtures: &["first-order-sweep"],
     },
     Mapping {
@@ -335,6 +335,16 @@ fn call(args: &[String]) -> Result<String, BackendError> {
     let function = values.get("--function").ok_or_else(|| {
         BackendError::InvalidInput("missing --function Dymola.functionName".into())
     })?;
+    if values.contains_key("--final-names")
+        && !matches!(
+            function.as_str(),
+            "simulateMultiExtendedModel" | "Dymola.simulateMultiExtendedModel"
+        )
+    {
+        return Err(BackendError::InvalidInput(
+            "--final-names is supported only for simulateMultiExtendedModel".into(),
+        ));
+    }
     match function.as_str() {
         "simulateModel" | "Dymola.simulateModel" => {
             for (option, parameter, capability) in UNMAPPED_SIMULATE_OPTIONS {
@@ -404,14 +414,14 @@ fn call(args: &[String]) -> Result<String, BackendError> {
             ))
         }
         "simulateMultiExtendedModel" | "Dymola.simulateMultiExtendedModel" => {
-            const MULTI_ONLY: &[&str] = &["--initial-names", "--initial-values", "--output"];
+            const MULTI_ONLY: &[&str] = &["--initial-names", "--initial-values", "--output", "--final-names"];
             for option in values.keys() {
                 if option != "--function"
                     && !crate::sweep::SIMULATE_OPTIONS.contains(&option.as_str())
                     && !MULTI_ONLY.contains(&option.as_str())
                 {
                     return Err(BackendError::InvalidInput(format!(
-                        "unsupported Dymola.simulateMultiExtendedModel option `{option}`: Omola maps the model, class, simulation interval and tolerance, method, initialNames/initialValues and the output directory only"
+                        "unsupported Dymola.simulateMultiExtendedModel option `{option}`: Omola maps the model, class, simulation interval and tolerance, method, initialNames/initialValues, finalNames and the output directory"
                     )));
                 }
             }
@@ -433,14 +443,20 @@ fn call(args: &[String]) -> Result<String, BackendError> {
                         .map(|value| ((*option).to_owned(), value.clone()))
                 })
                 .collect();
-            let output = crate::sweep::run_all(
+            let final_names = values.get("--final-names").map(|names| comma_list(names)).transpose()?.unwrap_or_default();
+            let mut seen = std::collections::BTreeSet::new();
+            if values.contains_key("--final-names") && final_names.is_empty() || final_names.iter().any(|name| name == "time" || !seen.insert(name)) {
+                return Err(BackendError::InvalidInput("finalNames must be distinct data variables (time is recorded separately)".into()));
+            }
+            let output = crate::sweep::run_all_with_final_values(
                 &passthrough,
                 &runs,
                 crate::sweep::OverrideKind::Initial,
                 std::path::Path::new(output),
+                &final_names,
             )?;
             Ok(format!(
-                "Partial mapping of Dymola.simulateMultiExtendedModel through Omola sweep: one simulation per row of initialValues. finalNames and the returned final-value matrix are not mapped. This is not a Dymola implementation.\n{output}"
+                "Partial mapping of Dymola.simulateMultiExtendedModel through Omola sweep: one simulation per row of initialValues. Optional finalNames records ordered final samples in sweep.json; this is not a native Dymola matrix. This is not a Dymola implementation.\n{output}"
             ))
         }
         "linearizeModel" | "Dymola.linearizeModel" => {
@@ -505,7 +521,7 @@ fn unsupported<T>(function: &str, capability: &str) -> Result<T, BackendError> {
 }
 
 fn known_options() -> Vec<&'static str> {
-    let mut options = vec!["--function"];
+    let mut options = vec!["--function", "--final-names"];
     for option in SIMULATE_OPTIONS {
         options.push(option);
     }
