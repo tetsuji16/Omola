@@ -17,12 +17,83 @@ pub fn nice_step(raw: f64) -> f64 {
     }
     let exp = raw.log10().floor();
     let base = 10f64.powf(exp);
+    // Powers outside the normal decimal range may under/overflow even though
+    // the input is finite and positive. Retain a representable input step.
+    if base == 0.0 || !base.is_finite() {
+        return raw;
+    }
     for m in [1.0, 2.0, 2.5, 4.0, 5.0, 10.0] {
-        if m * base >= raw * (1.0 - 1e-9) {
-            return m * base;
+        let step = m * base;
+        if step >= raw * (1.0 - 1e-9) {
+            return if step.is_finite() { step } else { raw };
         }
     }
-    10.0 * base
+    raw
+}
+
+/// A finite, strictly increasing range containing both finite endpoints.
+pub fn nondegenerate_range(a: f64, b: f64) -> (f64, f64) {
+    if !a.is_finite() || !b.is_finite() {
+        return (-1.0, 1.0);
+    }
+    let (lo, hi) = (a.min(b), a.max(b));
+    if hi > lo {
+        return (lo, hi);
+    }
+    let delta = (lo.abs() * (2.0 * f64::EPSILON)).max(1.0);
+    ((lo - delta).max(-f64::MAX), (hi + delta).min(f64::MAX))
+}
+
+/// Nice grid step for finite endpoints, without overflowing their total span.
+pub fn range_step(lo: f64, hi: f64, intervals: f64) -> f64 {
+    let (lo, hi) = nondegenerate_range(lo, hi);
+    let intervals = intervals.max(1.0);
+    let span = hi - lo;
+    let raw = if span.is_finite() {
+        (span / intervals).max(f64::from_bits(1))
+    } else {
+        (hi / intervals - lo / intervals).min(f64::MAX)
+    };
+    nice_step(raw)
+}
+
+/// Fraction along a finite axis. Halving both differences before subtraction
+/// handles spans exceeding f64::MAX without changing ordinary/narrow ranges.
+pub fn axis_fraction(value: f64, lo: f64, hi: f64) -> f64 {
+    let span = hi - lo;
+    let offset = value - lo;
+    if span.is_finite() && offset.is_finite() {
+        offset / span
+    } else {
+        (value * 0.5 - lo * 0.5) / (hi * 0.5 - lo * 0.5)
+    }
+}
+
+/// Directed interpolation between finite endpoints, preserving a small
+/// fraction near either end without forming an overflowing difference.
+pub fn finite_lerp(a: f64, b: f64, fraction: f64) -> f64 {
+    if fraction <= 0.0 {
+        return a;
+    }
+    if fraction >= 1.0 {
+        return b;
+    }
+    let delta = b - a;
+    let value = if delta.is_finite() {
+        if fraction <= 0.5 {
+            a + fraction * delta
+        } else {
+            b - (1.0 - fraction) * delta
+        }
+    } else {
+        (1.0 - fraction) * a + fraction * b
+    };
+    value.clamp(a.min(b), a.max(b))
+}
+
+/// Inverse mapping for a point within the finite axis.
+pub fn axis_value(fraction: f64, lo: f64, hi: f64) -> f64 {
+    finite_lerp(lo, hi, fraction)
 }
 
 /// Minor grid step for a major step: 1/5 of 1, 2.5 and 5 mantissas, 1/2 of 2 and 4.
@@ -37,36 +108,70 @@ pub fn minor_step(major: f64) -> f64 {
 
 /// Expand `[lo, hi]` to multiples of a nice step chosen for about `intervals` intervals.
 pub fn nice_range(lo: f64, hi: f64, intervals: f32) -> (f64, f64, f64) {
-    let (lo, hi) = if hi > lo {
-        (lo, hi)
-    } else {
-        (lo - 1.0, lo + 1.0)
-    };
-    let step = nice_step((hi - lo) / intervals.max(1.0) as f64);
+    let (lo, hi) = nondegenerate_range(lo, hi);
+    let step = range_step(lo, hi, intervals as f64);
     let a = (lo / step - 1e-9).floor() * step;
     let b = (hi / step + 1e-9).ceil() * step;
+    // Never let rounding or an unrepresentable outer tick clip finite data.
+    let a = if a.is_finite() { a.min(lo) } else { lo };
+    let b = if b.is_finite() { b.max(hi) } else { hi };
     (a, b, step)
 }
 
+/// Finite, strictly increasing ticks within the range.
 pub fn ticks(lo: f64, hi: f64, step: f64) -> Vec<f64> {
-    if step.is_nan() || step <= 0.0 {
+    if !lo.is_finite() || !hi.is_finite() || hi < lo || !step.is_finite() || step <= 0.0 {
         return Vec::new();
     }
-    let first = (lo / step - 1e-9).ceil() as i64;
-    let last = (hi / step + 1e-9).floor() as i64;
-    if last - first > 2000 {
+    let first = (lo / step - 1e-9).ceil();
+    let last = (hi / step + 1e-9).floor();
+    // Large-offset axes can require tick indices above f64's exact integer
+    // range. In that case use the actual finite endpoints instead of saturating
+    // an integer cast or pretending indistinguishable ticks are distinct.
+    const EXACT_INTEGER_LIMIT: f64 = 9_007_199_254_740_992.0;
+    if !first.is_finite()
+        || !last.is_finite()
+        || first.abs() >= EXACT_INTEGER_LIMIT
+        || last.abs() >= EXACT_INTEGER_LIMIT
+    {
+        return if lo == hi { vec![lo] } else { vec![lo, hi] };
+    }
+    if last < first || last - first > 2000.0 {
         return Vec::new();
     }
-    (first..=last).map(|k| k as f64 * step).collect()
+    let mut result = Vec::new();
+    for k in first as i64..=last as i64 {
+        let mut tick = k as f64 * step;
+        // Preserve endpoint ticks which differ only by floating rounding.
+        let tolerance = step * 1e-9;
+        if tick < lo && lo - tick <= tolerance {
+            tick = lo;
+        } else if tick > hi && tick - hi <= tolerance {
+            tick = hi;
+        }
+        if tick.is_finite()
+            && tick >= lo
+            && tick <= hi
+            && result.last().is_none_or(|previous| tick > *previous)
+        {
+            result.push(tick);
+        }
+    }
+    result
 }
 
 /// Tick label with just enough decimals for the grid step (`0.0`, `2.5`, `-0.04`).
 pub fn format_tick(value: f64, step: f64) -> String {
     let step = step.abs();
+    if value.abs() >= 1e9 || step < 1e-5 {
+        // Shortest round-tripping scientific label preserves adjacent values
+        // at large offsets and tiny nonzero values.
+        return format!("{value:e}");
+    }
     let mut decimals = 0usize;
     while decimals < 8 {
         let scaled = step * 10f64.powi(decimals as i32);
-        if (scaled - scaled.round()).abs() < 1e-6 * scaled.max(1.0) {
+        if scaled.round() >= 1.0 && (scaled - scaled.round()).abs() < 1e-6 * scaled.max(1.0) {
             break;
         }
         decimals += 1;
@@ -101,6 +206,7 @@ pub enum PlotError {
     MissingVariables(Vec<String>),
     BadSize { width: u32, height: u32 },
     NoSamples,
+    AxisLabelsDoNotFit,
 }
 
 impl fmt::Display for PlotError {
@@ -122,6 +228,10 @@ impl fmt::Display for PlotError {
                 MIN_SIZE.0, MIN_SIZE.1
             ),
             PlotError::NoSamples => write!(f, "the result has no finite samples to plot"),
+            PlotError::AxisLabelsDoNotFit => write!(
+                f,
+                "plot is too small for the numeric axis labels; use a larger size"
+            ),
         }
     }
 }
@@ -177,21 +287,33 @@ pub fn render_svg(
     let (x_lo, x_hi, y_lo, y_hi) = bounds.ok_or(PlotError::NoSamples)?;
 
     let (w, h) = (f64::from(width), f64::from(height));
-    let legend_columns = ((w - LEFT - RIGHT) / 160.0).floor().max(1.0) as usize;
-    let legend_rows = variables.len().div_ceil(legend_columns);
-    let top = TOP + legend_rows as f64 * LEGEND_ROW + 4.0;
-    let frame = (LEFT, top, w - RIGHT, (h - BOTTOM).max(top + 40.0));
-    let (fx0, fy0, fx1, fy1) = frame;
-
-    let (x0, x1) = if x_hi > x_lo {
-        (x_lo, x_hi)
-    } else {
-        (x_lo - 1.0, x_lo + 1.0)
+    let (x0, x1) = nondegenerate_range(x_lo, x_hi);
+    let mut left = LEFT;
+    let (legend_columns, frame, y0, y1, y_major) = loop {
+        if w - RIGHT - left < 40.0 {
+            return Err(PlotError::AxisLabelsDoNotFit);
+        }
+        let columns = ((w - left - RIGHT) / 160.0).floor().max(1.0) as usize;
+        let rows = variables.len().div_ceil(columns);
+        let top = TOP + rows as f64 * LEGEND_ROW + 4.0;
+        let frame = (left, top, w - RIGHT, (h - BOTTOM).max(top + 40.0));
+        let (y0, y1, major) = nice_range(y_lo, y_hi, ((frame.3 - frame.1) / 50.0) as f32);
+        let label_width = ticks(y0, y1, major)
+            .iter()
+            .map(|v| format_tick(*v, major).len())
+            .max()
+            .unwrap_or(0) as f64
+            * 7.0
+            + 12.0;
+        if label_width <= left {
+            break (columns, frame, y0, y1, major);
+        }
+        left = label_width;
     };
-    let (y0, y1, y_major) = nice_range(y_lo, y_hi, ((fy1 - fy0) / 50.0) as f32);
-    let x_major = nice_step((x1 - x0) / ((fx1 - fx0) / 130.0).max(1.0));
-    let sx = |x: f64| fx0 + (x - x0) / (x1 - x0) * (fx1 - fx0);
-    let sy = |y: f64| fy1 - (y - y0) / (y1 - y0) * (fy1 - fy0);
+    let (fx0, fy0, fx1, fy1) = frame;
+    let x_major = range_step(x0, x1, ((fx1 - fx0) / 130.0).max(1.0));
+    let sx = |x: f64| fx0 + axis_fraction(x, x0, x1) * (fx1 - fx0);
+    let sy = |y: f64| fy1 - axis_fraction(y, y0, y1) * (fy1 - fy0);
 
     let mut svg = String::new();
     let _ = writeln!(
@@ -235,26 +357,63 @@ pub fn render_svg(
         fx1 - fx0,
         fy1 - fy0
     );
-    for x in ticks(x0, x1, x_major) {
-        let px = sx(x);
+    let mut previous_label_end = f64::NEG_INFINITY;
+    let x_ticks = ticks(x0, x1, x_major);
+    let mut drawn_x_labels = 0;
+    for x in &x_ticks {
+        let px = sx(*x);
+        let label = format_tick(*x, x_major);
+        // Conservative estimate for numeric labels in an SVG sans-serif font.
+        let label_width = label.len() as f64 * 7.0;
+        if label_width > w - 4.0 {
+            return Err(PlotError::AxisLabelsDoNotFit);
+        }
+        let half = label_width / 2.0;
+        let label_x = px.clamp(2.0 + half, w - 2.0 - half);
+        let (start, end) = (label_x - half, label_x + half);
         let _ = writeln!(
             svg,
-            r##"<line x1="{px:.2}" y1="{fy1:.2}" x2="{px:.2}" y2="{:.2}"/><text x="{px:.2}" y="{:.2}" text-anchor="middle" stroke="none">{}</text>"##,
+            r##"<line x1="{px:.2}" y1="{fy1:.2}" x2="{px:.2}" y2="{:.2}"/>"##,
             fy1 + 4.0,
-            fy1 + 16.0,
-            format_tick(x, x_major)
         );
+        // Keep ticks but suppress only labels that would overlap at this size.
+        if start >= previous_label_end + 2.0 {
+            let _ = writeln!(
+                svg,
+                r##"<text x="{label_x:.2}" y="{:.2}" text-anchor="middle" stroke="none">{label}</text>"##,
+                fy1 + 16.0,
+            );
+            previous_label_end = end;
+            drawn_x_labels += 1;
+        }
     }
-    for y in ticks(y0, y1, y_major) {
-        let py = sy(y);
+    if x_ticks.len() >= 2 && drawn_x_labels < 2 {
+        return Err(PlotError::AxisLabelsDoNotFit);
+    }
+    let mut previous_y_label_top = f64::INFINITY;
+    let y_ticks = ticks(y0, y1, y_major);
+    let mut drawn_y_labels = 0;
+    for y in &y_ticks {
+        let py = sy(*y);
         let _ = writeln!(
             svg,
-            r##"<line x1="{:.2}" y1="{py:.2}" x2="{fx0:.2}" y2="{py:.2}"/><text x="{:.2}" y="{:.2}" text-anchor="end" stroke="none">{}</text>"##,
+            r##"<line x1="{:.2}" y1="{py:.2}" x2="{fx0:.2}" y2="{py:.2}"/>"##,
             fx0 - 4.0,
-            fx0 - 6.0,
-            py + 4.0,
-            format_tick(y, y_major)
         );
+        if py + 6.0 <= previous_y_label_top - 2.0 {
+            let _ = writeln!(
+                svg,
+                r##"<text x="{:.2}" y="{:.2}" text-anchor="end" stroke="none">{}</text>"##,
+                fx0 - 6.0,
+                py + 4.0,
+                format_tick(*y, y_major)
+            );
+            previous_y_label_top = py - 6.0;
+            drawn_y_labels += 1;
+        }
+    }
+    if y_ticks.len() >= 2 && drawn_y_labels < 2 {
+        return Err(PlotError::AxisLabelsDoNotFit);
     }
     let _ = writeln!(
         svg,
@@ -348,6 +507,140 @@ mod tests {
                 vec![-1.0, f64::NAN, -0.37],
             ],
         }
+    }
+
+    #[test]
+    fn finite_extreme_axes_keep_bounds_ticks_and_coordinate_order() {
+        let adjacent = f64::from_bits(1e20_f64.to_bits() + 1);
+        let smallest = f64::from_bits(1);
+        for (low, high) in [
+            (-f64::MAX, f64::MAX),
+            (1e20, adjacent),
+            (smallest, 2.0 * smallest),
+            (f64::MAX, f64::MAX),
+            (-f64::MAX, -f64::MAX),
+        ] {
+            let (a, b, step) = nice_range(low, high, 6.0);
+            assert!(a.is_finite() && b.is_finite() && a < b, "{a}, {b}");
+            assert!(a <= low && b >= high);
+            assert!(step.is_finite() && step > 0.0);
+            let labels = ticks(a, b, step);
+            assert!(labels.iter().all(|v| v.is_finite() && *v >= a && *v <= b));
+            assert!(labels.windows(2).all(|pair| pair[0] < pair[1]));
+            let labels: Vec<_> = labels.iter().map(|v| format_tick(*v, step)).collect();
+            assert_eq!(
+                labels
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                labels.len()
+            );
+            assert_eq!(axis_fraction(a, a, b), 0.0);
+            assert_eq!(axis_fraction(b, a, b), 1.0);
+            let mid = axis_value(0.5, a, b);
+            assert!(mid.is_finite() && mid >= a && mid <= b);
+        }
+        assert_eq!(axis_fraction(0.0, -f64::MAX, f64::MAX), 0.5);
+        assert_eq!(axis_value(0.5, -f64::MAX, f64::MAX), 0.0);
+        assert_eq!(ticks(0.0, 0.3, 0.1), vec![0.0, 0.1, 0.2, 0.3]);
+    }
+
+    #[test]
+    fn very_small_grid_steps_never_round_distinct_ticks_to_zero() {
+        for step in [1e-8, 1e-7, 1e-6, 1e-5] {
+            let labels: Vec<_> = [0.0, step, 2.0 * step]
+                .iter()
+                .map(|value| format_tick(*value, step))
+                .collect();
+            assert_eq!(
+                labels
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                3,
+                "{labels:?}"
+            );
+            assert_ne!(labels[1].parse::<f64>().unwrap(), 0.0);
+        }
+    }
+
+    #[test]
+    fn svg_extreme_samples_have_finite_distinct_coordinates_and_labels() {
+        let adjacent = f64::from_bits(1e20_f64.to_bits() + 1);
+        let smallest = f64::from_bits(1);
+        for (low, high) in [
+            (-1e308, 1e308),
+            (1e20, adjacent),
+            (smallest, 2.0 * smallest),
+        ] {
+            let mut extreme = result();
+            extreme.time = vec![-1e308, 1e308];
+            extreme.values = vec![extreme.time.clone(), vec![low, high], vec![0.0, 1.0]];
+            let svg = render_svg(&extreme, &["x".into()], 640, 400).unwrap();
+            let points = svg
+                .split("points=\"")
+                .nth(1)
+                .unwrap()
+                .split('"')
+                .next()
+                .unwrap();
+            let points: Vec<(f64, f64)> = points
+                .split_whitespace()
+                .map(|pair| {
+                    let (x, y) = pair.split_once(',').unwrap();
+                    (x.parse().unwrap(), y.parse().unwrap())
+                })
+                .collect();
+            assert_eq!(points.len(), 2);
+            assert!(
+                points.iter().all(|(x, y)| x.is_finite()
+                    && y.is_finite()
+                    && *x >= 0.0
+                    && *x <= 640.0
+                    && *y >= 0.0
+                    && *y <= 400.0),
+                "{points:?}"
+            );
+            assert!(
+                points[0].0 < points[1].0 && points[0].1 > points[1].1,
+                "{points:?}"
+            );
+            assert!(!svg.contains("NaN") && !svg.contains("inf"));
+            let y_label_x = format!("x=\"{:.2}\"", points[0].0 - 6.0);
+            let labels: Vec<_> = svg
+                .lines()
+                .filter(|line| {
+                    line.contains("text-anchor=\"end\"")
+                        && line.starts_with("<text")
+                        && line.contains(&y_label_x)
+                })
+                .filter_map(|line| line.split("stroke=\"none\">").nth(1))
+                .filter_map(|line| line.split("</text>").next())
+                .collect();
+            assert!(labels.len() >= 2, "{labels:?}");
+            assert_eq!(
+                labels
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                labels.len()
+            );
+        }
+    }
+
+    #[test]
+    fn small_canvas_refuses_unreadable_extreme_x_labels() {
+        let mut extreme = result();
+        let a = -1.2345678901234567e308_f64;
+        let b = f64::from_bits(a.to_bits() - 1);
+        assert!(a < b);
+        extreme.time = vec![a, b];
+        extreme.values = vec![extreme.time.clone(), vec![0.0, 1.0], vec![0.0, 1.0]];
+        assert_eq!(
+            render_svg(&extreme, &["x".into()], 200, 150).unwrap_err(),
+            PlotError::AxisLabelsDoNotFit
+        );
+        assert!(render_svg(&extreme, &["x".into()], 640, 400).is_ok());
     }
 
     #[test]
