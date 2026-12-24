@@ -44,3 +44,7 @@ The inventory is based on these published Dymola documentation pages:
 - [JavaScript Interface](https://help-3dexperience.aesvietnam.com/English/DbmUserMap/dbm-c-JavascriptInterface.htm) describes the Dymola interface object and examples using simulation and plotting calls.
 
 Dymola's scripting service is part of its commercial tool environment. Omola's bridge has no Dymola runtime, license, GUI, or vendor-library dependency: supported work is delegated to the separately installed OpenModelica compiler. This scope does not cover scripts requiring Dymola's session, GUI, proprietary libraries, or product-specific integrations.
+
+### Solver and output grid limitations
+
+An explicitly named solver is accepted only when it has a direct OpenModelica integration method mapping (DASSL, IDA, CVODE, Euler, classical RK4, or an explicit native OMC method). Names such as Heun and Radau are rejected rather than silently substituting RK4 or DASSL. Omitting the method retains the existing default. A positive output interval must divide the simulation span into whole intervals (allowing floating-point representation error). A partial final interval or independent fixed integration step is not currently supported; rejection is preferable to moving the requested sample times. See the [OpenModelica solver documentation](https://openmodelica.org/doc/OpenModelicaUsersGuide/1.26/solving.html). Native Dymola parity has not been verified.

@@ -751,13 +751,13 @@ fn simulate_request(bound: &Bound) -> Result<SimulateRequest, Refusal> {
     // Dymola uses outputInterval when it is positive, else numberOfIntervals; 0 for both
     // keeps the default grid (500 intervals in both tools).
     let number_of_intervals = if output_interval > 0.0 {
-        let count = ((stop_time - start_time) / output_interval).round();
-        if count < 1.0 || count > f64::from(u32::MAX) {
-            return Err(Refusal::Invalid(format!(
-                "outputInterval {output_interval} does not fit between {start_time} and {stop_time}"
-            )));
-        }
-        Some(count as u32)
+        Some(
+            crate::uniform_interval_count(start_time, stop_time, output_interval).map_err(
+                |reason| {
+                    Refusal::Unsupported(format!("outputInterval {output_interval}: {reason}"))
+                },
+            )?,
+        )
     } else if intervals > 0.0 {
         Some(intervals as u32)
     } else {
@@ -1512,6 +1512,12 @@ exit()
                 "unsupported argument `logLevel` of Dymola command `simulateModel`",
             ),
             (
+                "simulateModel(\"Ball\", stopTime=1, outputInterval=0.3)",
+                1,
+                "partial final interval",
+            ),
+            ("simulateModel(\"Ball\", method=\"Heun\")", 1, "Heun"),
+            (
                 "simulateModel(\"Ball\", fixedstepsize=0.1)",
                 1,
                 "unsupported argument `fixedstepsize`",
@@ -1588,7 +1594,7 @@ exit()
             }
         );
         let request = simulate_request(&bound(
-            "\"Pkg.Ball(e=0.5, g=9.81)\", 1, 3, 0, 0.5, \"Radau\", 1e-6, 0, \"run1\", initialNames={\"h\"}, initialValues={2}",
+            "\"Pkg.Ball(e=0.5, g=9.81)\", 1, 3, 0, 0.5, \"Dassl\", 1e-6, 0, \"run1\", initialNames={\"h\"}, initialValues={2}",
         ))
         .unwrap();
         assert_eq!(request.class, "Pkg.Ball");
@@ -1607,6 +1613,42 @@ exit()
                 .number_of_intervals,
             Some(250)
         );
+        assert_eq!(
+            simulate_request(&bound(
+                "\"Ball\", startTime=100, stopTime=100.3, outputInterval=0.1"
+            ))
+            .unwrap()
+            .number_of_intervals,
+            Some(3)
+        );
+        assert!(simulate_request(&bound(
+            "\"Ball\", startTime=100, stopTime=100.30000000000002, outputInterval=0.1"
+        ))
+        .is_err());
+        assert!(simulate_request(&bound(
+            "\"Ball\", startTime=10000000000000000, stopTime=10000000000000002, outputInterval=0.1"
+        ))
+        .is_err());
+        assert!(simulate_request(&bound(
+            "\"Ball\", startTime=10000000000000000, stopTime=10000000000000006, outputInterval=2.9"
+        ))
+        .is_err());
+        assert_eq!(
+            simulate_request(&bound(
+                "\"Ball\", startTime=100.1, stopTime=100.4, outputInterval=0.1"
+            ))
+            .unwrap()
+            .number_of_intervals,
+            Some(3)
+        );
+        assert!(simulate_request(&bound(
+            "\"Ball\", startTime=100.1, stopTime=100.40000000000002, outputInterval=0.1"
+        ))
+        .is_err());
+        assert!(simulate_request(&bound(
+            "\"Ball\", startTime=100.1, stopTime=100.39999999999999, outputInterval=0.1"
+        ))
+        .is_err());
         for (arguments, text) in [
             ("\"\"", "without a `problem`"),
             ("\"Ball\", stopTime=-1", "earlier than startTime"),
