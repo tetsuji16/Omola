@@ -47,5 +47,14 @@ samples in an inclusive range or evaluation at explicit times, and exposes
 hold/linear interpolation and event-side selection. The CSV bytes are computed
 before choosing the save location, so subsequent result/diagram changes cannot
 retarget a pending export. Mixed-run curves must be separated into diagrams.
-Ordinary **Export CSV** remains unchanged. This is Omola query behavior; native
+**Export CSV** preserves the existing trajectory format (`time` followed by
+variables) for a single-run diagram. For a diagram comparing multiple runs, it
+instead exports a long-form comparison table with columns
+`run_id,run_label,variable,sample_index,time,value`. Each selected curve is
+exported in curve order, with its own stored samples in original order and a
+zero-based sample index (including repeated event times). No interpolation or
+alignment across runs is performed. The run ID distinguishes identical labels. A missing run, missing curve, or
+empty/incomplete sample set is an export error detected before writing.
+This comparison table is intended for spreadsheets/data analysis, not the
+single-trajectory `omola results inspect` parser. These are Omola export behaviors; native
 Dymola UI compatibility is not established.
