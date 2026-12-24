@@ -760,7 +760,10 @@ impl OmolaApp {
             }
         }
         if response.secondary_clicked() {
-            if let Some(pos) = response.hover_pos() {
+            // Context commands belong to the clicked target, never a previous selection.
+            self.selected_component = None;
+            self.selected_connection = None;
+            if let Some(pos) = response.interact_pointer_pos() {
                 let p = crate::diagram_view::to_diagram(
                     pos,
                     &diagram.coordinate_extent,
@@ -768,8 +771,13 @@ impl OmolaApp {
                     self.diagram_zoom,
                     self.diagram_pan,
                 );
-                if let Some(i) = crate::diagram_view::hit_component(&diagram, p) {
-                    self.selected_component = Some(diagram.components[i].name.clone());
+                // Match primary click precedence for overlapping wires and components.
+                if let Some(i) = crate::diagram_view::hit_connection(&diagram, p, 4.0 / scale) {
+                    self.selected_connection = Some(i);
+                } else if let Some(i) = crate::diagram_view::hit_component(&diagram, p) {
+                    let name = diagram.components[i].name.clone();
+                    self.component_expanded.insert(name.clone());
+                    self.selected_component = Some(name);
                 }
             }
         }
@@ -1526,6 +1534,161 @@ mod tests {
         curve_pattern, format_tick, horizontal_label_center, legend_rows, required_y_margin,
         tab_label, visible_curve_runs, Mapping,
     };
+
+    #[test]
+    fn secondary_click_selects_only_the_clicked_diagram_target() {
+        use crate::app::{Loadable, OmolaApp};
+        use crate::backend::Worker;
+        use crate::diagram::{Connection, Diagram, PlacedComponent, Placement};
+        use crate::model::Document;
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+
+        // Every case starts with independent context/menu state and a stale selection.
+        for (
+            target,
+            initial_component,
+            initial_connection,
+            expected_component,
+            expected_connection,
+        ) in [
+            ([85.0, -65.0], Some("x"), None, None, None),
+            ([0.0, 0.0], None, Some(0), Some("x"), None),
+            ([55.0, 0.0], Some("x"), None, None, Some(0)),
+        ] {
+            let mut app = OmolaApp::with_worker(Worker::spawn(
+                std::env::temp_dir().join("omola-context-selection-unused"),
+                || {},
+            ));
+            app.documents
+                .push(Document::new_untitled("model A\n Real x;\nend A;"));
+            app.refresh_outline();
+            app.active = Some("A".into());
+            app.model_diagrams.insert(
+                "A".into(),
+                Loadable::Ready(Diagram {
+                    components: vec![PlacedComponent {
+                        name: "x".into(),
+                        type_name: "Real".into(),
+                        placement: Placement {
+                            extent: crate::graphics::Extent {
+                                x1: -20.0,
+                                y1: -20.0,
+                                x2: 20.0,
+                                y2: 20.0,
+                            },
+                            ..Placement::default()
+                        },
+                        icon: None,
+                        connectors: vec![],
+                        parameters: Default::default(),
+                    }],
+                    connections: vec![Connection {
+                        from: "x.y".into(),
+                        to: "z.u".into(),
+                        points: vec![[40.0, 0.0], [80.0, 0.0]],
+                        color: [0, 0, 0],
+                    }],
+                    ..Diagram::default()
+                }),
+            );
+            app.selected_component = initial_component.map(str::to_owned);
+            app.selected_connection = initial_connection;
+            let ctx = egui::Context::default();
+            let frame = |app: &mut OmolaApp, events| {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_max(Pos2::ZERO, Pos2::new(500.0, 400.0))),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| app.diagram_layer(ui, "A"));
+                output.textures_delta.clear();
+                output.shapes
+            };
+            let shapes = frame(&mut app, vec![]);
+            let canvas = shapes
+                .iter()
+                .filter_map(|shape| {
+                    if let egui::epaint::Shape::Rect(rect) = &shape.shape {
+                        (rect.fill == egui::Color32::WHITE).then_some(rect.rect)
+                    } else {
+                        None
+                    }
+                })
+                .max_by(|a, b| a.area().total_cmp(&b.area()))
+                .expect("diagram canvas");
+            let point = crate::diagram_view::to_screen(
+                target,
+                &Diagram::default().coordinate_extent,
+                canvas,
+                1.0,
+                egui::Vec2::ZERO,
+            );
+            frame(&mut app, vec![Event::PointerMoved(point)]);
+            frame(
+                &mut app,
+                vec![Event::PointerButton {
+                    pos: point,
+                    button: PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            frame(
+                &mut app,
+                vec![Event::PointerButton {
+                    pos: point,
+                    button: PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            let selection = (app.selected_component.clone(), app.selected_connection);
+            let shapes = frame(&mut app, vec![]);
+            let delete = shapes
+                .iter()
+                .find_map(|shape| {
+                    if let egui::epaint::Shape::Text(text) = &shape.shape {
+                        (text.galley.text() == "Delete")
+                            .then_some(text.pos + text.galley.size() / 2.0)
+                    } else {
+                        None
+                    }
+                })
+                .expect("context menu Delete command");
+            frame(&mut app, vec![Event::PointerMoved(delete)]);
+            frame(
+                &mut app,
+                vec![Event::PointerButton {
+                    pos: delete,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            frame(
+                &mut app,
+                vec![Event::PointerButton {
+                    pos: delete,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            assert_eq!(
+                app.pending_edit
+                    .as_ref()
+                    .map(|pending| pending.class.as_str()),
+                expected_component.map(|_| "A"),
+                "context-menu Delete must only edit the hit component at {point:?}"
+            );
+            assert_eq!(
+                selection.0.as_deref(),
+                expected_component,
+                "component at {point:?}"
+            );
+            assert_eq!(selection.1, expected_connection, "connection at {point:?}");
+        }
+    }
 
     #[test]
     fn tab_label_marks_unsaved_documents() {
