@@ -135,3 +135,124 @@ fn invalid_operating_points_are_rejected_without_publishing() {
         assert!(text.contains("x0") || text.contains("u0"), "{text}");
     }
 }
+
+#[test]
+fn matrix_artifact_validation_rejects_ambiguous_and_malformed_declarations() {
+    let (dir, exe) = fixture();
+    // Comments and quoted descriptions are legal but cannot shadow actual data.
+    for (i, prefix) in [
+        "// parameter Real A[2,2] = [99,0;0,99];\n",
+        "String desc = \"parameter Real A[2,2] = [99,0;0,99];\";\n",
+        "/* parameter Integer n = 1; */\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let model = MODEL.replace(
+            "parameter Integer n = 2;",
+            &format!("{prefix}parameter Integer n = 2;"),
+        );
+        let name = format!("valid-matrix-{i}");
+        let output = run(&dir, &exe, &name, &model);
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("A (2x2) = [-1, 0; 0, -2]"),
+            "{output:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(name).join("linearized_model.mo")).unwrap(),
+            model
+        );
+    }
+    let malformed = [
+        MODEL.replace("[-1,0;0,-2]", "zeros(2,1)"),
+        MODEL.replace("[-1,0;0,-2]", "fill(0.5,1,2)"),
+        MODEL.replace("[-1,0;0,-2]", "[NaN,0;0,-2]"),
+        MODEL.replace("[-1,0;0,-2]", "[1e400,0;0,-2]"),
+        MODEL.replace("A[2,2]", "A[1,2]"),
+        MODEL.replace("A[2,2]", r#"A["junk" 2,2]"#),
+        MODEL.replace("n = 2", r#"n = "junk" 2"#),
+        MODEL.replace("[-1,0;0,-2]", "fill(NaN,2,2)"),
+        MODEL.replace("[-1,0;0,-2]", "zeros(2,2) bogus"),
+        MODEL.replace("[-1,0;0,-2]", "[-1,0;0,-2] bogus"),
+        MODEL.replace(
+            "parameter Integer n = 2;",
+            "parameter Integer n = 2; parameter Integer n = 2;",
+        ),
+        MODEL.replace(
+            "parameter Real A[2,2] = [-1,0;0,-2];",
+            "parameter Real A[2,2] = [-1,0;0,-2]; parameter Real A[2,2] = [0,0;0,0];",
+        ),
+        MODEL.replace("[-1,0;0,-2]", r#"[-1,0;0,"junk" -2]"#),
+    ];
+    for (i, model) in malformed.iter().enumerate() {
+        let name = format!("malformed-matrix-{i}");
+        let output = run(&dir, &exe, &name, model);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            !dir.join(&name).join("linearized_model.mo").exists(),
+            "{output:?}"
+        );
+        let existing = dir.join(&name).join("linearized_model.mo");
+        fs::create_dir_all(existing.parent().unwrap()).unwrap();
+        fs::write(&existing, "previous valid output").unwrap();
+        let output = run(&dir, &exe, &name, model);
+        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(
+            fs::read_to_string(existing).unwrap(),
+            "previous valid output"
+        );
+    }
+}
+
+#[test]
+fn alias_names_are_lexically_owned_and_unambiguous() {
+    let (dir, exe) = fixture();
+    let annotated = MODEL.replace(
+        "end Linearized;",
+        r#"// unrelated; Real 'x_WRONG' = x[1];
+String note = "unrelated; Real 'x_WRONG' = x[2];";
+parameter Real unrelated = 1 "note; Real 'u_WRONG' = u[1];";
+Real 'y_出力;=値' = y[1];
+end Linearized;"#,
+    );
+    let output = run(&dir, &exe, "aliases", &annotated);
+    assert!(output.status.success(), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("States (n=2): a, b"), "{text}");
+    assert!(text.contains("Inputs (m=1): input"), "{text}");
+    assert!(text.contains("Outputs (p=1): 出力;=値"), "{text}");
+    assert_eq!(
+        fs::read_to_string(dir.join("aliases/linearized_model.mo")).unwrap(),
+        annotated
+    );
+
+    for (i, declaration) in [
+        "Real 'x_DUPLICATE' = x[1];",
+        "Real 'x_a' = x[2];",
+        "Real 'x_outside' = x[3];",
+        "Real 'x_negative' = x[-1];",
+        "Real 'x_overflow' = x[18446744073709551616];",
+        "Real 'x_empty' = x[];",
+        "Real 'x_nonliteral' = x[n];",
+        "Real 'x_expression' = x[1+0];",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let model = MODEL.replace(
+            "end Linearized;",
+            &format!("{declaration}\nend Linearized;"),
+        );
+        let name = format!("bad-alias-{i}");
+        let output = run(&dir, &exe, &name, &model);
+        assert!(!output.status.success(), "{output:?}");
+        let path = dir.join(&name).join("linearized_model.mo");
+        assert!(!path.exists(), "{output:?}");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "prior output").unwrap();
+        let output = run(&dir, &exe, &name, &model);
+        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(fs::read_to_string(path).unwrap(), "prior output");
+    }
+}
