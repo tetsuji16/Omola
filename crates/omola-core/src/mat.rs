@@ -365,6 +365,17 @@ pub fn read_scalar_start_file(path: &Path, names: &[String]) -> Result<Trajector
     decode_selected(&bytes, Some(names), ReadPurpose::ScalarStart)
 }
 
+/// Read structurally validated samples for a terminal-result query. Unlike scalar
+/// restart, a variable may legitimately alias the time abscissa.
+pub fn read_final_trajectory_file(
+    path: &Path,
+    names: &[String],
+) -> Result<TrajectoryResult, MatError> {
+    let bytes =
+        fs::read(path).map_err(|e| MatError(format!("could not read {}: {e}", path.display())))?;
+    decode_selected(&bytes, Some(names), ReadPurpose::FinalResult)
+}
+
 /// Observe only the first stored value for selected variables, without expanding
 /// constant parameters or aliases across the full time grid. The optional
 /// metadata read is bounded to avoid adding an unbounded allocation to a
@@ -412,6 +423,7 @@ enum ReadPurpose {
     Viewing,
     FirstObservation,
     ScalarStart,
+    FinalResult,
 }
 
 fn decode_selected(
@@ -455,10 +467,14 @@ fn decode_selected(
     if descriptions.len() != count {
         return err("name and description counts differ");
     }
-    if purpose == ReadPurpose::ScalarStart
+    if matches!(purpose, ReadPurpose::ScalarStart | ReadPurpose::FinalResult)
         && names.iter().filter(|n| n.as_str() == "time").count() != 1
     {
-        return err("scalar starts require exactly one named time variable");
+        return err(if purpose == ReadPurpose::ScalarStart {
+            "scalar starts require exactly one named time variable"
+        } else {
+            "terminal queries require exactly one named time variable"
+        });
     }
     if strict
         && (if transposed {

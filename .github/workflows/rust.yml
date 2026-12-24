@@ -87,6 +87,7 @@ jobs:
             cargo run -p omola -- simulate --model examples/BouncingBall.mo --class BouncingBall --stop-time 1.75 --number-of-intervals 37 --output target/event-oracle/Ball &&
             cargo run -p omola -- results export-csv target/event-oracle/Ball_res.mat --variables height,velocity --output target/event-oracle/Ball.csv &&
             cargo test -p omola --test scalar_start -- --ignored --nocapture &&
+            cargo test -p omola --test multi_final_values -- --ignored --nocapture &&
             cargo test -p omola --test numerical_compat -- --ignored --nocapture &&
             mkdir -p "target/run script" && cp examples/BouncingBall.mo "target/run script/" &&
             cargo run -p omola -- run-script tests/compat/scripts/bouncing-ball.mos --work-dir "target/run script" &&
