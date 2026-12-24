@@ -354,20 +354,42 @@ pub fn read_selected_trajectory_file(
 ) -> Result<TrajectoryResult, MatError> {
     let bytes =
         fs::read(path).map_err(|e| MatError(format!("could not read {}: {e}", path.display())))?;
-    read_selected_trajectory(&bytes, Some(names))
+    read_selected_trajectory(&bytes, Some(names), false)
+}
+
+/// Observe only the first stored value for selected variables, without expanding
+/// constant parameters or aliases across the full time grid. The optional
+/// metadata read is bounded to avoid adding an unbounded allocation to a
+/// successful simulation. Larger files have no automatic observation.
+pub fn read_first_samples_file(
+    path: &Path,
+    names: &[String],
+) -> Result<TrajectoryResult, MatError> {
+    use std::io::Read;
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let file = fs::File::open(path).map_err(|e| MatError(e.to_string()))?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| MatError(e.to_string()))?;
+    if bytes.len() as u64 > LIMIT {
+        return err("result exceeds the automatic observation size limit");
+    }
+    read_selected_trajectory(&bytes, Some(names), true)
 }
 
 /// Decode a result file already loaded into memory.
 pub fn read_trajectory(bytes: &[u8]) -> Result<TrajectoryResult, MatError> {
-    read_selected_trajectory(bytes, None)
+    read_selected_trajectory(bytes, None, false)
 }
 
 fn read_selected_trajectory(
     bytes: &[u8],
     selected: Option<&[String]>,
+    first_only: bool,
 ) -> Result<TrajectoryResult, MatError> {
     let mut cursor = Cursor { bytes, pos: 0 };
-    let aclass = cursor.matrix("Aclass")?;
+    let aclass = cursor.matrix_with_text_limit("Aclass", first_only.then_some(false))?;
     let class_rows = aclass.text_rows(false)?;
     if class_rows.first().map(String::as_str) != Some("Atrajectory") {
         return err("Aclass[0] is not `Atrajectory`");
@@ -386,8 +408,12 @@ fn read_selected_trajectory(
         Some("binNormal") | None => false,
         Some(other) => return err(format!("unsupported Aclass storage `{other}`")),
     };
-    let names = cursor.matrix("name")?.text_rows(transposed)?;
-    let descriptions = cursor.matrix("description")?.text_rows(transposed)?;
+    let names = cursor
+        .matrix_with_text_limit("name", first_only.then_some(transposed))?
+        .text_rows(transposed)?;
+    let descriptions = cursor
+        .matrix_with_text_limit("description", first_only.then_some(transposed))?
+        .text_rows(transposed)?;
     let info = cursor.matrix("dataInfo")?;
     let data_1 = cursor.matrix("data_1")?;
     let data_2 = cursor.matrix("data_2")?;
@@ -396,6 +422,15 @@ fn read_selected_trajectory(
     if descriptions.len() != count {
         return err("name and description counts differ");
     }
+    if first_only
+        && (if transposed {
+            info.rows != 4 || info.cols != count
+        } else {
+            info.cols != 4 || info.rows != count
+        })
+    {
+        return err("invalid dataInfo shape");
+    }
     // dataInfo is 4 x n (binTrans: rows=4, cols=n) or n x 4 (binNormal).
     let info_at = |var: usize, field: usize| -> Result<i64, MatError> {
         let index = if transposed {
@@ -403,10 +438,19 @@ fn read_selected_trajectory(
         } else {
             field * info.rows + var
         };
-        info.values
+        let value = *info
+            .values
             .get(index)
-            .map(|v| *v as i64)
-            .ok_or_else(|| MatError("dataInfo is too small".into()))
+            .ok_or_else(|| MatError("dataInfo is too small".into()))?;
+        if first_only
+            && (!value.is_finite()
+                || value.fract() != 0.0
+                || value < i32::MIN as f64
+                || value > i32::MAX as f64)
+        {
+            return err("nonintegral or out-of-range dataInfo entry");
+        }
+        Ok(value as i64)
     };
     // Number of variables stored per data set and number of samples.
     let (d1_vars, d1_samples) = if transposed {
@@ -433,6 +477,9 @@ fn read_selected_trajectory(
     for i in 0..count {
         let dataset = info_at(i, 0)?;
         let raw_index = info_at(i, 1)?;
+        if first_only && names[i] == "time" && (dataset != 0 || raw_index != 1) {
+            return err("named time variable does not identify the actual abscissa");
+        }
         let column = raw_index.unsigned_abs() as usize;
         if column == 0 {
             return err(format!("variable `{}` has data index 0", names[i]));
@@ -462,12 +509,17 @@ fn read_selected_trajectory(
         if names[i] != "time" && selected.is_some_and(|chosen| !chosen.contains(&names[i])) {
             continue;
         }
+        let output_samples = if first_only {
+            d2_samples.min(1)
+        } else {
+            d2_samples
+        };
         let series: Vec<f64> = if is_parameter {
             // Parameters store their value at start (and end); expand to the time grid.
             let value = sign * sample(matrix, vars, samples, column, 0);
-            vec![value; d2_samples]
+            vec![value; output_samples]
         } else {
-            (0..samples)
+            (0..output_samples)
                 .map(|k| sign * sample(matrix, vars, samples, column, k))
                 .collect()
         };
@@ -480,6 +532,7 @@ fn read_selected_trajectory(
     }
     let time = match variables.iter().position(|v| v.name == "time") {
         Some(i) => values[i].clone(),
+        None if first_only => return err("result has no named time variable"),
         None if d2_vars > 0 => (0..d2_samples)
             .map(|k| sample(&data_2, d2_vars, d2_samples, 0, k))
             .collect(),
@@ -647,6 +700,14 @@ impl Cursor<'_> {
     }
 
     fn matrix(&mut self, expected: &str) -> Result<Matrix, MatError> {
+        self.matrix_with_text_limit(expected, None)
+    }
+
+    fn matrix_with_text_limit(
+        &mut self,
+        expected: &str,
+        text_limit: Option<bool>,
+    ) -> Result<Matrix, MatError> {
         // Peek the type word in little endian; a big-endian file has M = 1.
         let raw = self.i32(false)?;
         let (type_word, big_endian) = if (0..=4052).contains(&raw) {
@@ -680,6 +741,24 @@ impl Cursor<'_> {
             return err(format!("expected matrix `{expected}`, found `{name}`"));
         }
         let (rows, cols) = (rows as usize, cols as usize);
+        // Optional automatic observation must bound decoded work, not merely
+        // the byte payload: even zero-sized matrices can advertise billions of strings.
+        if let Some(transposed) = text_limit {
+            const MAX_STRINGS: usize = 65_536;
+            const MAX_STRING_LENGTH: usize = 16_384;
+            const MAX_TEXT_CELLS: usize = 4 * 1024 * 1024;
+            let (count, length) = if transposed {
+                (cols, rows)
+            } else {
+                (rows, cols)
+            };
+            if count > MAX_STRINGS
+                || length > MAX_STRING_LENGTH
+                || count.saturating_mul(length) > MAX_TEXT_CELLS
+            {
+                return err("result text metadata exceeds automatic observation limits");
+            }
+        }
         let count = rows
             .checked_mul(cols)
             .ok_or_else(|| MatError("matrix is too large".into()))?;
@@ -821,7 +900,8 @@ pub(crate) mod tests {
     #[test]
     fn selected_reader_expands_only_requested_signed_aliases_and_parameters() {
         let result =
-            read_selected_trajectory(&sample_file(), Some(&["y".into(), "k".into()])).unwrap();
+            read_selected_trajectory(&sample_file(), Some(&["y".into(), "k".into()]), false)
+                .unwrap();
         let names: Vec<_> = result.variables.iter().map(|v| v.name.as_str()).collect();
         assert_eq!(names, ["time", "k", "y"]);
         assert_eq!(result.time, [0.0, 0.5, 1.0]);
@@ -943,6 +1023,14 @@ pub(crate) mod tests {
         for transposed in [true, false] {
             for single_precision in [false, true] {
                 let label = format!("transposed={transposed} single={single_precision}");
+                let bytes = dymola_style_file(transposed, single_precision);
+                let first = read_selected_trajectory(&bytes, Some(&["q".into(), "y".into()]), true)
+                    .unwrap();
+                assert_eq!(first.time, [0.0]);
+                assert_eq!(first.series("q").unwrap(), [-4.0]);
+                assert_eq!(first.series("y").unwrap(), [-1.0]);
+                assert!(first.series("p").is_none());
+                assert!(first.series("x").is_none());
                 let result = read_trajectory(&dymola_style_file(transposed, single_precision))
                     .unwrap_or_else(|error| panic!("{label}: {error}"));
                 let names: Vec<_> = result.variables.iter().map(|v| v.name.as_str()).collect();
@@ -960,6 +1048,35 @@ pub(crate) mod tests {
                 assert_eq!(result.variables[5].description, "second signal", "{label}");
                 assert_eq!(result.variables[0].description, "Time in [s]", "{label}");
             }
+        }
+    }
+
+    #[test]
+    fn first_samples_reject_unbounded_text_shapes_and_invalid_time_metadata() {
+        for (rows, cols) in [(65_537, 0), (0, 16_385)] {
+            let mut bytes = Vec::new();
+            header(&mut bytes, 51, rows, cols, "Aclass");
+            let error = read_selected_trajectory(&bytes, Some(&[]), true).unwrap_err();
+            assert!(error.0.contains("metadata exceeds"), "{error}");
+        }
+        for (rows, cols) in [(0, 65_537), (16_385, 0)] {
+            let mut bytes = Vec::new();
+            aclass(&mut bytes);
+            header(&mut bytes, 51, rows, cols, "name");
+            let error = read_selected_trajectory(&bytes, Some(&[]), true).unwrap_err();
+            assert!(error.0.contains("metadata exceeds"), "{error}");
+        }
+        for (dataset, index) in [(1_i32, 1_i32), (0, -1), (0, 2), (2, 2)] {
+            let mut bytes = sample_file();
+            let data_info = bytes
+                .windows(b"dataInfo\0".len())
+                .position(|s| s == b"dataInfo\0")
+                .unwrap()
+                + b"dataInfo\0".len();
+            bytes[data_info..data_info + 4].copy_from_slice(&dataset.to_le_bytes());
+            bytes[data_info + 4..data_info + 8].copy_from_slice(&index.to_le_bytes());
+            let error = read_selected_trajectory(&bytes, Some(&["k".into()]), true).unwrap_err();
+            assert!(error.0.contains("actual abscissa"), "{error}");
         }
     }
 

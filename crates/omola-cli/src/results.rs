@@ -22,11 +22,71 @@ pub struct RunMetadata {
     parameters: Vec<String>,
     /// Dymola `initialNames`/`initialValues` start values applied with `-override`.
     initial: Vec<String>,
+    /// Values actually observed at the first stored MAT sample, not echoed inputs.
+    override_observations: Vec<OverrideObservation>,
     output_result_file: String,
     /// File name of `output_result_file`, which is `NAME.mat`/`NAME.csv` for `--result-file`.
     result_file_name: String,
     solver_settings: String,
     units: String,
+}
+
+#[derive(Debug, Serialize)]
+struct OverrideObservation {
+    name: String,
+    kind: &'static str,
+    requested: String,
+    observed_value: Option<f64>,
+    observed_time: Option<f64>,
+    source: &'static str,
+}
+
+fn observe_overrides(
+    path: &Path,
+    parameters: &[(String, String)],
+    initial: &[(String, String)],
+) -> Vec<OverrideObservation> {
+    if parameters.is_empty() && initial.is_empty() {
+        return Vec::new();
+    }
+    let names: Vec<String> = parameters
+        .iter()
+        .chain(initial)
+        .map(|(name, _)| name.clone())
+        .collect();
+    let trajectory = match extension(path).as_deref() {
+        Some("mat" | "dsres") => omola_core::mat::read_first_samples_file(path, &names).ok(),
+        _ => None,
+    };
+    parameters
+        .iter()
+        .map(|pair| ("parameter", pair))
+        .chain(initial.iter().map(|pair| ("initial", pair)))
+        .map(|(kind, (name, requested))| {
+            let sample = trajectory.as_ref().and_then(|data| {
+                if data.variables.iter().filter(|v| v.name == "time").count() != 1
+                    || data.variables.iter().filter(|v| v.name == *name).count() != 1
+                {
+                    return None;
+                }
+                let t = *data.time.first()?;
+                let v = *data.series(name)?.first()?;
+                (t.is_finite() && v.is_finite()).then_some((t, v))
+            });
+            OverrideObservation {
+                name: name.clone(),
+                kind,
+                requested: requested.clone(),
+                observed_value: sample.map(|(_, v)| v),
+                observed_time: sample.map(|(t, _)| t),
+                source: if sample.is_some() {
+                    "mat_first_stored_sample"
+                } else {
+                    "unavailable"
+                },
+            }
+        })
+        .collect()
 }
 
 pub fn write_run_metadata(
@@ -71,6 +131,7 @@ pub fn write_run_metadata(
             .iter()
             .map(|(name, value)| format!("{name}={value}"))
             .collect(),
+        override_observations: observe_overrides(result_path, parameters, initial),
         output_result_file: result_path.display().to_string(),
         result_file_name: result_path
             .file_name()
@@ -877,6 +938,22 @@ mod tests {
         ));
         fs::create_dir(&dir).unwrap();
         let result_file = dir.join("sample_res.mat");
+        use omola_core::mat::{write_trajectory, ResultVariable, TrajectoryResult};
+        let variables = ["time", "gravity", "height"]
+            .into_iter()
+            .map(|name| ResultVariable {
+                name: name.into(),
+                description: String::new(),
+                is_parameter: name == "gravity",
+            })
+            .collect();
+        let original = write_trajectory(&TrajectoryResult {
+            variables,
+            time: vec![0.4, 0.4, 1.0],
+            values: vec![vec![0.4, 0.4, 1.0], vec![10.0; 3], vec![2.0, 3.0, 4.0]],
+        })
+        .unwrap();
+        fs::write(&result_file, &original).unwrap();
         let result = CommandResult {
             omc_version: "OpenModelica 1.27.1".into(),
             output: "simulationOptions = \"stopTime = 1.0\"".into(),
@@ -894,7 +971,53 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(json["parameters"][0], "gravity=9.81");
         assert_eq!(json["initial"][0], "height=1.5");
+        assert_eq!(
+            json["override_observations"][0]["source"],
+            "mat_first_stored_sample"
+        );
+        assert_eq!(json["override_observations"][0]["requested"], "9.81");
+        assert_eq!(json["override_observations"][0]["observed_value"], 10.0);
+        assert_eq!(json["override_observations"][1]["kind"], "initial");
+        assert_eq!(json["override_observations"][1]["observed_value"], 2.0);
+        assert_eq!(json["override_observations"][1]["observed_time"], 0.4);
+        let old_sidecar = fs::read(&path).unwrap();
+        assert!(write_run_metadata(
+            &result,
+            Path::new("model.mo"),
+            "Demo",
+            now_unix_ms(),
+            &[],
+            &[]
+        )
+        .is_err());
+        assert_eq!(fs::read(&path).unwrap(), old_sidecar);
+        let unavailable = observe_overrides(
+            result.result_file.as_deref().unwrap(),
+            &[("absent".into(), "1".into())],
+            &[],
+        );
+        assert_eq!(unavailable[0].source, "unavailable");
+        assert!(unavailable[0].observed_value.is_none());
+        assert_eq!(
+            fs::read(result.result_file.as_deref().unwrap()).unwrap(),
+            original
+        );
         assert_eq!(json["result_file_name"], "sample_res.mat");
+        let input = [("gravity".into(), "9.81".into())];
+        let corrupted = dir.join("corrupted.mat");
+        fs::write(&corrupted, b"not a MAT file").unwrap();
+        assert_eq!(
+            observe_overrides(&corrupted, &input, &[])[0].source,
+            "unavailable"
+        );
+        let too_large = dir.join("large.mat");
+        fs::write(&too_large, &original).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&too_large).unwrap();
+        file.set_len(16 * 1024 * 1024 + 1).unwrap();
+        assert_eq!(
+            observe_overrides(&too_large, &input, &[])[0].source,
+            "unavailable"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
