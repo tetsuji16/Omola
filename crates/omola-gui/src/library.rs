@@ -468,11 +468,15 @@ pub fn translate_script_with_user_files(
     );
     for (i, spec) in libraries.iter().enumerate() {
         script.push_str(&load_statement(spec, &format!("omolaLib{i}"))?);
+        script.push_str(&format!("if not omolaLib{i} then print(\"Error: translation library {} could not be loaded\\n\"); end if;\n", spec.name));
     }
     append_user_files(&mut script, user_files);
-    script.push_str(&format!(
-        "omolaBuild := buildModel({class});\nprint(\"OMOLA_BEGIN build\\n\" + omolaBuild[1] + \"\\nOMOLA_END build\\n\");\nprint(\"OMOLA_BEGIN errors\\n\" + getErrorString() + \"\\nOMOLA_END errors\\n\");\n"
-    ));
+    for spec in libraries {
+        if let Some(version) = &spec.version {
+            script.push_str(&format!("if getVersion({}) <> \"{}\" then print(\"Error: translation library {} did not load the requested version\\n\"); end if;\n", spec.name, escape_modelica_string(version), spec.name));
+        }
+    }
+    script.push_str(&omola_core::translation_build_statement(class)?);
     Ok(script)
 }
 
@@ -840,10 +844,13 @@ mod tests {
             .find("loadFile(\"/tmp/run/Demo_M.mo\")")
             .expect("load");
         let build = script
-            .find("omolaBuild := buildModel(Demo.M);")
+            .find("omolaTranslate := buildModel(Demo.M);")
             .expect("build");
         assert!(cd < load && load < build, "{script}");
-        assert!(script.contains("OMOLA_BEGIN build") && script.contains("OMOLA_BEGIN errors"));
+        assert!(
+            script.contains("OMOLA_TRANSLATE_EXECUTABLE:")
+                && script.contains("OMOLA_TRANSLATE_INIT:")
+        );
         assert!(
             !script.contains("simulate("),
             "Translate must not run the model"

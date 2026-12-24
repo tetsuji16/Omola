@@ -6,7 +6,8 @@
 //! centre, the command/log window at the bottom, and a browser bar with the layer toolbar.
 
 use crate::backend::{
-    ClassContext, Event, Job, LogLevel, LogTab, SimulationOutcome, SimulationSetup, Worker,
+    ClassContext, Event, Job, LogLevel, LogTab, RequestId, SimulationOutcome, SimulationSetup,
+    Worker,
 };
 use crate::diagram::Placement;
 use crate::edit::EditOp;
@@ -393,6 +394,15 @@ pub enum EditorCommand {
     Paste,
 }
 
+pub struct PendingModelEdit {
+    pub request_id: RequestId,
+    pub document_id: crate::model::DocumentId,
+    pub revision: u64,
+    pub class: String,
+    pub source: String,
+    pub rename_selection: Option<(String, String)>,
+}
+
 pub struct OmolaApp {
     pub tab: RibbonTab,
     pub graphics_layer: Layer,
@@ -516,13 +526,11 @@ pub struct OmolaApp {
     /// The user chose to discard unsaved changes: the next close request goes through.
     pub exit_confirmed: bool,
     pub frame_stats: crate::perf::FrameStats,
-    pub pending_edit: Option<String>,
+    pub pending_edit: Option<PendingModelEdit>,
+    next_request_id: u64,
     /// Result copies still queued or running on the worker.
     pub pending_result_copies: usize,
     pub result_copy_close_warned: bool,
-    /// Text of the document when the running edit was submitted: a result for an
-    /// older text is not applied (G53).
-    pub pending_edit_text: Option<String>,
     /// The native "Save as" dialog that is still open belongs to a document whose
     /// index is no longer valid; its answer is ignored (G53).
     pub stale_save_as: bool,
@@ -684,9 +692,9 @@ impl OmolaApp {
             exit_confirmed: false,
             frame_stats: crate::perf::FrameStats::disabled(),
             pending_edit: None,
+            next_request_id: 1,
             pending_result_copies: 0,
             result_copy_close_warned: false,
-            pending_edit_text: None,
             stale_save_as: false,
             edit_close_warned: false,
             rename_dialog: None,
@@ -712,6 +720,15 @@ impl OmolaApp {
     // ---------------------------------------------------------------- user files
 
     // ---------------------------------------------------------------- check & simulate
+
+    pub(super) fn allocate_request_id(&mut self) -> RequestId {
+        let id = RequestId(self.next_request_id);
+        self.next_request_id = self
+            .next_request_id
+            .checked_add(1)
+            .expect("request ID exhausted");
+        id
+    }
 
     /// Apply worker events. Called once per frame.
     pub fn handle_events(&mut self) {
@@ -834,11 +851,7 @@ impl OmolaApp {
                         }
                     }
                 }
-                Event::ModelEdited { class, result } => {
-                    self.pending_placement = None;
-                    self.selected_connection = None;
-                    self.handle_model_edited_event(Event::ModelEdited { class, result });
-                }
+                event @ Event::ModelEdited { .. } => self.handle_model_edited_event(event),
             }
         }
     }
