@@ -460,8 +460,19 @@ pub(crate) fn linearization_report(linear: &omola_core::Linearization, time: f64
             names.join(", ")
         }
     };
+    let vector = |values: &Option<Vec<f64>>| match values {
+        Some(values) => format!(
+            "[{}]",
+            values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None => "(unavailable)".to_owned(),
+    };
     format!(
-        "{}\nLinearization: succeeded at time {time}\nStates (n={}): {}\nInputs (m={}): {}\nOutputs (p={}): {}\nA ({}x{}) = {}\nB ({}x{}) = {}\nC ({}x{}) = {}\nD ({}x{}) = {}\nLinear model: {}\n",
+        "{}\nLinearization: succeeded at time {time}\nStates (n={}): {}\nInputs (m={}): {}\nOutputs (p={}): {}\nx0 (n={}) = {}\nu0 (m={}) = {}\nA ({}x{}) = {}\nB ({}x{}) = {}\nC ({}x{}) = {}\nD ({}x{}) = {}\nLinear model: {}\n",
         linear.omc_version,
         model.n,
         names(&model.states),
@@ -469,6 +480,10 @@ pub(crate) fn linearization_report(linear: &omola_core::Linearization, time: f64
         names(&model.inputs),
         model.p,
         names(&model.outputs),
+        model.n,
+        vector(&model.x0),
+        model.m,
+        vector(&model.u0),
         model.n,
         model.n,
         format_matrix(&model.a),
