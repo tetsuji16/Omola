@@ -86,7 +86,7 @@ const MAPPINGS: &[Mapping] = &[
         dymola_function: "simulateMultiExtendedModel",
         status: "partial",
         omola_equivalent: Some("omola sweep runs: one omola simulate per row of initialValues, each in its own folder, listed in sweep.json"),
-        limitation: "Maps the model file, class, startTime, stopTime, numberOfIntervals/outputInterval, tolerance, method and initialNames with one row of initialValues per run (applied as start values, as for simulateModel). Optional finalNames returns ordered last stored samples per successful run in sweep.json, with failed rows explicitly marked. A native Dymola matrix is not returned. At most 100 runs.",
+        limitation: "Maps the model file, class, startTime, stopTime, numberOfIntervals/outputInterval, tolerance, method and initialNames with one row of initialValues per run (applied as start values, as for simulateModel). Omitted startTime and tolerance and the zero numberOfIntervals sentinel match simulateModel. Optional finalNames returns ordered last stored samples per successful run in sweep.json, with failed rows explicitly marked. A native Dymola matrix is not returned. At most 100 runs.",
         evidence_fixtures: &["first-order-sweep"],
     },
     Mapping {
@@ -435,10 +435,11 @@ fn call(args: &[String]) -> Result<String, BackendError> {
                 ));
             };
             let runs = multi_runs(names, rows)?;
+            let effective = effective_dymola_simulate_options(&values);
             let passthrough: Vec<(String, String)> = crate::sweep::SIMULATE_OPTIONS
                 .iter()
                 .filter_map(|option| {
-                    values
+                    effective
                         .get(*option)
                         .map(|value| ((*option).to_owned(), value.clone()))
                 })
@@ -486,6 +487,12 @@ fn call(args: &[String]) -> Result<String, BackendError> {
 /// count leaves the regular grid unspecified; unlike the native CLI, zero
 /// in this argument is a sentinel, not an explicit grid with zero intervals.
 fn simulate_model_arguments(values: &HashMap<String, String>) -> Vec<String> {
+    forwarded(&effective_dymola_simulate_options(values), SIMULATE_OPTIONS)
+}
+
+/// Single and multi bridge calls share the same defaults and zero-interval
+/// sentinel, without changing the ordinary native simulate/sweep options.
+fn effective_dymola_simulate_options(values: &HashMap<String, String>) -> HashMap<String, String> {
     let mut effective = values.clone();
     effective
         .entry("--start-time".to_owned())
@@ -499,7 +506,7 @@ fn simulate_model_arguments(values: &HashMap<String, String>) -> Vec<String> {
     {
         effective.remove("--number-of-intervals");
     }
-    forwarded(&effective, SIMULATE_OPTIONS)
+    effective
 }
 
 /// Re-emit the options a function maps, in a fixed order, as CLI arguments.
