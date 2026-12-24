@@ -1,28 +1,16 @@
+mod support;
+use support::TestDir;
+
 use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
-    time::SystemTime,
 };
 
-struct Dir(PathBuf);
+struct Dir(TestDir);
 impl Dir {
     fn new() -> Self {
-        let p = std::env::temp_dir().join(format!(
-            "omola-dependent-build-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&p).unwrap();
-        Self(p)
-    }
-}
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        Self(TestDir::new("dependent-build"))
     }
 }
 fn fixture(name: &str) -> PathBuf {

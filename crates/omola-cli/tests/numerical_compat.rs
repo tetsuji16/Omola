@@ -1,5 +1,7 @@
+mod support;
 use serde_json::Value;
-use std::{fs, path::Path, process::Command, time::SystemTime};
+use std::{fs, path::Path, process::Command};
+use support::TestDir;
 
 fn report(manifest: &Path, success: bool) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_omola"))
@@ -36,22 +38,7 @@ fn stiff_and_dae_match_independent_analytic_samples() {
 #[test]
 #[ignore = "requires real OpenModelica 1.27.x"]
 fn a_rounded_reference_cannot_pass_as_an_exact_observation() {
-    let dir = std::env::temp_dir().join(format!(
-        "omola-golden-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&dir).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(dir.clone());
+    let dir = TestDir::new("golden");
     fs::write(dir.join("Precision.mo"), "model Precision\n Real x(start=1.234567890123,fixed=true);\nequation der(x)=0;\nend Precision;\n").unwrap();
     let manifest = dir.join("manifest.toml");
     fs::write(
@@ -98,22 +85,7 @@ relative_tolerance=0.0
 fn initialization_failure_reports_the_guard_without_publishing_a_partial_run() {
     let model =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/compat/numerical/InitGuard.mo");
-    let dir = std::env::temp_dir().join(format!(
-        "omola-init-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&dir).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(dir.clone());
+    let dir = TestDir::new("init");
     let run = |prefix: &str, value: &str| {
         Command::new(env!("CARGO_BIN_EXE_omola"))
             .current_dir(&dir)
