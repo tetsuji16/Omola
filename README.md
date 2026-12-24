@@ -278,3 +278,13 @@ This project uses MIT for original Rust code. OpenModelica is a separate depende
 The author's other free tools and open-source software are collected at [御サーバー (o-server.main.jp)](https://o-server.main.jp/), including [Markda](https://o-server.main.jp/markda/) (a source-preserving Markdown editor for VS Code), [simpylink](https://o-server.main.jp/simpylink/) (a block-diagram simulator that generates Python), [avese](https://o-server.main.jp/avese/) (3D data plots), and [microProject](https://o-server.main.jp/micro-project/) (a Gantt-chart project planner).
 
 作者が無料で公開しているツールとオープンソースソフトは [御サーバー](https://o-server.main.jp/) にまとめています。
+
+For a fresh CLI simulation starting from explicitly chosen scalar values,
+`omola results scalar-start run.mat --variables x,y` prints JSON. Pass its
+`start_time` and `initial` strings to `omola simulate --start-time … --initial …`
+with a later stop time and a new output prefix. The original result is only read.
+This transfers observations, not a solver checkpoint: choose the actual continuous
+states of the same model yourself. CSV has no state/parameter type metadata.
+If a selected value changes among the last timestamp's event rows, extraction fails.
+Matching values do **not** imply that hidden discrete state, event history, or
+solver internals can be restored. Native Dymola continuation is unverified.

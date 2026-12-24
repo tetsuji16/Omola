@@ -357,6 +357,14 @@ pub fn read_selected_trajectory_file(
     read_selected_trajectory(&bytes, Some(names), false)
 }
 
+/// Read a trajectory for an explicit scalar handoff. Unlike ordinary viewing,
+/// transferring values must never guess the clock or truncate malformed column indices.
+pub fn read_scalar_start_file(path: &Path, names: &[String]) -> Result<TrajectoryResult, MatError> {
+    let bytes =
+        fs::read(path).map_err(|e| MatError(format!("could not read {}: {e}", path.display())))?;
+    decode_selected(&bytes, Some(names), ReadPurpose::ScalarStart)
+}
+
 /// Observe only the first stored value for selected variables, without expanding
 /// constant parameters or aliases across the full time grid. The optional
 /// metadata read is bounded to avoid adding an unbounded allocation to a
@@ -388,8 +396,33 @@ fn read_selected_trajectory(
     selected: Option<&[String]>,
     first_only: bool,
 ) -> Result<TrajectoryResult, MatError> {
+    decode_selected(
+        bytes,
+        selected,
+        if first_only {
+            ReadPurpose::FirstObservation
+        } else {
+            ReadPurpose::Viewing
+        },
+    )
+}
+
+#[derive(PartialEq, Eq)]
+enum ReadPurpose {
+    Viewing,
+    FirstObservation,
+    ScalarStart,
+}
+
+fn decode_selected(
+    bytes: &[u8],
+    selected: Option<&[String]>,
+    purpose: ReadPurpose,
+) -> Result<TrajectoryResult, MatError> {
+    let first_only = purpose == ReadPurpose::FirstObservation;
+    let strict = purpose != ReadPurpose::Viewing;
     let mut cursor = Cursor { bytes, pos: 0 };
-    let aclass = cursor.matrix_with_text_limit("Aclass", first_only.then_some(false))?;
+    let aclass = cursor.matrix_with_text_limit("Aclass", strict.then_some(false))?;
     let class_rows = aclass.text_rows(false)?;
     if class_rows.first().map(String::as_str) != Some("Atrajectory") {
         return err("Aclass[0] is not `Atrajectory`");
@@ -409,10 +442,10 @@ fn read_selected_trajectory(
         Some(other) => return err(format!("unsupported Aclass storage `{other}`")),
     };
     let names = cursor
-        .matrix_with_text_limit("name", first_only.then_some(transposed))?
+        .matrix_with_text_limit("name", strict.then_some(transposed))?
         .text_rows(transposed)?;
     let descriptions = cursor
-        .matrix_with_text_limit("description", first_only.then_some(transposed))?
+        .matrix_with_text_limit("description", strict.then_some(transposed))?
         .text_rows(transposed)?;
     let info = cursor.matrix("dataInfo")?;
     let data_1 = cursor.matrix("data_1")?;
@@ -422,7 +455,12 @@ fn read_selected_trajectory(
     if descriptions.len() != count {
         return err("name and description counts differ");
     }
-    if first_only
+    if purpose == ReadPurpose::ScalarStart
+        && names.iter().filter(|n| n.as_str() == "time").count() != 1
+    {
+        return err("scalar starts require exactly one named time variable");
+    }
+    if strict
         && (if transposed {
             info.rows != 4 || info.cols != count
         } else {
@@ -442,7 +480,7 @@ fn read_selected_trajectory(
             .values
             .get(index)
             .ok_or_else(|| MatError("dataInfo is too small".into()))?;
-        if first_only
+        if strict
             && (!value.is_finite()
                 || value.fract() != 0.0
                 || value < i32::MIN as f64
@@ -477,8 +515,18 @@ fn read_selected_trajectory(
     for i in 0..count {
         let dataset = info_at(i, 0)?;
         let raw_index = info_at(i, 1)?;
-        if first_only && names[i] == "time" && (dataset != 0 || raw_index != 1) {
+        if strict && names[i] == "time" && (dataset != 0 || raw_index != 1) {
             return err("named time variable does not identify the actual abscissa");
+        }
+        if purpose == ReadPurpose::ScalarStart
+            && names[i] != "time"
+            && selected.is_some_and(|chosen| chosen.contains(&names[i]))
+            && (dataset == 0 || (dataset == 2 && raw_index.unsigned_abs() == 1))
+        {
+            return err(format!(
+                "variable `{}` aliases the abscissa, not a scalar start",
+                names[i]
+            ));
         }
         let column = raw_index.unsigned_abs() as usize;
         if column == 0 {
