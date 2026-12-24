@@ -207,6 +207,182 @@ fn bridge_defaults_explicit_options_invalid_ranges_and_terminal_rows() {
 
 #[test]
 #[ignore = "requires a real OpenModelica installation via PATH or OMOLA_OMC"]
+fn multi_bridge_matches_single_defaults_and_preserves_native_sweep_options() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("MultiDefaults.mo"),
+        r#"model MultiDefaults
+  parameter Real drift=2;
+  Real x(start=1,fixed=true);
+equation
+  der(x)=drift;
+  annotation(experiment(StartTime=0.4,StopTime=2.6,Tolerance=0.005));
+end MultiDefaults;
+"#,
+    )
+    .unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_omola"))
+            .current_dir(&fixture.0)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let bridge = |function: &str, prefix: &str, rows: &str, options: &[&str]| {
+        let mut args = vec![
+            "bridge",
+            "call",
+            "--function",
+            function,
+            "--model",
+            "MultiDefaults.mo",
+            "--class",
+            "MultiDefaults",
+            "--initial-names",
+            "drift",
+            "--initial-values",
+            rows,
+            "--output",
+            prefix,
+        ];
+        if function == "Dymola.simulateMultiExtendedModel" {
+            args.extend(["--final-names", "x"]);
+        }
+        args.extend_from_slice(options);
+        cli(&args)
+    };
+    let successful = |result: Output| successful_stdout(result);
+    let summary = |prefix: &str| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(fixture.0.join(prefix).join("sweep.json")).unwrap())
+            .unwrap()
+    };
+    let settings = |path: &str, key: &str| -> f64 {
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(fixture.0.join(path)).unwrap()).unwrap();
+        metadata["solver_settings"]
+            .as_str()
+            .unwrap()
+            .split(',')
+            .filter_map(|entry| entry.split_once('='))
+            .find(|(k, _)| k.trim() == key)
+            .unwrap()
+            .1
+            .trim()
+            .parse()
+            .unwrap()
+    };
+    let single = successful(bridge("Dymola.simulateModel", "single", "2", &[]));
+    assert_eq!(solver_option(&single, "startTime"), 0.0);
+    assert_eq!(solver_option(&single, "tolerance"), 0.0001);
+    let single_result =
+        omola_core::mat::read_trajectory_file(&fixture.0.join("single_res.mat")).unwrap();
+    for (prefix, options) in [
+        ("default", vec![]),
+        ("zero", vec!["--number-of-intervals", "0"]),
+    ] {
+        successful(bridge(
+            "Dymola.simulateMultiExtendedModel",
+            prefix,
+            "2;3",
+            &options,
+        ));
+        let report = summary(prefix);
+        let rows = report["runs"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (index, row) in rows.iter().enumerate() {
+            assert_eq!(row["status"], "ok", "{row}");
+            let drift = 2.0 + index as f64;
+            assert_eq!(row["values"]["drift"].as_f64(), Some(drift));
+            assert_eq!(row["final_time"].as_f64(), Some(1.0));
+            assert!(
+                (row["final_values"][0].as_f64().unwrap() - (1.0 + drift)).abs() < 1e-8,
+                "{row}"
+            );
+            let path = row["run_metadata"].as_str().unwrap();
+            assert_eq!(settings(path, "startTime"), 0.0);
+            assert_eq!(settings(path, "tolerance"), 0.0001);
+            let result = omola_core::mat::read_trajectory_file(
+                &fixture.0.join(row["result_file"].as_str().unwrap()),
+            )
+            .unwrap();
+            assert_eq!(result.time, single_result.time);
+            for (t, x) in result.time.iter().zip(result.series("x").unwrap()) {
+                assert!((x - (1.0 + drift * t)).abs() < 1e-8);
+            }
+        }
+    }
+    // Explicit values override defaults; zero is still a sentinel when an output
+    // interval is explicitly supplied to the same call.
+    for (prefix, interval) in [
+        ("explicit", vec!["--number-of-intervals", "4"]),
+        (
+            "interval",
+            vec!["--number-of-intervals", "0", "--output-interval", "0.125"],
+        ),
+    ] {
+        let mut options = vec![
+            "--start-time",
+            "0.25",
+            "--stop-time",
+            "0.75",
+            "--tolerance",
+            "0.000003",
+        ];
+        options.extend(interval);
+        successful(bridge(
+            "Dymola.simulateMultiExtendedModel",
+            prefix,
+            "2;3",
+            &options,
+        ));
+        for (index, row) in summary(prefix)["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            let path = row["run_metadata"].as_str().unwrap();
+            assert_eq!(settings(path, "startTime"), 0.25);
+            assert_eq!(settings(path, "stopTime"), 0.75);
+            assert_eq!(settings(path, "tolerance"), 0.000003);
+            assert_eq!(settings(path, "numberOfIntervals"), 4.0);
+            assert_eq!(row["final_time"].as_f64(), Some(0.75));
+            assert!(
+                (row["final_values"][0].as_f64().unwrap() - (1.0 + (2.0 + index as f64) * 0.5))
+                    .abs()
+                    < 1e-8
+            );
+        }
+    }
+    successful(cli(&[
+        "sweep",
+        "--model",
+        "MultiDefaults.mo",
+        "--class",
+        "MultiDefaults",
+        "--parameter",
+        "drift=2",
+        "--output",
+        "native",
+    ]));
+    let native = summary("native");
+    let path = native["runs"][0]["run_metadata"].as_str().unwrap();
+    assert_eq!(settings(path, "startTime"), 0.4);
+    assert_eq!(settings(path, "tolerance"), 0.005);
+    let rejected = bridge(
+        "Dymola.simulateMultiExtendedModel",
+        "unsupported",
+        "2;3",
+        &["--parameters", "drift=4"],
+    );
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr)
+        .contains("unsupported Dymola.simulateMultiExtendedModel option"));
+    assert!(!fixture.0.join("unsupported").exists());
+}
+
+#[test]
+#[ignore = "requires a real OpenModelica installation via PATH or OMOLA_OMC"]
 fn overrides_require_a_changeable_quantity_before_result_publication() {
     let fixture = Fixture::new();
     fs::write(
