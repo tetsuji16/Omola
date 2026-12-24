@@ -43,9 +43,8 @@ pub fn min_max_indices(t: &[f64], v: &[f64], x0: f64, x1: f64, columns: usize) -
         last: usize,
     }
     let mut buckets: Vec<Option<Bucket>> = vec![None; columns];
-    let width = x1 - x0;
     for &i in &in_range {
-        let column = (((t[i] - x0) / width) * columns as f64)
+        let column = (omola_core::plot::axis_fraction(t[i], x0, x1) * columns as f64)
             .floor()
             .clamp(0.0, (columns - 1) as f64) as usize;
         match &mut buckets[column] {
@@ -86,6 +85,19 @@ pub fn min_max_indices(t: &[f64], v: &[f64], x0: f64, x1: f64, columns: usize) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extreme_finite_times_use_distinct_columns() {
+        let t: Vec<_> = (0..100)
+            .map(|i| omola_core::plot::axis_value(i as f64 / 99.0, -f64::MAX, f64::MAX))
+            .collect();
+        let v = vec![0.0; t.len()];
+        let selected = min_max_indices(&t, &v, -f64::MAX, f64::MAX, 10);
+        assert!(selected.len() >= 20 && selected.len() <= 40, "{selected:?}");
+        assert_eq!(selected.first(), Some(&0));
+        assert_eq!(selected.last(), Some(&99));
+        assert!(selected.windows(2).all(|w| w[0] < w[1]));
+    }
 
     #[test]
     fn small_series_keeps_all_in_range_samples() {
