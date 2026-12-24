@@ -375,8 +375,16 @@ pub struct PersistedState {
 /// Storage key for [`PersistedState`] in eframe's `Storage`.
 const STATE_KEY: &str = "omola_gui_state";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParameterOwner {
+    pub document_id: crate::model::DocumentId,
+    pub revision: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParameterDialog {
+    pub request_id: RequestId,
+    pub owner: Option<ParameterOwner>,
     pub class: String,
     pub component: String,
     pub component_type: String,
@@ -862,23 +870,13 @@ impl OmolaApp {
                 Event::Instance(class, generation, result) => {
                     self.accept_instance(class, generation, result)
                 }
-                Event::Parameters { component, result } => {
-                    if let Some(dialog) = self
-                        .parameter_dialog
-                        .as_mut()
-                        .filter(|d| d.component == component)
-                    {
-                        match result {
-                            Ok(rows) => {
-                                dialog.values = rows
-                                    .iter()
-                                    .map(|r| r.current_value.clone().unwrap_or_default())
-                                    .collect();
-                                dialog.rows = Some(rows);
-                            }
-                            Err(message) => dialog.error = Some(message),
-                        }
-                    }
+                Event::Parameters {
+                    request_id,
+                    class,
+                    component,
+                    result,
+                } => {
+                    self.accept_parameter_response(request_id, &class, &component, result);
                 }
                 Event::Icon(class, result) => {
                     self.icons.insert(

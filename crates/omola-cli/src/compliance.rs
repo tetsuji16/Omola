@@ -179,6 +179,11 @@ pub(crate) fn run_category(
             library.display()
         )));
     }
+    // OMC's read-only query runs from its own private scratch directory.
+    // Resolve the caller's path before passing it across that process boundary.
+    // Unlike canonicalize(), absolute() does not add a Windows verbatim prefix
+    // or resolve symlinks away from the supplied package location.
+    let package = std::path::absolute(package)?;
     let classes: Vec<String> = cases.iter().map(|case| case.class.clone()).collect();
     let script = |class: &str| check_script(&package, class);
     let runs = run_classes(omc, &classes, timeout, jobs, None, &script);

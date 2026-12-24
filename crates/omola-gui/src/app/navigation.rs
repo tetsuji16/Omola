@@ -174,23 +174,96 @@ impl OmolaApp {
         }
     }
 
+    fn parameter_owner(&self, class: &str) -> Option<ParameterOwner> {
+        self.doc_of(class).map(|doc| ParameterOwner {
+            document_id: self.documents[doc].id,
+            revision: self.documents[doc].revision,
+        })
+    }
+
     pub fn open_parameter_dialog(&mut self, class: &str, component: &str, component_type: &str) {
-        let dialog = ParameterDialog {
+        let request_id = self.allocate_request_id();
+        let owner = self.parameter_owner(class);
+        let mut dialog = ParameterDialog {
+            request_id,
+            owner,
             class: class.to_owned(),
             component: component.to_owned(),
             component_type: component_type.to_owned(),
             rows: None,
             values: Vec::new(),
-            readonly: !self.is_user_class(class),
+            readonly: owner.is_none(),
             error: None,
         };
-        self.worker.submit(Job::LoadParameters {
+        if !self.worker.try_submit(Job::LoadParameters {
+            request_id,
             component_type: component_type.to_owned(),
             class: class.to_owned(),
             component: component.to_owned(),
             context: self.context_for(class),
-        });
+        }) {
+            dialog.error = Some("Could not queue parameter request: worker stopped.".into());
+        }
         self.parameter_dialog = Some(dialog);
+    }
+
+    pub(super) fn accept_parameter_response(
+        &mut self,
+        request_id: RequestId,
+        class: &str,
+        component: &str,
+        result: Result<Vec<crate::instance::ParamRow>, String>,
+    ) {
+        let owner = self.parameter_owner(class);
+        let Some(dialog) = self.parameter_dialog.as_mut().filter(|d| {
+            d.request_id == request_id
+                && d.class == class
+                && d.component == component
+                && d.owner == owner
+                && d.rows.is_none()
+                && d.error.is_none()
+        }) else {
+            return;
+        };
+        match result {
+            Ok(rows) => {
+                dialog.values = rows
+                    .iter()
+                    .map(|r| r.current_value.clone().unwrap_or_default())
+                    .collect();
+                dialog.rows = Some(rows);
+            }
+            Err(message) => dialog.error = Some(message),
+        }
+    }
+
+    /// Parameter values are valid only for the still-live dialog and its original source.
+    pub fn submit_parameter_dialog(&mut self, dialog: ParameterDialog) {
+        let Some(current) = self.parameter_dialog.as_ref() else {
+            return;
+        };
+        if current.request_id != dialog.request_id
+            || current.class != dialog.class
+            || current.component != dialog.component
+            || current.owner != dialog.owner
+            || current.rows != dialog.rows
+            || current.readonly
+            || current.error.is_some()
+            || current.owner.is_none()
+            || self.parameter_owner(&dialog.class) != current.owner
+        {
+            return;
+        }
+        let Some(rows) = current.rows.as_ref() else {
+            return;
+        };
+        let ops = crate::instance::parameter_edits(&current.component, rows, &dialog.values);
+        if ops.is_empty() || self.apply_edit(&dialog.class, ops) {
+            self.parameter_dialog = None;
+        } else {
+            // Keep the editable values when the worker is busy or the queue rejected the edit.
+            self.parameter_dialog = Some(dialog);
+        }
     }
 
     /// Ask the worker for the Icon graphics of `class` (once per class).
