@@ -18,11 +18,13 @@ fn translate_job_reports_success_through_fake_omc() {
     let root = std::env::temp_dir().join(format!("omola-gui-translate-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let fake = root.join("fake-omc");
+    let build = root.join("work/run-1/build");
+    let artifact = root.join("fixture-executable");
+    std::fs::copy(std::env::current_exe().unwrap(), &artifact).unwrap();
     std::fs::write(
-            &fake,
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'OpenModelica 1.27.1 (fake)'; exit 0; fi\nprintf 'OMOLA_BEGIN build\\nM\\nOMOLA_END build\\nOMOLA_BEGIN errors\\n\\nOMOLA_END errors\\n'\n",
-        )
-        .unwrap();
+        &fake,
+        format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'OpenModelica 1.27.1 (fake)'; exit 0; fi\nbuild=$(find '{}' -mindepth 1 -maxdepth 1 -type d)\ncp '{}' \"$build/M\"\nprintf '<fmiModelDescription modelName=\"M\"><ModelVariables/></fmiModelDescription>' > \"$build/M_init.xml\"\nprintf 'OMOLA_TRANSLATE_EXECUTABLE:M\\nOMOLA_TRANSLATE_INIT:M_init.xml\\nOMOLA_TRANSLATE_ERRORS\\n'\n", build.display(), artifact.display()),
+    ).unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::env::set_var("OMOLA_OMC", &fake);
 
@@ -52,10 +54,22 @@ fn translate_job_reports_success_through_fake_omc() {
         }
         thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(
-        finished.expect("translation finished"),
-        "Translation of M finished (M)."
-    );
+    let message = finished.expect("translation finished");
+    assert!(message.contains("Translation of M finished"), "{message}");
+    assert!(message.contains("M_init.xml"), "{message}");
+    for prefix in ["Executable: ", "Init file: "] {
+        let path = PathBuf::from(
+            message
+                .lines()
+                .find_map(|line| line.strip_prefix(prefix))
+                .unwrap(),
+        );
+        assert!(path.is_file());
+        assert_eq!(
+            path.parent().unwrap().parent().unwrap(),
+            build.canonicalize().unwrap()
+        );
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -112,6 +126,79 @@ fn translate_bouncing_ball_with_real_omc() {
     });
     assert!(message.contains("BouncingBall"), "{message}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The same dependent build as the CLI test, through the GUI worker rather than a physical GUI.
+#[test]
+#[ignore = "requires real OpenModelica and MSL 4.1.0"]
+fn translate_dependent_model_with_real_omc() {
+    std::env::var_os("OMOLA_OMC").expect("OMOLA_OMC required for real test");
+    let root = std::env::temp_dir().join(format!("omola-gui-dependent-{}", std::process::id()));
+    let worker = Worker::spawn(root.join("work"), || {});
+    worker.submit(Job::Translate {
+        class: "TranslationStudy.DependentBuild".into(),
+        context: ClassContext {
+            libraries: vec![LibrarySpec::new("Modelica", Some("4.1.0"))],
+            other_sources: vec![
+                include_str!("../../../../tests/compat/fixtures/TranslationDependency.mo").into(),
+                include_str!("../../../../tests/compat/fixtures/TranslationConstants.mo").into(),
+            ],
+            user_source: Some(
+                include_str!("../../../../tests/compat/fixtures/DependentBuild.mo").into(),
+            ),
+        },
+    });
+    let message = wait_for(&worker, 180, |event| match event {
+        Event::Log(LogTab::Translation, LogLevel::Info, message)
+            if message.contains("finished") =>
+        {
+            Some(message)
+        }
+        Event::SimulationFinished(_) => panic!("Translate must not simulate"),
+        _ => None,
+    });
+    assert!(
+        message.contains("TranslationStudy.DependentBuild_init.xml"),
+        "{message}"
+    );
+    let reported = |prefix: &str| {
+        PathBuf::from(
+            message
+                .lines()
+                .find_map(|line| line.strip_prefix(prefix))
+                .unwrap(),
+        )
+    };
+    let exe = reported("Executable: ");
+    let init = reported("Init file: ");
+    let build = exe.parent().unwrap().to_path_buf();
+    assert_eq!(
+        build.parent().unwrap().canonicalize().unwrap(),
+        root.join("work/run-1/build").canonicalize().unwrap()
+    );
+    assert!(exe.is_file() && init.is_file());
+    assert!(std::fs::read_to_string(init)
+        .unwrap()
+        .contains("fmiModelDescription"));
+    assert!(std::fs::read_dir(&build).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with("_res.mat")));
+    let output = std::process::Command::new(exe)
+        .current_dir(&build)
+        .arg("-r=explicit-run.mat")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let trajectory =
+        omola_core::mat::read_trajectory_file(&build.join("explicit-run.mat")).unwrap();
+    assert_eq!(trajectory.time.first(), Some(&0.0));
+    assert_eq!(trajectory.time.last(), Some(&1.0));
+    for (t, x) in trajectory.time.iter().zip(trajectory.series("x").unwrap()) {
+        assert!((x - (1.0 + 2.0 * t)).abs() < 1e-8, "x={x} at t={t}");
+    }
+    let _ = std::fs::remove_dir_all(root);
 }
 
 /// Two runs of a sweep over `restitution` give different trajectories (G49).

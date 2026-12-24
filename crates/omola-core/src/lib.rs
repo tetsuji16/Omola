@@ -687,9 +687,7 @@ impl Omc {
         class: &str,
         directory: &Path,
     ) -> Result<Translation, BackendError> {
-        let script = translate_script(source, class, directory)?;
-        let result = self.run_query_script(&script)?;
-        parse_translation(result, directory)
+        self.translate_with_sources(&[source.to_owned()], &[], class, directory)
     }
 
     /// Translate `class` after loading every file in `sources` and the pinned `libraries`.
@@ -700,9 +698,23 @@ impl Omc {
         class: &str,
         directory: &Path,
     ) -> Result<Translation, BackendError> {
-        let script = translate_sources_script(sources, libraries, class, directory)?;
-        let result = self.run_query_script(&script)?;
-        parse_translation(result, directory)
+        self.run_translation_build(directory, class, |build| {
+            translate_sources_script(sources, libraries, class, build)
+        })
+    }
+
+    /// Build in a new atomically-created child directory. Repeating a translation
+    /// into the same parent cannot reuse stale outputs or overwrite an earlier build.
+    pub fn run_translation_build(
+        &self,
+        directory: &Path,
+        class: &str,
+        script: impl FnOnce(&Path) -> Result<String, BackendError>,
+    ) -> Result<Translation, BackendError> {
+        validate_class(class)?;
+        let build = new_translation_directory(directory)?;
+        let result = self.run_query_script(&script(&build)?)?;
+        parse_translation_for_class(result, &build, class)
     }
 
     /// Linearise `class` at `time` with OMC `linearize`, writing into `directory`.
@@ -1203,35 +1215,291 @@ pub struct Linearization {
     pub model: linear::LinearModel,
 }
 
-/// Read the `OMOLA_TRANSLATE_*` markers printed by [`translate_script`].
-///
-/// `buildModel` returns empty names when translation or C compilation failed; either
-/// name missing is a failed build, reported with OMC's output.
+fn ordinary_translation_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+        let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+        if wide.starts_with(&unc) {
+            let mut ordinary = vec![b'\\' as u16, b'\\' as u16];
+            ordinary.extend_from_slice(&wide[unc.len()..]);
+            return PathBuf::from(OsString::from_wide(&ordinary));
+        }
+        if wide.starts_with(&verbatim) && wide.get(verbatim.len() + 1) == Some(&(b':' as u16)) {
+            return PathBuf::from(OsString::from_wide(&wide[verbatim.len()..]));
+        }
+    }
+    path.to_path_buf()
+}
+
+fn new_translation_directory(directory: &Path) -> io::Result<PathBuf> {
+    let parent = ordinary_translation_path(&directory.canonicalize()?);
+    loop {
+        let build = parent.join(unique_name("translation"));
+        match fs::create_dir(&build) {
+            Ok(()) => return Ok(build),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Resolve only a regular, nonempty artifact in the chosen build folder.
+fn translation_artifact(directory: &Path, value: &str, executable: bool) -> io::Result<PathBuf> {
+    if value.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty build artifact marker",
+        ));
+    }
+    let mut path = directory.join(value);
+    // Some Windows OMC versions report the executable without the suffix. Append
+    // instead of replacing the extension: a qualified Modelica class contains dots.
+    if executable && cfg!(windows) && !path.is_file() {
+        let mut candidate = path.into_os_string();
+        candidate.push(".exe");
+        path = PathBuf::from(candidate);
+    }
+    let metadata = fs::symlink_metadata(&path)?;
+    let canonical = path.canonicalize()?;
+    if !metadata.is_file() || metadata.len() == 0 || canonical.parent() != Some(directory) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid build artifact {}", path.display()),
+        ));
+    }
+    Ok(ordinary_translation_path(&canonical))
+}
+
+fn invalid_artifact(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// Reject unrelated files and executable-looking names that are not platform binaries.
+fn validate_translation_executable(path: &Path) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(path)?.permissions().mode() & 0o111 == 0 {
+            return Err(invalid_artifact("generated executable is not executable"));
+        }
+    }
+    let mut file = fs::File::open(path)?;
+    let mut header = [0u8; 64];
+    file.read_exact(&mut header)?;
+    if cfg!(windows) {
+        if &header[..2] != b"MZ" {
+            return Err(invalid_artifact("generated executable has no PE header"));
+        }
+        let offset = u32::from_le_bytes(header[60..64].try_into().expect("4 bytes")) as u64;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut signature = [0u8; 4];
+        file.read_exact(&mut signature)?;
+        if signature != *b"PE\0\0" {
+            return Err(invalid_artifact("generated executable has no PE signature"));
+        }
+    } else if cfg!(target_os = "macos") {
+        if !matches!(
+            &header[..4],
+            [0xfe, 0xed, 0xfa, 0xce]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xca, 0xfe, 0xba, 0xbf]
+        ) {
+            return Err(invalid_artifact(
+                "generated executable has no Mach-O header",
+            ));
+        }
+    } else if &header[..4] != b"\x7fELF"
+        || !matches!(header[4], 1 | 2)
+        || !matches!(header[5], 1 | 2)
+        || header[6] != 1
+    {
+        return Err(invalid_artifact(
+            "generated executable has no valid ELF header",
+        ));
+    } else {
+        let kind = if header[5] == 1 {
+            u16::from_le_bytes([header[16], header[17]])
+        } else {
+            u16::from_be_bytes([header[16], header[17]])
+        };
+        if !matches!(kind, 2 | 3) {
+            return Err(invalid_artifact("ELF artifact is not executable or PIE"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_translation_init(path: &Path, class: &str) -> io::Result<()> {
+    use quick_xml::{events::Event, Reader};
+    let mut reader = Reader::from_file(path).map_err(io::Error::other)?;
+    reader.config_mut().trim_text(true);
+    let mut buffer = Vec::new();
+    let mut depth = 0usize;
+    let mut closed = false;
+    let mut variables = false;
+    loop {
+        match reader
+            .read_event_into(&mut buffer)
+            .map_err(io::Error::other)?
+        {
+            Event::Start(tag) => {
+                if depth == 0 {
+                    if closed || tag.name().as_ref() != b"fmiModelDescription" {
+                        return Err(invalid_artifact("init XML is not an fmiModelDescription"));
+                    }
+                    let model = tag
+                        .try_get_attribute(b"modelName")
+                        .map_err(io::Error::other)?
+                        .ok_or_else(|| invalid_artifact("init XML has no modelName"))?;
+                    let model = model
+                        .decode_and_unescape_value(reader.decoder())
+                        .map_err(io::Error::other)?;
+                    if model != class {
+                        return Err(invalid_artifact("init XML names a different model"));
+                    }
+                } else if depth == 1 && tag.name().as_ref() == b"ModelVariables" {
+                    if variables {
+                        return Err(invalid_artifact("duplicate ModelVariables"));
+                    }
+                    variables = true;
+                }
+                depth += 1;
+            }
+            Event::Empty(tag) if depth == 1 && tag.name().as_ref() == b"ModelVariables" => {
+                if variables {
+                    return Err(invalid_artifact("duplicate ModelVariables"));
+                }
+                variables = true;
+            }
+            Event::Empty(_) if depth == 0 => return Err(invalid_artifact("unexpected XML root")),
+            Event::End(_) => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| invalid_artifact("unbalanced init XML"))?;
+                if depth == 0 {
+                    closed = true;
+                }
+            }
+            Event::Text(text) if depth == 0 && !text.is_empty() => {
+                return Err(invalid_artifact("unexpected text outside XML root"))
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buffer.clear();
+    }
+    if !closed || depth != 0 || !variables {
+        return Err(invalid_artifact("incomplete init XML"));
+    }
+    Ok(())
+}
+
+/// Read shared markers, require the expected artifact pair and check their structure.
+/// The execution path supplies a fresh directory, so old files cannot satisfy this check.
+/// Parse a compiler answer when the expected class is not available to the caller.
+/// The artifact pair must still match the class inferred from the executable name.
+/// Production builds use `parse_translation_for_class` with the requested class.
 pub fn parse_translation(
     result: CommandResult,
     directory: &Path,
 ) -> Result<Translation, BackendError> {
-    let mut executable = String::new();
-    let mut init_file = String::new();
-    for line in result.output.lines() {
-        if let Some(value) = line.trim().strip_prefix("OMOLA_TRANSLATE_EXECUTABLE:") {
-            executable = value.trim().to_owned();
-        } else if let Some(value) = line.trim().strip_prefix("OMOLA_TRANSLATE_INIT:") {
-            init_file = value.trim().to_owned();
-        }
-    }
-    if executable.is_empty() || init_file.is_empty() {
+    let class = result
+        .output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("OMOLA_TRANSLATE_EXECUTABLE:"))
+        .and_then(|name| Path::new(name.trim()).file_name())
+        .and_then(|name| name.to_str())
+        .map(|name| {
+            if cfg!(windows) {
+                name.strip_suffix(".exe").unwrap_or(name)
+            } else {
+                name
+            }
+        })
+        .unwrap_or_default()
+        .to_owned();
+    parse_translation_for_class(result, directory, &class)
+}
+
+pub fn parse_translation_for_class(
+    result: CommandResult,
+    directory: &Path,
+    class: &str,
+) -> Result<Translation, BackendError> {
+    if validate_class(class).is_err() {
         return Err(BackendError::CompilerDiagnostic {
             version: result.omc_version,
-            output: result.output,
+            output: "invalid translation class".into(),
         });
     }
+    let marker = |prefix: &str| {
+        let mut values = result
+            .output
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(prefix));
+        let first = values.next()?.trim();
+        values.next().is_none().then_some(first)
+    };
+    let verified = (|| -> io::Result<(PathBuf, PathBuf)> {
+        if has_error_diagnostic(&result.output) {
+            return Err(invalid_artifact("compiler reported an error"));
+        }
+        let directory = directory.canonicalize()?;
+        let executable = translation_artifact(
+            &directory,
+            marker("OMOLA_TRANSLATE_EXECUTABLE:").unwrap_or_default(),
+            true,
+        )?;
+        let init_file = translation_artifact(
+            &directory,
+            marker("OMOLA_TRANSLATE_INIT:").unwrap_or_default(),
+            false,
+        )?;
+        let expected_exe = if cfg!(windows) {
+            format!("{class}.exe")
+        } else {
+            class.to_owned()
+        };
+        if executable.file_name().and_then(|name| name.to_str()) != Some(expected_exe.as_str())
+            || init_file.file_name().and_then(|name| name.to_str())
+                != Some(format!("{class}_init.xml").as_str())
+        {
+            return Err(invalid_artifact(
+                "compiler named unrelated translation artifacts",
+            ));
+        }
+        validate_translation_executable(&executable)?;
+        validate_translation_init(&init_file, class)?;
+        Ok((executable, init_file))
+    })();
+    let (executable, init_file) = verified.map_err(|error| BackendError::CompilerDiagnostic {
+        version: result.omc_version.clone(),
+        output: format!(
+            "translation artifacts not verified: {error}\n{}",
+            result.output
+        ),
+    })?;
     Ok(Translation {
         omc_version: result.omc_version,
         output: result.output,
-        executable: directory.join(executable),
-        init_file: directory.join(init_file),
+        executable,
+        init_file,
     })
+}
+
+/// Shared build-only statement and artifact markers for CLI and GUI.
+pub fn translation_build_statement(class: &str) -> Result<String, BackendError> {
+    validate_class(class)?;
+    Ok(format!(
+        "omolaTranslate := buildModel({class});\nprint(\"OMOLA_TRANSLATE_EXECUTABLE:\" + omolaTranslate[1] + \"\\n\");\nprint(\"OMOLA_TRANSLATE_INIT:\" + omolaTranslate[2] + \"\\n\");\nprint(\"OMOLA_TRANSLATE_ERRORS\\n\" + getErrorString());\n"
+    ))
 }
 
 /// Script that builds `class` in `directory` without running it.
@@ -1267,10 +1535,18 @@ pub fn translate_sources_script(
         modelica_string(&directory.to_string_lossy())
     );
     script.push_str(&load_libraries_script(libraries)?);
+    let sources = sources
+        .iter()
+        .map(|source| ordinary_translation_path(source))
+        .collect::<Vec<_>>();
     script.push_str(&user_sources_script(&sources));
-    script.push_str(&format!(
-        "omolaTranslate := buildModel({class});\nprint(\"OMOLA_TRANSLATE_EXECUTABLE:\" + omolaTranslate[1] + \"\\n\");\nprint(\"OMOLA_TRANSLATE_INIT:\" + omolaTranslate[2] + \"\\n\");\nif omolaTranslate[1] == \"\" then print(\"OMOLA_TRANSLATE_ERRORS\\n\" + getErrorString()); end if;\n"
-    ));
+    for (name, version) in libraries {
+        script.push_str(&format!(
+            "if getVersion({name}) <> \"{version}\" then print(\"Error: translation library {name} did not load requested version {version}\\n\"); end if;\n",
+            version = modelica_string(version),
+        ));
+    }
+    script.push_str(&translation_build_statement(class)?);
     Ok(script)
 }
 
@@ -2020,20 +2296,121 @@ mod tests {
     }
 
     #[test]
+    fn missing_build_artifact_markers_do_not_count_as_translation() {
+        let directory = TempDir::new("missing-build").unwrap();
+        let result = CommandResult {
+            omc_version: "Fake OMC".into(),
+            output: "OMOLA_TRANSLATE_EXECUTABLE:Ball\nOMOLA_TRANSLATE_INIT:Ball_init.xml\n".into(),
+            result_file: None,
+        };
+        assert!(
+            parse_translation_for_class(result, &directory.path, "Ball").is_err(),
+            "compiler claimed artifacts that were never created"
+        );
+    }
+
+    #[test]
+    fn earlier_build_artifacts_cannot_satisfy_fresh_build_markers() {
+        let parent = TempDir::new("stale-build").unwrap();
+        let first = new_translation_directory(&parent.path).unwrap();
+        let second = new_translation_directory(&parent.path).unwrap();
+        assert_ne!(first, second);
+        let exe = first.join(if cfg!(windows) { "Ball.exe" } else { "Ball" });
+        let init = first.join("Ball_init.xml");
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        fs::write(
+            &init,
+            b"<fmiModelDescription modelName=\"Ball\"><ModelVariables/></fmiModelDescription>",
+        )
+        .unwrap();
+        let result = CommandResult {
+            omc_version: "Fake OMC".into(),
+            output: format!(
+                "OMOLA_TRANSLATE_EXECUTABLE:{}\nOMOLA_TRANSLATE_INIT:{}\n",
+                exe.display(),
+                init.display()
+            ),
+            result_file: None,
+        };
+        assert!(parse_translation_for_class(result, &second, "Ball").is_err());
+        assert!(exe.is_file() && init.is_file());
+    }
+
+    #[test]
+    fn unrelated_and_invalid_artifacts_are_not_successful_builds() {
+        let temp = TempDir::new("wrong-artifacts").unwrap();
+        let build = &temp.path;
+        fs::write(build.join("build.log"), b"not an executable").unwrap();
+        fs::write(build.join("notes.xml"), b"<notes/>").unwrap();
+        let result = |text: &str| CommandResult {
+            omc_version: "fake".into(),
+            output: text.into(),
+            result_file: None,
+        };
+        assert!(parse_translation_for_class(
+            result("OMOLA_TRANSLATE_EXECUTABLE:build.log\nOMOLA_TRANSLATE_INIT:notes.xml\n"),
+            build,
+            "Ball"
+        )
+        .is_err());
+        let exe = build.join(if cfg!(windows) { "Ball.exe" } else { "Ball" });
+        let init = build.join("Ball_init.xml");
+        fs::write(&exe, b"invalid binary").unwrap();
+        fs::write(
+            &init,
+            b"<fmiModelDescription modelName=\"Ball\"><ModelVariables/></fmiModelDescription>",
+        )
+        .unwrap();
+        assert!(parse_translation_for_class(
+            result("OMOLA_TRANSLATE_EXECUTABLE:Ball\nOMOLA_TRANSLATE_INIT:Ball_init.xml\n"),
+            build,
+            "Ball"
+        )
+        .is_err());
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        fs::write(
+            &init,
+            b"<fmiModelDescription modelName=\"Other\"><ModelVariables/></fmiModelDescription>",
+        )
+        .unwrap();
+        assert!(parse_translation_for_class(
+            result("OMOLA_TRANSLATE_EXECUTABLE:Ball\nOMOLA_TRANSLATE_INIT:Ball_init.xml\n"),
+            build,
+            "Ball"
+        )
+        .is_err());
+    }
+
+    #[test]
     fn translation_markers_name_both_files_or_report_a_diagnostic() {
-        let directory = Path::new("build dir");
+        let temp = TempDir::new("translation-marker").unwrap();
+        let directory = temp.path.as_path();
+        let exe = directory.join(if cfg!(windows) { "Ball.exe" } else { "Ball" });
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        fs::write(
+            directory.join("Ball_init.xml"),
+            b"<fmiModelDescription modelName=\"Ball\"><ModelVariables/></fmiModelDescription>",
+        )
+        .unwrap();
         let output = |text: &str| CommandResult {
             omc_version: "OpenModelica 1.27.1".into(),
             output: text.into(),
             result_file: None,
         };
-        let built = parse_translation(
+        let built = parse_translation_for_class(
             output("OMOLA_TRANSLATE_EXECUTABLE:Ball\nOMOLA_TRANSLATE_INIT:Ball_init.xml\n"),
             directory,
+            "Ball",
         )
         .unwrap();
-        assert_eq!(built.executable, directory.join("Ball"));
-        assert_eq!(built.init_file, directory.join("Ball_init.xml"));
+        assert_eq!(
+            built.executable.canonicalize().unwrap(),
+            exe.canonicalize().unwrap()
+        );
+        assert_eq!(
+            built.init_file.canonicalize().unwrap(),
+            directory.join("Ball_init.xml").canonicalize().unwrap()
+        );
         for failed in [
             "OMOLA_TRANSLATE_EXECUTABLE:\nOMOLA_TRANSLATE_INIT:\nOMOLA_TRANSLATE_ERRORS\nError: x",
             "OMOLA_TRANSLATE_EXECUTABLE:Ball\n",
@@ -2041,12 +2418,49 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    parse_translation(output(failed), directory),
+                    parse_translation_for_class(output(failed), directory, "Ball"),
                     Err(BackendError::CompilerDiagnostic { .. })
                 ),
                 "{failed:?} must be a failed build"
             );
         }
+    }
+
+    #[test]
+    fn qualified_build_artifact_keeps_dotted_name_and_legacy_parser() {
+        let temp = TempDir::new("qualified build marker").unwrap();
+        let name = "Demo.Model";
+        let exe = temp.path.join(if cfg!(windows) {
+            "Demo.Model.exe"
+        } else {
+            "Demo.Model"
+        });
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        fs::write(temp.path.join("Demo.Model_init.xml"), b"<fmiModelDescription modelName=\"Demo.Model\"><ModelVariables/></fmiModelDescription>").unwrap();
+        let result = || CommandResult {
+            omc_version: "fake".into(),
+            output:
+                "OMOLA_TRANSLATE_EXECUTABLE:Demo.Model\nOMOLA_TRANSLATE_INIT:Demo.Model_init.xml\n"
+                    .into(),
+            result_file: None,
+        };
+        let expected = exe.canonicalize().unwrap();
+        assert_eq!(
+            parse_translation_for_class(result(), &temp.path, name)
+                .unwrap()
+                .executable
+                .canonicalize()
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            parse_translation(result(), &temp.path)
+                .unwrap()
+                .executable
+                .canonicalize()
+                .unwrap(),
+            expected
+        );
     }
 
     #[test]
