@@ -229,7 +229,7 @@ impl OmolaApp {
         if self
             .pending_edit
             .as_ref()
-            .is_some_and(|c| classes.contains(c))
+            .is_some_and(|pending| pending.document_id == self.documents[doc].id)
         {
             return self.error(LogTab::Syntax, "A model edit is still running.".into());
         }
@@ -238,6 +238,7 @@ impl OmolaApp {
             .active
             .as_ref()
             .is_some_and(|a| classes.iter().any(|c| c == a));
+        self.invalidate_model_dialogs(&classes);
         for class in &classes {
             self.model_tabs.retain(|t| t != class);
             self.docs.remove(class);
@@ -270,7 +271,7 @@ impl OmolaApp {
         self.refresh_outline();
         if active_closed {
             self.active = None;
-            self.selected_component = None;
+            self.clear_diagram_interaction();
             if let Some(next) = self.model_tabs.last().cloned() {
                 self.open_class(&next);
             }
@@ -447,6 +448,10 @@ impl OmolaApp {
     pub fn user_text_changed(&mut self, doc: usize) {
         if let Some(d) = self.documents.get_mut(doc) {
             d.dirty = true;
+            d.revision = d
+                .revision
+                .checked_add(1)
+                .expect("source revision exhausted");
         }
         let before: Vec<String> = self
             .user_classes
@@ -462,6 +467,7 @@ impl OmolaApp {
             .filter(|(_, &owner)| owner == doc)
             .map(|(c, _)| c.qualified_name.clone())
             .collect();
+        self.invalidate_model_dialogs(&edited);
         self.stale_instances.extend(edited);
         self.refresh_outline();
         // User-defined icons can change with the source, including nested component types.

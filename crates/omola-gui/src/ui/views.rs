@@ -1440,7 +1440,9 @@ mod tests {
                 }],
             );
             assert_eq!(
-                app.pending_edit.as_deref(),
+                app.pending_edit
+                    .as_ref()
+                    .map(|pending| pending.class.as_str()),
                 expected_component.map(|_| "A"),
                 "context-menu Delete must only edit the hit component at {point:?}"
             );

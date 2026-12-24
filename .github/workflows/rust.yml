@@ -106,6 +106,7 @@ jobs:
             cargo run -p omola -- project validate tests/project-root/project.toml &&
             cargo run -p omola -- project simulate tests/project-root/project.toml --output "target/project root spaces/RootedModel" &&
             omc tests/compat/install-msl.mos &&
+            cargo test -p omola --test dependent_translation -- --ignored --nocapture &&
             cargo test -p omola --test multibody_compat -- --ignored --nocapture &&
             cargo run -p omola -- compat msl-examples --filter "^Modelica[.]Blocks[.]Examples[.](PID_Controller|Filter)$" --format markdown --output-dir target/msl-smoke &&
             test "$(grep -c "\"outcome\": \"pass\"" target/msl-smoke/msl-examples.json)" = 2 &&
@@ -117,6 +118,7 @@ jobs:
             setpriv --reuid=65534 --regid=65534 --clear-groups env HOME=/tmp/omola-user-home OMOLA_OMC="$(command -v omc)" "$gui_tests" --ignored --exact --nocapture backend::resident::tests::resident_failure_and_relative_model_files_are_context_local_with_real_omc &&
             OMOLA_OMC="$(command -v omc)" cargo test -p omola-gui -- --ignored --test-threads=1 one_instance_query_supplies_components_and_diagram_with_real_omc &&
             OMOLA_OMC="$(command -v omc)" cargo test -p omola-gui -- --ignored --test-threads=1 translate_bouncing_ball_with_real_omc &&
+            OMOLA_OMC="$(command -v omc)" cargo test -p omola-gui -- --ignored --test-threads=1 translate_dependent_model_with_real_omc &&
             OMOLA_OMC="$(command -v omc)" cargo test -p omola-gui -- --ignored --test-threads=1 sweep_bouncing_ball_e_with_real_omc &&
             OMOLA_OMC="$(command -v omc)" cargo test -p omola-gui -- --ignored --test-threads=1 set_experiment_keeps_other_annotations_with_real_omc &&
             git clone -q https://github.com/modelica/Modelica-Compliance.git target/modelica-compliance &&
@@ -177,6 +179,14 @@ jobs:
           cargo run -p omola -- project validate tests/project-root/project.toml 2>&1 | Tee-Object -Append target/omc-smoke-log/omc-project-windows.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo run -p omola -- project simulate tests/project-root/project.toml --output 'target/project root spaces/RootedModel' 2>&1 | Tee-Object -Append target/omc-smoke-log/omc-project-windows.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify qualified dependent translation on Windows
+        shell: pwsh
+        run: |
+          $msl = & omc tests/compat/install-msl.mos
+          $msl | Tee-Object -Append target/omc-smoke-log/omc-project-windows.log
+          if ($LASTEXITCODE -ne 0 -or ($msl -join "`n") -notmatch 'OMOLA_MSL_INSTALLED_4.1.0') { throw "MSL 4.1.0 installation failed" }
+          cargo test -p omola --test dependent_translation -- --ignored --nocapture 2>&1 | Tee-Object -Append target/omc-smoke-log/omc-project-windows.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         if: always()

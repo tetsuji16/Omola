@@ -832,15 +832,7 @@ impl OmolaApp {
         } else if submit && component_name_error(&dialog.new_text, &existing, &dialog.old).is_none()
         {
             self.rename_dialog = None;
-            let new_name = dialog.new_text.clone();
-            self.apply_edit(
-                &dialog.class,
-                vec![crate::edit::EditOp::RenameComponent {
-                    old: dialog.old,
-                    new: new_name.clone(),
-                }],
-            );
-            self.selected_component = Some(new_name);
+            self.submit_component_rename(dialog);
         } else {
             self.rename_dialog = Some(RenameDialog {
                 class: dialog.class,

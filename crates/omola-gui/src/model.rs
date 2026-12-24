@@ -5,6 +5,24 @@
 
 use crate::text_editor::EditorState;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocumentId(u64);
+
+impl DocumentId {
+    fn allocate() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let mut current = NEXT.load(Ordering::Relaxed);
+        loop {
+            let next = current.checked_add(1).expect("document ID exhausted");
+            match NEXT.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return Self(current),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
 
 /// Kinds of Modelica class definitions shown in the package browser.
 pub const CLASS_KEYWORDS: &[&str] = &[
@@ -20,8 +38,12 @@ pub const CLASS_KEYWORDS: &[&str] = &[
 ];
 
 /// One open `.mo` document in the edit window.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Document {
+    /// Stable open-document identity, independent of file name, class and vector index.
+    pub id: DocumentId,
+    /// Source generation; even restoring identical bytes after an edit advances it.
+    pub revision: u64,
     /// File on disk; `None` for an unsaved new model.
     pub path: Option<PathBuf>,
     pub text: String,
@@ -39,6 +61,8 @@ pub struct Document {
 impl Document {
     pub fn new_untitled(text: impl Into<String>) -> Self {
         Self {
+            id: DocumentId::allocate(),
+            revision: 0,
             path: None,
             text: text.into(),
             dirty: false,
@@ -52,6 +76,8 @@ impl Document {
     pub fn open(path: PathBuf) -> std::io::Result<Self> {
         let text = std::fs::read_to_string(&path)?;
         Ok(Self {
+            id: DocumentId::allocate(),
+            revision: 0,
             path: Some(path),
             disk_stamp: Some(fingerprint(text.as_bytes())),
             text,
