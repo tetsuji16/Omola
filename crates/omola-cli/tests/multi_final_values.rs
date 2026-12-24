@@ -113,3 +113,54 @@ fn ordered_final_values_and_failed_middle_run_on_real_omc() {
         assert!(rows[1]["final_time"].is_null());
     }
 }
+
+/// This target is already run with --ignored in the real OpenModelica CI job.
+#[test]
+#[ignore = "requires real OpenModelica"]
+fn single_extended_model_matches_analytic_final_vector_on_real_omc() {
+    let dir = Dir::new();
+    fs::write(
+        dir.0.join("Drift.mo"),
+        "model Drift\nparameter Real n=1;\nReal x(start=1,fixed=true);\nReal y;\nequation der(x)=n; y=2*x;\nend Drift;\n",
+    ).unwrap();
+    for format in ["mat", "csv"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_omola"))
+            .current_dir(&dir.0)
+            .args([
+                "bridge",
+                "call",
+                "--function",
+                "Dymola.simulateExtendedModel",
+                "--model",
+                "Drift.mo",
+                "--class",
+                "Drift",
+                "--output",
+                format,
+                "--initial-names",
+                "n",
+                "--initial-values",
+                "2",
+                "--final-names",
+                "y,x",
+                "--result-format",
+                format,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let summary: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.0.join(format).join("sweep.json")).unwrap())
+                .unwrap();
+        assert_eq!(summary["final_names"], serde_json::json!(["y", "x"]));
+        let rows = summary["runs"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row["status"], "ok");
+        assert_eq!(row["final_time"], 1.0);
+        let values = row["final_values"].as_array().unwrap();
+        assert_eq!(values.len(), 2);
+        assert!((values[0].as_f64().unwrap() - 6.0).abs() < 1e-6, "{row}");
+        assert!((values[1].as_f64().unwrap() - 3.0).abs() < 1e-6, "{row}");
+    }
+}

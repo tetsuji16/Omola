@@ -196,12 +196,19 @@ pub(crate) fn check(args: &[String]) -> Result<String, BackendError> {
     Ok(format!("{}\n{}", result.omc_version, result.output))
 }
 
-pub(crate) fn simulate(args: &[String]) -> Result<String, BackendError> {
-    let (model, class, values) = required_with_values(args, true)?;
-    let started_at_unix_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
+struct SimulationSettings<'a> {
+    stop_time: f64,
+    start_time: Option<f64>,
+    tolerance: Option<f64>,
+    method: Option<&'static str>,
+    number_of_intervals: Option<u32>,
+    csv_output: Option<omola_core::CsvOutput<'a>>,
+}
+
+/// Validate common CLI simulation options before output reservation or OMC execution.
+fn simulation_settings(
+    values: &std::collections::HashMap<String, String>,
+) -> Result<SimulationSettings<'_>, BackendError> {
     let stop_time = match values.get("--stop-time") {
         Some(value) => value.parse::<f64>().map_err(|_| {
             BackendError::InvalidInput("--stop-time must be a finite non-negative number".into())
@@ -213,13 +220,47 @@ pub(crate) fn simulate(args: &[String]) -> Result<String, BackendError> {
             "--stop-time must be finite and non-negative".into(),
         ));
     }
-    let start_time = parse_finite_option(&values, "--start-time")?;
-    let tolerance = parse_finite_option(&values, "--tolerance")?;
+    let start_time = parse_finite_option(values, "--start-time")?;
+    let tolerance = parse_finite_option(values, "--tolerance")?;
+    if start_time.is_some_and(|start| start > stop_time) {
+        return Err(BackendError::InvalidInput(
+            "start time must not be later than stop time".into(),
+        ));
+    }
+    if tolerance.is_some_and(|tolerance| tolerance <= 0.0 || tolerance >= 1.0) {
+        return Err(BackendError::InvalidInput(
+            "tolerance must be greater than 0 and smaller than 1".into(),
+        ));
+    }
     let method = match values.get("--method") {
         Some(name) => omola_core::dymola_method_alias(name)?,
         None => None,
     };
-    let (number_of_intervals, csv_output) = output_sampling(&values, start_time, stop_time)?;
+    let (number_of_intervals, csv_output) = output_sampling(values, start_time, stop_time)?;
+    Ok(SimulationSettings {
+        stop_time,
+        start_time,
+        tolerance,
+        method,
+        number_of_intervals,
+        csv_output,
+    })
+}
+
+pub(crate) fn simulate(args: &[String]) -> Result<String, BackendError> {
+    let (model, class, values) = required_with_values(args, true)?;
+    let started_at_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let SimulationSettings {
+        stop_time,
+        start_time,
+        tolerance,
+        method,
+        number_of_intervals,
+        csv_output,
+    } = simulation_settings(&values)?;
     let parameters = parse_parameter_overrides(values.get("--parameters"))?;
     omola_core::validate_parameter_overrides(&parameters)?;
     let initial = parse_named_overrides(values.get("--initial"), "--initial")?;
