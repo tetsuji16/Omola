@@ -123,8 +123,8 @@ jobs:
             OMOLA_OMC="$(command -v omc)" cargo test -p omola-gui -- --ignored --test-threads=1 set_experiment_keeps_other_annotations_with_real_omc &&
             git clone -q https://github.com/modelica/Modelica-Compliance.git target/modelica-compliance &&
             git -C target/modelica-compliance checkout -q 9734eb101c1adf3bc59ee2ec999e53fffbc13f4b &&
-            export OMOLA_MODELICA_COMPLIANCE="$PWD/target/modelica-compliance/ModelicaCompliance" &&
-            cargo run -p omola -- compat modelica-compliance --category Connections.Declarations --output-dir target/modelica-compliance-report &&
+            export OMOLA_MODELICA_COMPLIANCE="target/modelica-compliance/ModelicaCompliance" &&
+            cargo run -p omola -- compat modelica-compliance --library "$OMOLA_MODELICA_COMPLIANCE" --category Connections.Declarations --output-dir target/modelica-compliance-report &&
             cargo run -p omola -- compat run --manifest tests/compat/manifest.toml --format json > target/compatibility.json &&
             cargo run -p omola -- compat run --manifest tests/compat/manifest.toml --format markdown > target/compatibility.md &&
             cargo run -p omola -- release verify --scorecard target/compatibility.json --manifest tests/compat/manifest.toml --gates docs/release-gates.toml
