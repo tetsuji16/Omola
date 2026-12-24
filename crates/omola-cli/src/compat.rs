@@ -103,6 +103,8 @@ struct FixtureResult {
     message: String,
     omc_version: Option<String>,
     libraries: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_solver: Option<String>,
     solver: Option<String>,
     solver_version: String,
     provenance: String,
@@ -194,10 +196,8 @@ pub fn run(args: &[String]) -> Result<(String, bool), BackendError> {
                 Some("check") => omc
                     .check_model(&source, class)
                     .map(|command| (command, None)),
-                Some("simulate") => {
-                    simulate_fixture(omc, &source, class, fixture.stop_time.unwrap_or(1.0))
-                        .map(|(command, temp)| (command, Some(temp)))
-                }
+                Some("simulate") => simulate_fixture(omc, &source, class, fixture)
+                    .map(|(command, temp)| (command, Some(temp))),
                 Some("translate") => translate_fixture(omc, &source, class)
                     .map(|(command, temp)| (command, Some(temp))),
                 Some("linearize") => linearize_fixture(
@@ -229,7 +229,7 @@ pub fn run(args: &[String]) -> Result<(String, bool), BackendError> {
                 Ok((command, temp)) if fixture.expected == "pass" => {
                     let numeric = match (&fixture.comparison, &command.result_file) {
                         (Some(comparison), Some(path)) => {
-                            compare_golden(omc, path, manifest_dir, comparison)
+                            compare_golden(path, manifest_dir, comparison)
                         }
                         (Some(_), None) => Err("simulation produced no result file".into()),
                         (None, _) => Ok(None),
@@ -248,8 +248,19 @@ pub fn run(args: &[String]) -> Result<(String, bool), BackendError> {
                             result.message = message;
                         }
                     }
-                    result.solver = reported_solver(&command).or_else(|| fixture.solver.clone());
+                    result.solver = reported_solver(&command);
                     result.solver_version = solver_version(&result.solver);
+                    if fixture.operation.as_deref() == Some("simulate")
+                        && fixture.solver.is_some()
+                        && result.solver != fixture.solver
+                    {
+                        result.outcome = "fail".into();
+                        result.message = format!(
+                            "declared solver {:?} differs from backend-reported solver {:?}",
+                            fixture.solver, result.solver
+                        );
+                        result.numeric_comparison = None;
+                    }
                     drop(temp);
                 }
                 Err(_) if fixture.expected == "fail" => {
@@ -260,9 +271,9 @@ pub fn run(args: &[String]) -> Result<(String, bool), BackendError> {
                     result.outcome = "fail".into();
                     result.message = "expected backend failure but operation succeeded".into();
                 }
-                Err(_) => {
+                Err(error) => {
                     result.outcome = "fail".into();
-                    result.message = "backend operation failed unexpectedly".into();
+                    result.message = format!("backend operation failed unexpectedly: {error}");
                 }
             }
         }
@@ -316,7 +327,7 @@ pub fn run(args: &[String]) -> Result<(String, bool), BackendError> {
         dymola_evidence: "not-measured",
         features,
         fixtures: results,
-        numeric_comparisons: "Declared golden CSV samples are compared through OpenModelica val() using the stated variable, time interpolation, unit, and tolerance metadata; absent comparisons are not inferred.".into(),
+        numeric_comparisons: "Declared golden CSV samples are compared with the stored simulation trajectory using the stated variables, linear time interpolation, post-event samples at repeated timestamps, units, and tolerances; absent comparisons are not inferred.".into(),
     };
     match format.as_str() {
         "json" => serde_json::to_string_pretty(&report)
@@ -495,6 +506,20 @@ fn validate_manifest(manifest: &Manifest, path: &Path) -> Result<(), BackendErro
                 return Err(invalid(&field("stop_time"), "must be finite"));
             }
         }
+        if fixture.expected != "skip" && fixture.operation.as_deref() == Some("simulate") {
+            if fixture
+                .solver
+                .as_deref()
+                .is_some_and(|method| !omola_core::SIMULATION_METHODS.contains(&method))
+            {
+                return Err(invalid(
+                    &field("solver"),
+                    "unsupported OpenModelica integration method",
+                ));
+            }
+            simulation_library_pins(fixture)
+                .map_err(|error| invalid(&field("libraries"), &error.to_string()))?;
+        }
         if let Some(comparison) = &fixture.comparison {
             if comparison.variables.is_empty()
                 || comparison.absolute_tolerance < 0.0
@@ -517,7 +542,7 @@ fn validate_manifest(manifest: &Manifest, path: &Path) -> Result<(), BackendErro
             if comparison.time_alignment != "interpolate" {
                 return Err(invalid(
                     &field("comparison.time_alignment"),
-                    "currently only interpolate is supported by OMC val()",
+                    "currently only linear interpolation is supported; exact repeated event times use the post-event value",
                 ));
             }
         }
@@ -539,7 +564,8 @@ fn base_result(fixture: &Fixture, spec_version: &str, manifest_path: &Path) -> F
         message: String::new(),
         omc_version: None,
         libraries: fixture.libraries.clone(),
-        solver: fixture.solver.clone(),
+        requested_solver: fixture.solver.clone(),
+        solver: None,
         solver_version: "not reported".into(),
         provenance: fixture.provenance.clone(),
         license: fixture.license.clone(),
@@ -604,18 +630,51 @@ fn translate_fixture(
     ))
 }
 
+/// Simulate fixtures use explicit library/version pairs, not arbitrary textual labels.
+fn simulation_library_pins(fixture: &Fixture) -> Result<Vec<(String, String)>, BackendError> {
+    let mut seen = std::collections::BTreeSet::new();
+    let pins = fixture
+        .libraries
+        .iter()
+        .map(|label| {
+            let parts: Vec<_> = label.split_whitespace().collect();
+            if parts.len() != 2 || !seen.insert(parts[0]) {
+                return Err(BackendError::InvalidInput(format!(
+                    "simulation library must be a unique NAME VERSION pair: {label}"
+                )));
+            }
+            Ok((parts[0].to_owned(), parts[1].to_owned()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    omola_core::validate_library_pins(&pins)?;
+    Ok(pins)
+}
+
 fn simulate_fixture(
     omc: &Omc,
     source: &Path,
     class: &str,
-    stop_time: f64,
+    fixture: &Fixture,
 ) -> Result<(CommandResult, TempResult), BackendError> {
     let temp = temp_result()?;
-    let result = omc.simulate(
+    let libraries = simulation_library_pins(fixture)?;
+    let result = omc.simulate_project_model_with_parameters(
         source,
         class,
-        stop_time,
-        Some(&temp.directory.join("result")),
+        SimulationConfig {
+            stop_time: fixture.stop_time.unwrap_or(1.0),
+            start_time: None,
+            number_of_intervals: None,
+            csv_output: None,
+            tolerance: None,
+            method: fixture.solver.as_deref(),
+            result: Some(&temp.directory.join("result")),
+            result_file: None,
+            libraries: &libraries,
+            package_roots: &[],
+            parameters: &[],
+            initial: &[],
+        },
     )?;
     Ok((result, temp))
 }
@@ -840,7 +899,6 @@ impl Drop for TempResult {
 }
 
 fn compare_golden(
-    omc: &Omc,
     result_file: &Path,
     manifest_dir: &Path,
     comparison: &Comparison,
@@ -866,8 +924,6 @@ fn compare_golden(
         ));
     }
 
-    let mut script = String::from("clearMessages();\n");
-    let result_path = modelica_string(&result_file.to_string_lossy());
     let mut queries = Vec::new();
     let mut sample_count = 0usize;
     let mut previous_time = f64::NEG_INFINITY;
@@ -907,8 +963,6 @@ fn compare_golden(
                     line_index + 2
                 )
             })?;
-            let marker = format!("OMOLA_COMPAT_VALUE_{}:", queries.len());
-            script.push_str(&format!("print(\"{marker}\" + String(val({variable},{time:.17e},\"{result_path}\"),significantDigits=17) + \"\\n\");\n"));
             queries.push((time, expected));
         }
         sample_count += 1;
@@ -916,35 +970,108 @@ fn compare_golden(
     if sample_count == 0 {
         return Err(format!("golden CSV {} has no samples", csv_path.display()));
     }
-    let values = omc
-        .run_script(&script)
-        .map_err(|_| "OMC could not read simulation values for golden comparison".to_string())?;
-    evaluate_golden(&queries, &values.output, comparison).map(Some)
+    compare_stored_samples(result_file, &queries, comparison).map(Some)
 }
 
-// OMC prints one tagged value per (time, variable) pair. Index the tags once;
-// their output order need not match the manifest. Never treat absent samples
-// or NaN as a successful comparison.
-fn evaluate_golden(
+/// Decode the simulation's own stored samples. No second OMC query, rerun or
+/// substitution of expected values: MAT aliases are resolved by the same strict
+/// reader used for terminal result queries.
+fn compare_stored_samples(
+    result_file: &Path,
     queries: &[(f64, f64)],
-    output: &str,
     comparison: &Comparison,
 ) -> Result<NumericComparison, String> {
-    let mut values = vec![None; queries.len()];
-    for line in output.lines() {
-        let Some((index, raw)) = line
-            .trim()
-            .strip_prefix("OMOLA_COMPAT_VALUE_")
-            .and_then(|s| s.split_once(':'))
-        else {
-            continue;
-        };
-        let Some(slot) = index.parse::<usize>().ok().and_then(|i| values.get_mut(i)) else {
-            return Err(format!("unexpected golden result tag: {index}"));
-        };
-        if slot.replace(parse_finite(raw)).is_some() {
-            return Err(format!("duplicate golden result tag: {index}"));
+    use omola_core::mat::{self, EventSide, Interpolation};
+    let width = comparison.variables.len();
+    if width == 0 || queries.is_empty() || !queries.len().is_multiple_of(width) {
+        return Err("invalid golden query dimensions".into());
+    }
+    // The original manifest accepted time as a requested result variable.
+    // Treat it as the observed coordinate of the verified stored time grid.
+    let signals: Vec<String> = comparison
+        .variables
+        .iter()
+        .filter(|name| name.as_str() != "time")
+        .cloned()
+        .collect();
+    let trajectory = match result_file
+        .extension()
+        .and_then(|extension| extension.to_str())
+    {
+        Some("mat" | "dsres") => mat::read_final_trajectory_file(result_file, &signals),
+        Some("csv") => mat::read_csv_trajectory_file(result_file),
+        _ => {
+            return Err(format!(
+                "unsupported golden comparison result format: {}",
+                result_file.display()
+            ))
         }
+    }
+    .map_err(|error| error.to_string())?;
+    let rows: Vec<_> = queries.chunks_exact(width).collect();
+    let mut times = rows.iter().map(|row| row[0].0).collect::<Vec<_>>();
+    times.dedup();
+    if trajectory.time.is_empty()
+        || trajectory.time.iter().any(|time| !time.is_finite())
+        || trajectory.time.windows(2).any(|pair| pair[0] > pair[1])
+        || times.windows(2).any(|pair| pair[0] >= pair[1])
+        || times.iter().any(|time| {
+            !time.is_finite()
+                || *time < trajectory.time[0]
+                || *time > trajectory.time[trajectory.time.len() - 1]
+        })
+    {
+        return Err("golden query time outside a valid stored trajectory".into());
+    }
+    let sampled = if signals.is_empty() {
+        None
+    } else {
+        Some(
+            trajectory
+                .sample_at(&signals, &times, EventSide::After, Interpolation::Linear)
+                .map_err(|error| error.to_string())?,
+        )
+    };
+    let mut values = Vec::with_capacity(queries.len());
+    for row in rows {
+        let time = row[0].0;
+        let index = times
+            .binary_search_by(|probe| {
+                probe
+                    .partial_cmp(&time)
+                    .expect("validated finite query times")
+            })
+            .map_err(|_| "missing golden query time".to_owned())?;
+        for name in &comparison.variables {
+            let actual = if name == "time" {
+                // Linear interpolation of the observed time axis is the queried
+                // coordinate once the actual grid has been validated above.
+                times[index]
+            } else {
+                sampled
+                    .as_ref()
+                    .and_then(|sample| sample.series(name))
+                    .and_then(|series| series.get(index))
+                    .copied()
+                    .ok_or_else(|| format!("stored result is missing {name} at t={time}"))?
+            };
+            values.push(actual);
+        }
+    }
+    evaluate_golden(queries, &values, comparison)
+}
+
+fn evaluate_golden(
+    queries: &[(f64, f64)],
+    values: &[f64],
+    comparison: &Comparison,
+) -> Result<NumericComparison, String> {
+    if queries.len() != values.len()
+        || queries.is_empty()
+        || comparison.variables.is_empty()
+        || !queries.len().is_multiple_of(comparison.variables.len())
+    {
+        return Err("golden result sample count does not match query count".into());
     }
     let mut maximum_absolute_error = 0.0_f64;
     let mut intervals = Vec::new();
@@ -960,9 +1087,12 @@ fn evaluate_golden(
         };
         for i in (column..queries.len()).step_by(width) {
             let (time, expected) = queries[i];
-            let actual = values[i].flatten().ok_or_else(|| {
-                format!("OMC did not return a finite result for {variable} at t={time}")
-            })?;
+            let actual = values[i];
+            if !actual.is_finite() {
+                return Err(format!(
+                    "stored trajectory did not return a finite result for {variable} at t={time}"
+                ));
+            }
             let error = (actual - expected).abs();
             // The report must contain a numeric (finite) maximum absolute error.
             // An overflowing residual is not a measured pass, even if the
@@ -1013,10 +1143,6 @@ fn is_valid_variable(value: &str) -> bool {
             .is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
             && chars.all(|character| character == '_' || character.is_ascii_alphanumeric())
     })
-}
-
-fn modelica_string(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 fn reported_solver(result: &CommandResult) -> Option<String> {
@@ -1085,7 +1211,14 @@ fn render_markdown(report: &Report) -> String {
             fixture.message,
             fixture.omc_version.as_deref().unwrap_or("not run"),
             fixture.modelica_spec_version,
-            fixture.solver.as_deref().unwrap_or("not set"),
+            format_args!(
+                "{}{}",
+                fixture.solver.as_deref().unwrap_or("not reported"),
+                fixture
+                    .requested_solver
+                    .as_ref()
+                    .map_or_else(String::new, |method| format!(" (requested: {method})"))
+            ),
             fixture.solver_version,
             if fixture.libraries.is_empty() {
                 "none".into()
@@ -1153,12 +1286,8 @@ libraries = []
         // In exact arithmetic |actual-reference| = 2e308 > 1.9e308.
         // Before the guard both expressions overflowed and inf > inf was false.
         for rel in [1.9, 2.1] {
-            let error = evaluate_golden(
-                &[(0.0, 1e308)],
-                "OMOLA_COMPAT_VALUE_0:-1e308",
-                &scalar_comparison(0.0, rel),
-            )
-            .unwrap_err();
+            let error = evaluate_golden(&[(0.0, 1e308)], &[-1e308], &scalar_comparison(0.0, rel))
+                .unwrap_err();
             assert!(
                 error.contains("comparison unavailable for x at t=0"),
                 "{error}"
@@ -1166,12 +1295,8 @@ libraries = []
             assert!(error.contains("finite f64 range"), "{error}");
         }
         // An overflowing allowance is fine if the measured residual is finite.
-        let comparison = evaluate_golden(
-            &[(0.0, 1e308)],
-            "OMOLA_COMPAT_VALUE_0:0",
-            &scalar_comparison(1e308, 1.9),
-        )
-        .unwrap();
+        let comparison =
+            evaluate_golden(&[(0.0, 1e308)], &[0.0], &scalar_comparison(1e308, 1.9)).unwrap();
         assert_eq!(comparison.maximum_absolute_error, 1e308);
         let json = serde_json::to_value(comparison).unwrap();
         assert!(json["maximum_absolute_error"].is_number());
@@ -1189,31 +1314,87 @@ libraries = []
             (boundary, true),
             (boundary.next_up(), false),
         ] {
-            let output = format!("OMOLA_COMPAT_VALUE_0:{actual:.17e}");
             assert_eq!(
-                evaluate_golden(&queries, &output, &tolerance).is_ok(),
+                evaluate_golden(&queries, &[actual], &tolerance).is_ok(),
                 passes
             );
         }
-        for output in [
-            "OMOLA_COMPAT_VALUE_0:NaN",
-            "OMOLA_COMPAT_VALUE_0:inf",
-            "OMOLA_COMPAT_VALUE_0:-inf",
-            "",
-        ] {
-            let error = evaluate_golden(&queries, output, &tolerance).unwrap_err();
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let error = evaluate_golden(&queries, &[value], &tolerance).unwrap_err();
             assert!(
                 error.contains("did not return a finite result for x at t=2"),
                 "{error}"
             );
         }
-        for output in [
-            "OMOLA_COMPAT_VALUE_0:NaN\nOMOLA_COMPAT_VALUE_0:1",
-            "OMOLA_COMPAT_VALUE_0:1\nOMOLA_COMPAT_VALUE_0:1",
-        ] {
-            assert!(evaluate_golden(&queries, output, &tolerance)
+        for values in [&[][..], &[0.0, 1.0][..]] {
+            assert!(evaluate_golden(&queries, values, &tolerance)
                 .unwrap_err()
-                .contains("duplicate golden result tag"));
+                .contains("sample count"));
+        }
+    }
+
+    #[test]
+    fn stored_comparison_preserves_linear_samples_and_post_event_values() {
+        let temp = temp_result().unwrap();
+        let result = temp.directory.join("trajectory.csv");
+        fs::write(&result, "time,x\n0,0\n1,1\n1,3\n2,4\n").unwrap();
+        let comparison = scalar_comparison(1e-12, 0.0);
+        let expected = [(0.5, 0.5), (1.0, 3.0), (1.0, 3.0), (1.5, 3.5)];
+        let measured = compare_stored_samples(&result, &expected, &comparison).unwrap();
+        assert_eq!(measured.values_compared, 4);
+        assert_eq!(measured.maximum_absolute_error, 0.0);
+        assert!(compare_stored_samples(&result, &[(1.0, 1.0)], &comparison)
+            .unwrap_err()
+            .contains("golden mismatch"));
+        assert!(compare_stored_samples(&result, &[(3.0, 4.0)], &comparison).is_err());
+        fs::write(&result, "time,y\n0,0\n2,4\n").unwrap();
+        assert!(compare_stored_samples(&result, &expected, &comparison).is_err());
+    }
+
+    #[test]
+    fn stored_time_variable_remains_an_observed_coordinate() {
+        let temp = temp_result().unwrap();
+        let csv = temp.directory.join("trajectory.csv");
+        let mat = temp.directory.join("trajectory.mat");
+        fs::write(&csv, "time,x\n0,0\n1,1\n2,4\n").unwrap();
+        let trajectory = omola_core::mat::read_csv_trajectory_file(&csv).unwrap();
+        // The CSV reader returns the time axis separately; querying normalizes it
+        // into the explicit time variable required by the MAT writer.
+        let trajectory = trajectory
+            .sample_at(
+                &["x".into()],
+                &trajectory.time,
+                omola_core::mat::EventSide::After,
+                omola_core::mat::Interpolation::Linear,
+            )
+            .unwrap();
+        fs::write(
+            &mat,
+            omola_core::mat::write_trajectory(&trajectory).unwrap(),
+        )
+        .unwrap();
+        for result in [&csv, &mat] {
+            let mut comparison = scalar_comparison(0.0, 0.0);
+            comparison.variables = vec!["time".into()];
+            comparison.units = BTreeMap::from([("time".into(), "s".into())]);
+            assert_eq!(
+                compare_stored_samples(result, &[(0.5, 0.5), (2.0, 2.0)], &comparison)
+                    .unwrap()
+                    .values_compared,
+                2
+            );
+            assert!(compare_stored_samples(result, &[(3.0, 3.0)], &comparison).is_err());
+            assert!(compare_stored_samples(result, &[(1.0, 0.0)], &comparison)
+                .unwrap_err()
+                .contains("golden mismatch"));
+            comparison.variables.push("x".into());
+            comparison.units.insert("x".into(), "1".into());
+            assert_eq!(
+                compare_stored_samples(result, &[(0.5, 0.5), (0.5, 0.5)], &comparison)
+                    .unwrap()
+                    .values_compared,
+                2
+            );
         }
     }
 
