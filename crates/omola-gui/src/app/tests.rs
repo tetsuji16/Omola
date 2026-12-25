@@ -1565,8 +1565,13 @@ fn save_in_model_needs_a_user_model_and_queues_one_edit() {
 #[test]
 fn sweep_value_text_is_short() {
     assert_eq!(sweep_value_text(0.0), "0");
+    assert_eq!(sweep_value_text(-0.0), "-0");
+    assert_eq!(
+        sweep_value_text(-0.0).parse::<f64>().unwrap().to_bits(),
+        (-0.0f64).to_bits()
+    );
     assert_eq!(sweep_value_text(0.5), "0.5");
-    assert_eq!(sweep_value_text(0.1 + 0.2), "0.3");
+    assert_eq!(sweep_value_text(0.1 + 0.2), "0.30000000000000004");
     assert_eq!(sweep_value_text(-2.0), "-2");
     assert_eq!(sweep_value_text(10.0), "10");
 }

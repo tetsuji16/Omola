@@ -1078,12 +1078,10 @@ fn translate(omc: &Omc, run_dir: &Path, class: &str, context: &ClassContext, sen
                 built.executable.display(),
                 built.init_file.display()
             );
-            if let Some((_, diagnostics)) = built.output.split_once("OMOLA_TRANSLATE_ERRORS\n") {
-                let diagnostics = diagnostics.trim();
-                if !diagnostics.is_empty() {
-                    text.push('\n');
-                    text.push_str(diagnostics);
-                }
+            let diagnostics = built.diagnostics();
+            if !diagnostics.is_empty() {
+                text.push('\n');
+                text.push_str(diagnostics);
             }
             log(LogLevel::Info, text);
         }
