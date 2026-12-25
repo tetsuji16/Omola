@@ -129,8 +129,13 @@ if [ "$loaded" != yes ]; then
     exit 1
 fi
 if grep -Fq 'simulate(Model,' "$1"; then
-    cp "$PIN_MAT" standin.mat
-    echo 'OMOLA_RESULT_FILE:standin.mat'
+    # Use the generated private prefix and native SimulationResult record;
+    # valid artifacts must still succeed with the strict result ownership gate.
+    prefix=$(sed -n 's/.*fileNamePrefix="\([^"]*\)".*/\1/p' "$1")
+    [ -n "$prefix" ] || exit 1
+    result="${prefix}_res.mat"
+    cp "$PIN_MAT" "$result" || exit 1
+    printf 'record SimulationResult\n    resultFile = "%s",\n    simulationOptions = "stopTime = 1.0",\n    messages = "LOG_SUCCESS: simulation finished successfully.",\n    timeTotal = 0.5\nend SimulationResult;\n' "$result"
 elif grep -Fq 'buildModel(Model' "$1"; then
     stage=$(sed -n 's/^cd("\(.*\)");$/\1/p' "$1" | tail -n 1)
     cp "$PIN_EXECUTABLE" "$stage/Model"

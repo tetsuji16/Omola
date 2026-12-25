@@ -443,13 +443,7 @@ impl OmolaApp {
                 });
             });
         if accepted {
-            if let Some(rows) = dialog.rows.as_ref() {
-                let ops = crate::instance::parameter_edits(&dialog.component, rows, &dialog.values);
-                self.parameter_dialog = None;
-                if !ops.is_empty() {
-                    self.apply_edit(&dialog.class, ops);
-                }
-            }
+            self.submit_parameter_dialog(dialog);
         } else if cancel || !open {
             self.parameter_dialog = None;
         } else {

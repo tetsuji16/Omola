@@ -186,3 +186,127 @@ fn linearization_operating_point_matches_analytic_decay_at_requested_time() {
         assert_eq!(value.to_bits(), emitted.to_bits());
     }
 }
+
+/// A known analytic trajectory, checked at all stored samples and every
+/// requested output point. No interpolation or simulator-produced reference.
+fn inherited_trace_matches(times: &[f64], states: &[f64], rate: f64) -> bool {
+    const TOLERANCE: f64 = 1e-8;
+    times.len() == states.len()
+        && times.first() == Some(&0.0)
+        && times.last() == Some(&1.0)
+        && times.windows(2).all(|pair| pair[0] <= pair[1])
+        && (0..=4).all(|i| times.contains(&(f64::from(i) / 4.0)))
+        && times.iter().zip(states).all(|(&t, &x)| {
+            t.is_finite() && x.is_finite() && (x - (2.0 + rate * t)).abs() <= TOLERANCE
+        })
+}
+
+#[test]
+fn inherited_trace_oracle_rejects_incomplete_and_wrong_samples() {
+    let times = [0.0, 0.25, 0.5, 0.75, 1.0];
+    let default = [2.0, 2.25, 2.5, 2.75, 3.0];
+    let redeclared = [2.0, 2.75, 3.5, 4.25, 5.0];
+    assert!(inherited_trace_matches(&times, &default, 1.0));
+    assert!(inherited_trace_matches(&times, &redeclared, 3.0));
+    assert!(!inherited_trace_matches(&times, &default, 3.0));
+    assert!(!inherited_trace_matches(&[0.0, 1.0], &[2.0, 5.0], 3.0));
+    assert!(!inherited_trace_matches(&times, &redeclared[..4], 3.0));
+    let mut wrong = redeclared;
+    wrong[0] = 0.0;
+    assert!(!inherited_trace_matches(&times, &wrong, 3.0));
+    wrong = redeclared;
+    wrong[2] = f64::NAN;
+    assert!(!inherited_trace_matches(&times, &wrong, 3.0));
+    assert!(!inherited_trace_matches(
+        &[0.0, 0.5, 0.25, 0.75, 1.0],
+        &redeclared,
+        3.0
+    ));
+}
+
+#[test]
+#[ignore = "requires real OpenModelica 1.27.1"]
+fn inheritance_redeclare_and_initial_equations_match_independent_analytic_trace() {
+    let model =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/compat/language/LanguageStudy.mo");
+    let dir = TestDir::new("language-study");
+    let run = |operation: &str, class: &str, extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_omola"))
+            .current_dir(&dir)
+            .args([operation, "--model"])
+            .arg(&model)
+            .args(["--class", class])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let mut prior_files = Vec::new();
+    for (class, prefix, rate) in [
+        ("LanguageStudy.DefaultCase", "default", 1.0),
+        ("LanguageStudy.RedeclaredCase", "redeclared", 3.0),
+    ] {
+        let checked = run("check", class, &[]);
+        assert!(checked.status.success(), "{class}: {checked:?}");
+        let result = run(
+            "simulate",
+            class,
+            &[
+                "--output",
+                prefix,
+                "--stop-time",
+                "1",
+                "--method",
+                "dassl",
+                "--number-of-intervals",
+                "4",
+                "--tolerance",
+                "1e-10",
+                "--result-format",
+                "csv",
+            ],
+        );
+        assert!(result.status.success(), "{class}: {result:?}");
+        let csv = dir.join(format!("{prefix}_res.csv"));
+        let metadata = dir.join(format!("{prefix}_res.json"));
+        let trace = omola_core::mat::read_csv_trajectory_file(&csv).unwrap();
+        let states = trace.series("holder.law.inheritedState").unwrap();
+        assert!(
+            inherited_trace_matches(&trace.time, states, rate),
+            "{class}: times={:?}, states={states:?}",
+            trace.time
+        );
+        println!(
+            "{class}: {} real stored samples match x(t)=2+{rate}t",
+            trace.time.len()
+        );
+        for path in [csv, metadata] {
+            let bytes = fs::read(&path).unwrap();
+            prior_files.push((path, bytes));
+        }
+    }
+    // Both valid classes loaded from this exact source and simulated first.
+    // Rejection must carry a compiler semantic diagnostic; a launch failure,
+    // missing file or merely unsuccessful command is not a passing negative.
+    for (class, names) in [
+        (
+            "LanguageStudy.InvalidRedeclaration",
+            ["IncompatibleLaw", "inheritedState"],
+        ),
+        (
+            "LanguageStudy.InvalidInitialEquation",
+            ["invalidInitialState", "Boolean"],
+        ),
+    ] {
+        let bad = run("check", class, &[]);
+        assert!(!bad.status.success(), "{class}: {bad:?}");
+        let stderr = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            stderr.lines().any(|line| line.contains("Error:") && names.iter().any(|name| line.contains(name))),
+            "{class}: missing expected semantic diagnostic: {stderr}"
+        );
+        println!("{class}: semantic diagnostic observed");
+    }
+    for (path, bytes) in prior_files {
+        assert_eq!(fs::read(&path).unwrap(), bytes, "{path:?}");
+    }
+}

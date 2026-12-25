@@ -1,6 +1,11 @@
 # Omola project workflow, schema 1
 
-`examples/project.toml` is a portable project manifest. It points to the unchanged `BouncingBall.mo` source, declares package roots relative to the manifest, identifies the entry class, optionally pins dependencies by exact library version, and records the default stop time and numeric scalar parameter overrides. Paths are relative, cannot traverse above the project root, and must resolve to existing files/directories. The CLI canonicalizes paths before handing them to OMC. Manifest versions other than 1 and unknown fields fail explicitly; migration to a future schema must be an explicit versioned conversion that preserves source files.
+`examples/project.toml` is a portable project manifest. It points to the unchanged `BouncingBall.mo` source, declares package roots relative to the manifest, identifies the entry class, optionally pins dependencies by exact library version, and records the default stop time and numeric scalar parameter overrides. The entry class must use the supported qualified Modelica-name grammar (each
+dot-separated identifier begins with an ASCII letter or underscore, followed by
+ASCII letters, digits or underscores). All project commands validate this
+before backend discovery, including read-only `inspect`. Paths are relative,
+cannot traverse above the project root, and must resolve to existing
+files/directories. The CLI canonicalizes paths before handing them to OMC. Manifest versions other than 1 and unknown fields fail explicitly; migration to a future schema must be an explicit versioned conversion that preserves source files.
 
 ```toml
 schema_version = 1
@@ -73,6 +78,19 @@ The Linux container's source mount remains read-only and `/workspace/data` maps 
 Simulation writes `<prefix>_res.mat` and an adjacent JSON run sidecar, and refuses to overwrite existing results. Numeric overrides are passed to OMC using its documented `simulate` runtime flags and recorded as requested values in that sidecar. The default is `examples/out/bouncing-ball_res.mat`; pass `--output` to choose another prefix. The manifest is currently a workflow input, not an editor database or complete package-manager lockfile. It does not rewrite, normalize, or copy Modelica source.
 
 `tests/project-root/project.toml` is an integration fixture with a self-authored `FixtureLib 1.0` package. The optional OMC workflow validates and simulates it to check package-root precedence, exact pin loading, and paths containing spaces. A deliberately mismatched pin must fail validation even though OMC may still emit a later automatic-load diagnostic; Omola treats the OMC error/false response as failure. These commands use OpenModelica's documented [`getModelicaPath`, `setModelicaPath`, and `loadModel`](https://openmodelica.org/doc/OpenModelicaUsersGuide/1.27/scripting_api.html) API.
+
+### Portable inspection regression
+
+`cargo test -p omola --test project_migration` exercises the actual CLI without
+OMC installed. The fixture is moved to a different directory with spaces and
+Japanese characters; inspection must resolve the new canonical source and
+package paths, retain the exact dependency pin and simulation defaults, and
+preserve the UTF-8/CRLF model, package, `package.order` and manifest bytes. The
+test also rejects invalid entry names on inspect, validate, simulate and open
+before backend discovery. This checks the manifest boundary and relocation,
+not actual loaded library versions or a migrated native Dymola project.
+
+### Post-source dependency pin regression
 
 The Unix CLI regression `cargo test -p omola --test project_pin_validation`
 injects a controlled post-source version mismatch into the backend process
