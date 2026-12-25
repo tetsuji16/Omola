@@ -107,6 +107,7 @@ jobs:
             cargo run -p omola -- project simulate tests/project-root/project.toml --output "target/project root spaces/RootedModel" &&
             omc tests/compat/install-msl.mos &&
             cargo test -p omola --test dependent_translation -- --ignored --nocapture &&
+            cargo test -p omola --test fmi2_cs_external_master -- --ignored --nocapture &&
             cargo test -p omola --test multibody_compat -- --ignored --nocapture &&
             cargo run -p omola -- compat msl-examples --filter "^Modelica[.]Blocks[.]Examples[.](PID_Controller|Filter)$" --format markdown --output-dir target/msl-smoke &&
             test "$(grep -c "\"outcome\": \"pass\"" target/msl-smoke/msl-examples.json)" = 2 &&
