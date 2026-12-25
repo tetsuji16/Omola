@@ -28,5 +28,8 @@ if ! grep -q "simulate(" "$script"; then
   exit 0
 fi
 : "${OMOLA_FAKE_MAT:?set OMOLA_FAKE_MAT to a MAT file (see header)}"
-cp "$OMOLA_FAKE_MAT" ./fake_res.mat
-echo "OMOLA_RESULT_FILE:fake_res.mat"
+prefix=$(sed -n 's/.*fileNamePrefix="\([^"]*\)".*/\1/p' "$script")
+test -n "$prefix"
+result="${prefix}_res.mat"
+cp "$OMOLA_FAKE_MAT" "$result"
+echo "OMOLA_RESULT_FILE:$result"

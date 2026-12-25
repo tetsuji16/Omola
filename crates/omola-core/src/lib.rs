@@ -494,22 +494,14 @@ impl Omc {
                 &result,
             )?;
         }
-        let generated = match find_result_file(&result.output) {
-            Some(path) if path.is_absolute() => path,
-            Some(path) => workspace.join(path),
-            None => {
-                return Err(BackendError::InvalidCompilerResponse {
-                    version: result.omc_version,
-                    output: result.output,
-                })
-            }
-        };
-        if !generated.is_file() {
-            return Err(BackendError::InvalidCompilerResponse {
-                version: result.omc_version,
-                output: result.output,
-            });
-        }
+        let expected = workspace.join(format!("{output_prefix}_res.{extension}"));
+        let generated =
+            resolve_simulation_result(&result.output, &workspace, &expected).map_err(|reason| {
+                BackendError::InvalidCompilerResponse {
+                    version: result.omc_version.clone(),
+                    output: format!("{reason}\n{}", result.output),
+                }
+            })?;
         let mut source_file = fs::File::open(&generated)?;
         let destination = if automatic_result {
             let parent = prefix.parent().expect("absolute automatic output prefix");
@@ -1753,16 +1745,18 @@ pub fn validate_library_pins(libraries: &[(String, String)]) -> Result<(), Backe
 
 /// Build the `simulate(...)` statement used by [`Omc::simulate_class`].
 ///
-/// Options that are `None` are left out entirely, so the generated script is byte for byte
-/// the one written before `start_time`/`number_of_intervals`/`tolerance`/`method` existed
-/// as long as callers do not set them.
+/// Options that are `None` are left out entirely. Capture the returned record
+/// explicitly, then report its resultFile on one dedicated line.
 fn simulate_call(
     class: &str,
     output_prefix: &str,
     config: &SimulationConfig<'_>,
     simflags: &str,
 ) -> Result<String, BackendError> {
-    let mut call = format!("simulate({}, stopTime={}", class, config.stop_time);
+    let mut call = format!(
+        "omolaSimulationResult := simulate({}, stopTime={}",
+        class, config.stop_time
+    );
     if let Some(start_time) = config.start_time {
         if !start_time.is_finite() {
             return Err(BackendError::InvalidInput(
@@ -1810,7 +1804,7 @@ fn simulate_call(
         }
     }
     call.push_str(&format!(
-        ", fileNamePrefix=\"{}\", simflags=\"{}\");\nprint(\"OMOLA_RESULT_FILE:\" + simulationResult.resultFile);\n",
+        ", fileNamePrefix=\"{}\", simflags=\"{}\");\nprint(\"\\nOMOLA_RESULT_FILE:\" + omolaSimulationResult.resultFile + \"\\n\");\n",
         output_prefix,
         modelica_string(simflags)
     ));
@@ -1970,24 +1964,75 @@ fn contains_false(text: &str) -> bool {
     text.lines()
         .any(|line| matches!(line.trim(), "false" | "\"false\""))
 }
-fn find_result_file(text: &str) -> Option<PathBuf> {
-    for line in text.lines() {
-        if let Some((_, value)) = line.split_once("OMOLA_RESULT_FILE:") {
-            let value = value.trim().trim_matches('"');
-            if !value.is_empty() && value != "<undefined>" {
-                return Some(PathBuf::from(value));
-            }
-            return None;
-        }
-        if let Some((_, value)) = line.split_once("resultFile =") {
-            let value = value.trim().trim_end_matches(',').trim().trim_matches('"');
-            if !value.is_empty() && value != "<undefined>" {
-                return Some(PathBuf::from(value));
-            }
-            return None;
-        }
+// Our script explicitly reports the assigned simulate() return value. Generic
+// diagnostic text and printed SimulationResult records are not authority for
+// which file belongs to this run.
+fn simulation_result_marker(text: &str) -> Result<PathBuf, String> {
+    let mut markers = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("OMOLA_RESULT_FILE:"));
+    let value = markers.next().ok_or("simulation result marker missing")?;
+    if markers.next().is_some() {
+        return Err("simulation result marker is ambiguous".into());
     }
-    None
+    let value = value.trim();
+    let value = value
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .unwrap_or(value);
+    if value.is_empty() || value == "<undefined>" {
+        return Err("simulation result marker has no file".into());
+    }
+    Ok(PathBuf::from(value))
+}
+
+fn resolve_simulation_result(
+    text: &str,
+    workspace: &Path,
+    expected: &Path,
+) -> Result<PathBuf, String> {
+    let reported = simulation_result_marker(text)?;
+    let reported = if reported.is_absolute() {
+        reported
+    } else {
+        workspace.join(reported)
+    };
+    // A regular file must exist at the privately allocated expected result
+    // filename. Do not follow a final symlink, and never open an arbitrary
+    // path just because the compiler printed it.
+    let expected_metadata = fs::symlink_metadata(expected).map_err(|error| {
+        format!(
+            "simulation result file unavailable at {}: {error}",
+            expected.display()
+        )
+    })?;
+    if !expected_metadata.file_type().is_file() {
+        return Err("simulation result is not an owned regular file".into());
+    }
+    let canonical_expected = fs::canonicalize(expected)
+        .map_err(|error| format!("could not resolve expected simulation result: {error}"))?;
+    let canonical_workspace = fs::canonicalize(workspace)
+        .map_err(|error| format!("could not resolve simulation workspace: {error}"))?;
+    if canonical_expected.parent() != Some(canonical_workspace.as_path()) {
+        return Err("simulation result is outside its private workspace".into());
+    }
+    // Use the filesystem's canonical path comparison (relative/absolute,
+    // Windows drive spelling and path separators) rather than string prefix
+    // checks. The actual file opened below is always the expected path.
+    let canonical_reported = fs::canonicalize(&reported)
+        .map_err(|error| format!("reported simulation result unavailable: {error}"))?;
+    if canonical_reported != canonical_expected {
+        return Err("reported simulation result does not match the owned result file".into());
+    }
+    // Even an alias resolving to the right target must not be a symlink.
+    if !fs::symlink_metadata(&reported)
+        .map_err(|error| format!("reported simulation result unavailable: {error}"))?
+        .file_type()
+        .is_file()
+    {
+        return Err("reported simulation result is not a regular file".into());
+    }
+    Ok(expected.to_path_buf())
 }
 fn failed(version: &str, out: Output) -> BackendError {
     BackendError::CompilerFailed {
@@ -2150,17 +2195,25 @@ mod tests {
         ));
         assert!(!has_error_diagnostic("true\n"));
         assert!(contains_false("false\n"));
+    }
+
+    #[test]
+    fn explicit_result_marker_is_unique_and_not_a_generic_diagnostic() {
+        for invalid in [
+            "record SimulationResult\n resultFile = \"path/run_res.mat\",\nend SimulationResult;",
+            "OMOLA_RESULT_FILE:\n",
+            "OMOLA_RESULT_FILE:<undefined>\n",
+            "OMOLA_RESULT_FILE:run_res.mat\nOMOLA_RESULT_FILE:run_res.mat\n",
+            "Note: OMOLA_RESULT_FILE:run_res.mat",
+        ] {
+            assert!(simulation_result_marker(invalid).is_err(), "{invalid}");
+        }
         assert_eq!(
-            find_result_file("record SimulationResult\n resultFile = \"\"\nend SimulationResult;"),
-            None
-        );
-        assert_eq!(
-            find_result_file("OMOLA_RESULT_FILE:run_res.mat\n"),
-            Some(PathBuf::from("run_res.mat"))
-        );
-        assert_eq!(
-            find_result_file("record SimulationResult\n resultFile = \"path with spaces/run_res.mat\",\nend SimulationResult;"),
-            Some(PathBuf::from("path with spaces/run_res.mat"))
+            simulation_result_marker(
+                "Note: resultFile = older.mat\nOMOLA_RESULT_FILE:path with spaces/run_res.mat\r\n"
+            )
+            .unwrap(),
+            PathBuf::from("path with spaces/run_res.mat")
         );
     }
 
@@ -2283,11 +2336,11 @@ mod tests {
     }
 
     #[test]
-    fn simulate_call_is_unchanged_when_no_option_is_set() {
+    fn simulate_call_assigns_record_without_unrequested_options() {
         let call = simulate_call("M", "run", &simulate_config(None, None, None, None), "").unwrap();
         assert_eq!(
             call,
-            "simulate(M, stopTime=2, fileNamePrefix=\"run\", simflags=\"\");\nprint(\"OMOLA_RESULT_FILE:\" + simulationResult.resultFile);\n"
+            "omolaSimulationResult := simulate(M, stopTime=2, fileNamePrefix=\"run\", simflags=\"\");\nprint(\"\\nOMOLA_RESULT_FILE:\" + omolaSimulationResult.resultFile + \"\\n\");\n"
         );
     }
 
@@ -2302,7 +2355,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             call,
-            "simulate(Modelica.Blocks.Examples.PID_Controller, stopTime=2, startTime=0, numberOfIntervals=10, tolerance=0.000001, method=\"euler\", fileNamePrefix=\"run\", simflags=\"-override=k=2\");\nprint(\"OMOLA_RESULT_FILE:\" + simulationResult.resultFile);\n"
+            "omolaSimulationResult := simulate(Modelica.Blocks.Examples.PID_Controller, stopTime=2, startTime=0, numberOfIntervals=10, tolerance=0.000001, method=\"euler\", fileNamePrefix=\"run\", simflags=\"-override=k=2\");\nprint(\"\\nOMOLA_RESULT_FILE:\" + omolaSimulationResult.resultFile + \"\\n\");\n"
         );
     }
 
