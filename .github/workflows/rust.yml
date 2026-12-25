@@ -101,12 +101,14 @@ jobs:
             cat target/linearize-ball/linearized_model.mo &&
             cargo run -p omola -- sweep --model examples/BouncingBall.mo --class BouncingBall --stop-time 1 --parameter restitution=0.5,0.8 --parameter initialHeight=1:2:2 --output "target/sweep spaces" &&
             cat "target/sweep spaces/sweep.json" && test "$(grep -c "\"status\": \"ok\"" "target/sweep spaces/sweep.json")" = 4 &&
+            cargo test -p omola --test sweep_objective -- --ignored --exact --nocapture real_omc_finite_grid_terminal_objectives_match_analytic_values &&
             cargo run -p omola -- bridge call --function Dymola.simulateMultiExtendedModel --model examples/BouncingBall.mo --class BouncingBall --stop-time 1 --initial-names initialHeight --initial-values "1;2" --output target/multi-extended &&
             test "$(grep -c "\"status\": \"ok\"" target/multi-extended/sweep.json)" = 2 &&
             cargo run -p omola -- project validate tests/project-root/project.toml &&
             cargo run -p omola -- project simulate tests/project-root/project.toml --output "target/project root spaces/RootedModel" &&
             omc tests/compat/install-msl.mos &&
             cargo test -p omola --test dependent_translation -- --ignored --nocapture &&
+            cargo test -p omola --test fmi2_cs_external_master -- --ignored --nocapture &&
             cargo test -p omola --test multibody_compat -- --ignored --nocapture &&
             cargo run -p omola -- compat msl-examples --filter "^Modelica[.]Blocks[.]Examples[.](PID_Controller|Filter)$" --format markdown --output-dir target/msl-smoke &&
             test "$(grep -c "\"outcome\": \"pass\"" target/msl-smoke/msl-examples.json)" = 2 &&
