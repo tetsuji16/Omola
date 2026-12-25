@@ -63,7 +63,7 @@ fn main() {
     fs::write(format!("{prefix}_init.xml"),xml).unwrap();
     let generated=format!("{prefix}_res.mat");
     fs::copy(source.join("result.mat"),&generated).unwrap();
-    println!("OMOLA_RESULT_FILE:{generated}");
+    println!("record SimulationResult\n    resultFile = \"{generated}\"\nend SimulationResult;");
 }
 "##).unwrap();
     assert!(Command::new("rustc")

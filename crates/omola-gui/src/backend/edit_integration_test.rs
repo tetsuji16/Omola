@@ -81,6 +81,7 @@ fn load_parameter_rows_and_current_modifier_with_real_omc() {
     let root = std::env::temp_dir().join(format!("omola-gui-parameters-{}", std::process::id()));
     let worker = Worker::spawn(root.join("work"), || {});
     worker.submit(Job::LoadParameters {
+        request_id: RequestId(90),
         component_type: "Modelica.Blocks.Continuous.FirstOrder".into(),
         class: "A".into(),
         component: "firstOrder".into(),

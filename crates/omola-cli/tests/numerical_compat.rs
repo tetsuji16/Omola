@@ -142,3 +142,615 @@ fn initialization_failure_reports_the_guard_without_publishing_a_partial_run() {
         assert!((v - (3.0 - 2.0 * t)).abs() < 1e-8);
     }
 }
+
+/// Runs in the existing real OpenModelica numerical_compat CI target.
+#[test]
+#[ignore = "requires real OpenModelica 1.27.x"]
+fn linearization_operating_point_matches_analytic_decay_at_requested_time() {
+    let dir = TestDir::new("linear-point-analytic");
+    let model =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/compat/fixtures/FirstOrder.mo");
+    for (name, time) in [("initial", 0.0_f64), ("later", 0.5_f64)] {
+        let output = Command::new(env!("CARGO_BIN_EXE_omola"))
+            .current_dir(&dir)
+            .args(["linearize", "--model"])
+            .arg(&model)
+            .args(["--class", "FirstOrder", "--time"])
+            .arg(time.to_string())
+            .args(["--output", name])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let value = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("x0 (n=1) = ["))
+            .and_then(|line| line.strip_suffix(']'))
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or_else(|| panic!("{stdout}"));
+        assert!(
+            (value - (-time).exp()).abs() < 2e-5,
+            "{time}: {value}; {stdout}"
+        );
+        assert!(stdout.contains("u0 (m=0) = []"), "{stdout}");
+        assert!(stdout.contains("States (n=1): x"), "{stdout}");
+        let generated = fs::read_to_string(dir.join(name).join("linearized_model.mo")).unwrap();
+        // Independently inspect the compiler's emitted literal instead of
+        // using Omola's operating-vector parser as its own oracle.
+        let emitted = generated
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("parameter Real x0[n] = {"))
+            .and_then(|line| line.strip_suffix("};"))
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or_else(|| panic!("{generated}"));
+        assert_eq!(value.to_bits(), emitted.to_bits());
+    }
+}
+
+/// A known analytic trajectory, checked at all stored samples and every
+/// requested output point. No interpolation or simulator-produced reference.
+fn inherited_trace_matches(times: &[f64], states: &[f64], rate: f64) -> bool {
+    const TOLERANCE: f64 = 1e-8;
+    times.len() == states.len()
+        && times.first() == Some(&0.0)
+        && times.last() == Some(&1.0)
+        && times.windows(2).all(|pair| pair[0] <= pair[1])
+        && (0..=4).all(|i| times.contains(&(f64::from(i) / 4.0)))
+        && times.iter().zip(states).all(|(&t, &x)| {
+            t.is_finite() && x.is_finite() && (x - (2.0 + rate * t)).abs() <= TOLERANCE
+        })
+}
+
+#[test]
+fn inherited_trace_oracle_rejects_incomplete_and_wrong_samples() {
+    let times = [0.0, 0.25, 0.5, 0.75, 1.0];
+    let default = [2.0, 2.25, 2.5, 2.75, 3.0];
+    let redeclared = [2.0, 2.75, 3.5, 4.25, 5.0];
+    assert!(inherited_trace_matches(&times, &default, 1.0));
+    assert!(inherited_trace_matches(&times, &redeclared, 3.0));
+    assert!(!inherited_trace_matches(&times, &default, 3.0));
+    assert!(!inherited_trace_matches(&[0.0, 1.0], &[2.0, 5.0], 3.0));
+    assert!(!inherited_trace_matches(&times, &redeclared[..4], 3.0));
+    let mut wrong = redeclared;
+    wrong[0] = 0.0;
+    assert!(!inherited_trace_matches(&times, &wrong, 3.0));
+    wrong = redeclared;
+    wrong[2] = f64::NAN;
+    assert!(!inherited_trace_matches(&times, &wrong, 3.0));
+    assert!(!inherited_trace_matches(
+        &[0.0, 0.5, 0.25, 0.75, 1.0],
+        &redeclared,
+        3.0
+    ));
+}
+
+#[test]
+#[ignore = "requires real OpenModelica 1.27.1"]
+fn inheritance_redeclare_and_initial_equations_match_independent_analytic_trace() {
+    let model =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/compat/language/LanguageStudy.mo");
+    let dir = TestDir::new("language-study");
+    let run = |operation: &str, class: &str, extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_omola"))
+            .current_dir(&dir)
+            .args([operation, "--model"])
+            .arg(&model)
+            .args(["--class", class])
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    let mut prior_files = Vec::new();
+    for (class, prefix, rate) in [
+        ("LanguageStudy.DefaultCase", "default", 1.0),
+        ("LanguageStudy.RedeclaredCase", "redeclared", 3.0),
+    ] {
+        let checked = run("check", class, &[]);
+        assert!(checked.status.success(), "{class}: {checked:?}");
+        let result = run(
+            "simulate",
+            class,
+            &[
+                "--output",
+                prefix,
+                "--stop-time",
+                "1",
+                "--method",
+                "dassl",
+                "--number-of-intervals",
+                "4",
+                "--tolerance",
+                "1e-10",
+                "--result-format",
+                "csv",
+            ],
+        );
+        assert!(result.status.success(), "{class}: {result:?}");
+        let csv = dir.join(format!("{prefix}_res.csv"));
+        let metadata = dir.join(format!("{prefix}_res.json"));
+        let trace = omola_core::mat::read_csv_trajectory_file(&csv).unwrap();
+        let states = trace.series("holder.law.inheritedState").unwrap();
+        assert!(
+            inherited_trace_matches(&trace.time, states, rate),
+            "{class}: times={:?}, states={states:?}",
+            trace.time
+        );
+        println!(
+            "{class}: {} real stored samples match x(t)=2+{rate}t",
+            trace.time.len()
+        );
+        for path in [csv, metadata] {
+            let bytes = fs::read(&path).unwrap();
+            prior_files.push((path, bytes));
+        }
+    }
+    // Both valid classes loaded from this exact source and simulated first.
+    // Rejection must carry a compiler semantic diagnostic; a launch failure,
+    // missing file or merely unsuccessful command is not a passing negative.
+    for (class, names) in [
+        (
+            "LanguageStudy.InvalidRedeclaration",
+            ["IncompatibleLaw", "inheritedState"],
+        ),
+        (
+            "LanguageStudy.InvalidInitialEquation",
+            ["invalidInitialState", "Boolean"],
+        ),
+    ] {
+        let bad = run("check", class, &[]);
+        assert!(!bad.status.success(), "{class}: {bad:?}");
+        let stderr = String::from_utf8_lossy(&bad.stderr);
+        assert!(
+            stderr.lines().any(|line| line.contains("Error:") && names.iter().any(|name| line.contains(name))),
+            "{class}: missing expected semantic diagnostic: {stderr}"
+        );
+        println!("{class}: semantic diagnostic observed");
+    }
+    for (path, bytes) in prior_files {
+        assert_eq!(fs::read(&path).unwrap(), bytes, "{path:?}");
+    }
+}
+
+// D12 timed-event oracle. All four event times are between the requested
+// quarter-second output grid points; both event sides must be present in
+// the stored trajectory rather than inferred by interpolation.
+const CLOCK_EVENTS: [f64; 4] = [0.125, 0.375, 0.625, 0.875];
+const CLOCK_REGULAR: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+const CLOCK_EVENT_ATOL: f64 = 1e-8;
+const CLOCK_STATE_ATOL: f64 = 1e-8;
+const CLOCK_STATE_RTOL: f64 = 1e-8;
+
+fn clock_reference(t: f64) -> f64 {
+    // Integral of one unit of slope plus one extra unit after each tick.
+    t + CLOCK_EVENTS
+        .iter()
+        .map(|&event| (t - event).max(0.0))
+        .sum::<f64>()
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ClockEventEvidence {
+    pre: Option<(f64, f64)>,
+    post: Option<(f64, f64)>,
+}
+
+fn record_clock_side(range: &mut Option<(f64, f64)>, time: f64) {
+    *range = Some(match *range {
+        Some((first, last)) => (first.min(time), last.max(time)),
+        None => (time, time),
+    });
+}
+
+#[derive(Debug)]
+struct ClockEvidence {
+    rows: usize,
+    events: [ClockEventEvidence; 4],
+    max_event_abs_error: f64,
+    max_state_abs_error: f64,
+    terminal: f64,
+    queried_equal_time_events: usize,
+}
+
+fn timed_clock_trace(
+    times: &[f64],
+    ticks: &[f64],
+    states: &[f64],
+) -> Result<ClockEvidence, String> {
+    if times.len() != ticks.len() || times.len() != states.len() {
+        return Err(format!(
+            "inconsistent time/ticks/x lengths: {}/{}/{}",
+            times.len(),
+            ticks.len(),
+            states.len()
+        ));
+    }
+    if times.first() != Some(&0.0) || times.last() != Some(&1.0) {
+        return Err(format!(
+            "missing exact initial/terminal time: {:?}..{:?}",
+            times.first(),
+            times.last()
+        ));
+    }
+    for &t in &CLOCK_REGULAR {
+        if !times.contains(&t) {
+            return Err(format!("missing requested output time {t}"));
+        }
+    }
+    let mut events = [ClockEventEvidence::default(); 4];
+    let mut max_event_abs_error = 0.0_f64;
+    let mut max_state_abs_error = 0.0_f64;
+    for (row, ((&t, &count), &x)) in times.iter().zip(ticks).zip(states).enumerate() {
+        if !t.is_finite() || !count.is_finite() || !x.is_finite() {
+            return Err(format!(
+                "non-finite sample row {row}: time={t}, ticks={count}, x={x}"
+            ));
+        }
+        if row > 0 && t < times[row - 1] {
+            return Err(format!(
+                "decreasing time at rows {}..{row}: {}..{t}",
+                row - 1,
+                times[row - 1]
+            ));
+        }
+        let expected = clock_reference(t);
+        let error = (x - expected).abs();
+        max_state_abs_error = max_state_abs_error.max(error);
+        if error > CLOCK_STATE_ATOL + CLOCK_STATE_RTOL * expected.abs() {
+            return Err(format!("x mismatch at sample row {row}, t={t}: observed {x}, reference {expected}, error {error}"));
+        }
+        if let Some(index) = CLOCK_EVENTS
+            .iter()
+            .position(|event| (t - event).abs() <= CLOCK_EVENT_ATOL)
+        {
+            // The public Omola trajectory API defines Before as the first
+            // equal-time sample and After as the last. Repeated same-side rows
+            // are allowed; a reversal would give incorrect public event sides.
+            let event = &mut events[index];
+            if count == index as f64 {
+                if event.post.is_some() {
+                    return Err(format!(
+                        "pre side follows post side for event {} at sample row {row}, t={t}",
+                        index + 1
+                    ));
+                }
+                record_clock_side(&mut event.pre, t);
+            } else if count == (index + 1) as f64 {
+                record_clock_side(&mut event.post, t);
+            } else {
+                return Err(format!("unexpected ticks={count} in event {} at sample row {row}, t={t}; expected {} or {}", index + 1, index, index + 1));
+            }
+            max_event_abs_error = max_event_abs_error.max((t - CLOCK_EVENTS[index]).abs());
+        } else {
+            let expected = CLOCK_EVENTS.iter().filter(|&&event| event < t).count() as f64;
+            if count != expected {
+                return Err(format!("ticks mismatch at sample row {row}, t={t}: observed {count}, reference {expected}"));
+            }
+        }
+    }
+    for (index, event) in events.iter().enumerate() {
+        let (Some((_, pre_last)), Some((post_first, _))) = (event.pre, event.post) else {
+            return Err(format!(
+                "missing stored pre/post sides at event {} (t={}): {event:?}",
+                index + 1,
+                CLOCK_EVENTS[index]
+            ));
+        };
+        if pre_last > post_first {
+            return Err(format!(
+                "pre side follows post side at distinct times for event {}: {event:?}",
+                index + 1
+            ));
+        }
+    }
+    // Endpoints were checked as ordinary samples, including exact count 4.
+    Ok(ClockEvidence {
+        rows: times.len(),
+        events,
+        max_event_abs_error,
+        max_state_abs_error,
+        terminal: *states.last().unwrap(),
+        queried_equal_time_events: 0,
+    })
+}
+
+// Literal independent reference rows, not the oracle generating its own observations.
+const CLOCK_LITERAL_TRACE: [(f64, f64, f64); 13] = [
+    (0.0, 0.0, 0.0),
+    (0.125, 0.0, 0.125),
+    (0.125, 1.0, 0.125),
+    (0.25, 1.0, 0.375),
+    (0.375, 1.0, 0.625),
+    (0.375, 2.0, 0.625),
+    (0.5, 2.0, 1.0),
+    (0.625, 2.0, 1.375),
+    (0.625, 3.0, 1.375),
+    (0.75, 3.0, 1.875),
+    (0.875, 3.0, 2.375),
+    (0.875, 4.0, 2.375),
+    (1.0, 4.0, 3.0),
+];
+
+#[test]
+fn timed_clock_oracle_rejects_incomplete_and_wrong_event_traces() {
+    let rows = CLOCK_LITERAL_TRACE.to_vec();
+    let check = |rows: &[(f64, f64, f64)]| {
+        let times: Vec<_> = rows.iter().map(|row| row.0).collect();
+        let ticks: Vec<_> = rows.iter().map(|row| row.1).collect();
+        let states: Vec<_> = rows.iter().map(|row| row.2).collect();
+        timed_clock_trace(&times, &ticks, &states)
+    };
+    let reference = check(&rows).unwrap();
+    assert_eq!(reference.rows, 13);
+    assert_eq!(reference.max_event_abs_error, 0.0);
+    assert_eq!(reference.max_state_abs_error, 0.0);
+    assert_eq!(reference.terminal, 3.0);
+    let mut repeated = rows.clone();
+    repeated.insert(1, rows[1]);
+    repeated.insert(3, rows[2]);
+    assert!(check(&repeated).is_ok(), "same-side repetition is allowed");
+    let mut reversed = rows.clone();
+    reversed.swap(1, 2);
+    assert!(check(&reversed)
+        .unwrap_err()
+        .contains("pre side follows post side"));
+    let mut extra_transition = rows.clone();
+    extra_transition.insert(3, rows[1]);
+    extra_transition.insert(4, rows[2]);
+    assert!(check(&extra_transition)
+        .unwrap_err()
+        .contains("pre side follows post side"));
+    let mut nearby = rows.clone();
+    nearby[1].0 -= CLOCK_EVENT_ATOL / 2.0;
+    nearby[2].0 += CLOCK_EVENT_ATOL / 2.0;
+    for row in &mut nearby[1..=2] {
+        row.2 = clock_reference(row.0);
+    }
+    let near_evidence = check(&nearby).unwrap();
+    assert!(near_evidence.max_event_abs_error > 0.0);
+    assert!(near_evidence.max_event_abs_error <= CLOCK_EVENT_ATOL);
+    for index in [1, 2, 4, 5, 7, 8, 10, 11] {
+        let mut missing = rows.clone();
+        missing.remove(index);
+        assert!(check(&missing)
+            .unwrap_err()
+            .contains("missing stored pre/post sides"));
+    }
+    for index in [0, 3, 6, 9, 12] {
+        let mut missing = rows.clone();
+        missing.remove(index);
+        assert!(check(&missing).is_err());
+    }
+    let mut shifted = rows.clone();
+    for row in &mut shifted[1..=2] {
+        row.0 += 1e-6;
+        row.2 = clock_reference(row.0);
+    }
+    assert!(check(&shifted).unwrap_err().contains("ticks mismatch"));
+    let mut wrong = rows.clone();
+    wrong[2].1 = 2.0;
+    assert!(check(&wrong).unwrap_err().contains("unexpected ticks"));
+    wrong = rows.clone();
+    wrong[6].2 += 1e-4;
+    assert!(check(&wrong).unwrap_err().contains("x mismatch"));
+    wrong = rows.clone();
+    wrong[12].2 = 2.9;
+    assert!(check(&wrong).unwrap_err().contains("x mismatch"));
+    wrong = rows.clone();
+    wrong[7].2 = f64::NAN;
+    assert!(check(&wrong).unwrap_err().contains("non-finite"));
+    wrong = rows.clone();
+    wrong.swap(3, 4);
+    assert!(check(&wrong).unwrap_err().contains("decreasing time"));
+    wrong = rows.clone();
+    wrong[1] = (
+        0.125 - CLOCK_EVENT_ATOL / 2.0,
+        1.0,
+        clock_reference(0.125 - CLOCK_EVENT_ATOL / 2.0),
+    );
+    wrong[2] = (
+        0.125 + CLOCK_EVENT_ATOL / 2.0,
+        0.0,
+        clock_reference(0.125 + CLOCK_EVENT_ATOL / 2.0),
+    );
+    assert!(check(&wrong)
+        .unwrap_err()
+        .contains("pre side follows post side"));
+    assert!(timed_clock_trace(&[0.0, 1.0], &[0.0], &[0.0, 3.0])
+        .unwrap_err()
+        .contains("inconsistent"));
+}
+
+fn checked_clock_result(
+    trace: &omola_core::mat::TrajectoryResult,
+    format: &str,
+) -> Result<ClockEvidence, String> {
+    let count = |name: &str| trace.variables.iter().filter(|v| v.name == name).count();
+    for name in ["ticks", "x"] {
+        if count(name) != 1 {
+            return Err(format!("missing or ambiguous variable {name}"));
+        }
+    }
+    // CSV's first column is validated as time and kept separately by the
+    // reader. MAT retains the decoded abscissa in both the variable list
+    // and trace.time. Validate the actual format contracts, not one common
+    // assumed representation.
+    match format {
+        "csv" if count("time") == 0 => {}
+        "mat" if count("time") == 1 && trace.series("time") == Some(trace.time.as_slice()) => {}
+        _ => return Err(format!("missing or ambiguous {format} abscissa")),
+    }
+    let mut evidence = timed_clock_trace(
+        &trace.time,
+        trace.series("ticks").unwrap(),
+        trace.series("x").unwrap(),
+    )?;
+    // Query only exact repeated timestamps that actually contain both sides.
+    // If the two sides have distinct times, do not synthesize them with interpolation.
+    use omola_core::mat::{EventSide, Interpolation};
+    let names = ["ticks".to_owned(), "x".to_owned()];
+    for (index, event) in evidence.events.iter().enumerate() {
+        let (Some((_, pre_last)), Some((post_first, _))) = (event.pre, event.post) else {
+            unreachable!("oracle verified every side")
+        };
+        if pre_last != post_first {
+            continue;
+        }
+        assert!(trace.time.contains(&pre_last));
+        for (side, expected_count) in [
+            (EventSide::Before, index as f64),
+            (EventSide::After, (index + 1) as f64),
+        ] {
+            let queried = trace
+                .sample_at(&names, &[pre_last], side, Interpolation::Hold)
+                .map_err(|err| format!("{format} query {side:?} at exact t={pre_last}: {err}"))?;
+            if queried.time != [pre_last] || queried.series("ticks") != Some(&[expected_count]) {
+                return Err(format!("{format} public {side:?} at exact event t={pre_last}: expected ticks={expected_count}, observed {:?}", queried.series("ticks")));
+            }
+            let Some(&x) = queried.series("x").and_then(|x| x.first()) else {
+                return Err(format!(
+                    "{format} missing queried x at exact event t={pre_last}"
+                ));
+            };
+            let expected = clock_reference(pre_last);
+            if !x.is_finite()
+                || (x - expected).abs() > CLOCK_STATE_ATOL + CLOCK_STATE_RTOL * expected.abs()
+            {
+                return Err(format!("{format} public {side:?} x at exact event t={pre_last}: expected {expected}, observed {x}"));
+            }
+        }
+        evidence.queried_equal_time_events += 1;
+    }
+    Ok(evidence)
+}
+
+#[test]
+fn timed_clock_synthetic_reader_controls_preserve_event_sides() {
+    use omola_core::mat::{ResultVariable, TrajectoryResult};
+    let mut csv = String::from("time,ticks,x\n");
+    for (t, ticks, x) in CLOCK_LITERAL_TRACE {
+        csv.push_str(&format!("{t},{ticks},{x}\n"));
+    }
+    let csv_trace = omola_core::mat::read_csv_trajectory(&csv).unwrap();
+    let csv_evidence = checked_clock_result(&csv_trace, "csv").unwrap();
+    assert_eq!(csv_evidence.rows, 13);
+    assert_eq!(csv_evidence.queried_equal_time_events, 4);
+    let time: Vec<_> = CLOCK_LITERAL_TRACE.iter().map(|row| row.0).collect();
+    let source = TrajectoryResult {
+        variables: ["time", "ticks", "x"]
+            .into_iter()
+            .map(|name| ResultVariable {
+                name: name.into(),
+                description: String::new(),
+                is_parameter: false,
+            })
+            .collect(),
+        time: time.clone(),
+        values: vec![
+            time,
+            CLOCK_LITERAL_TRACE.iter().map(|row| row.1).collect(),
+            CLOCK_LITERAL_TRACE.iter().map(|row| row.2).collect(),
+        ],
+    };
+    // This is a synthetic Omola-written MAT control, not native OMC evidence.
+    let mat_trace =
+        omola_core::mat::read_trajectory(&omola_core::mat::write_trajectory(&source).unwrap())
+            .unwrap();
+    let mat_evidence = checked_clock_result(&mat_trace, "mat").unwrap();
+    assert_eq!(mat_evidence.rows, 13);
+    assert_eq!(mat_evidence.queried_equal_time_events, 4);
+    let duplicate = csv.replace("time,ticks,x", "time,ticks,ticks");
+    assert!(checked_clock_result(
+        &omola_core::mat::read_csv_trajectory(&duplicate).unwrap(),
+        "csv"
+    )
+    .is_err());
+    let duplicate_time = csv.replace("time,ticks,x", "time,time,x");
+    assert!(checked_clock_result(
+        &omola_core::mat::read_csv_trajectory(&duplicate_time).unwrap(),
+        "csv"
+    )
+    .is_err());
+    assert!(checked_clock_result(&csv_trace, "mat").is_err());
+}
+
+#[test]
+#[ignore = "requires the pinned real OpenModelica 1.27.1 compiler"]
+fn timed_discrete_clock_events_and_continuous_integral_match_analytic_trace() {
+    let model =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/compat/numerical/TimedClock.mo");
+    let original = fs::read(&model).unwrap();
+    let dir = TestDir::new("timed-clock");
+    let mut prior = Vec::new();
+    for format in ["csv", "mat"] {
+        let prefix = format!("clock-{format}");
+        let result = Command::new(env!("CARGO_BIN_EXE_omola"))
+            .current_dir(&dir)
+            .args(["simulate", "--model"])
+            .arg(&model)
+            .args([
+                "--class",
+                "TimedClock",
+                "--output",
+                &prefix,
+                "--stop-time",
+                "1",
+                "--method",
+                "dassl",
+                "--tolerance",
+                "1e-10",
+                "--number-of-intervals",
+                "4",
+                "--result-format",
+                format,
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{format}: {result:?}");
+        let path = dir.join(format!("{prefix}_res.{format}"));
+        let metadata = path.with_extension("json");
+        let trace = match format {
+            "csv" => omola_core::mat::read_csv_trajectory_file(&path),
+            "mat" => omola_core::mat::read_trajectory_file(&path),
+            _ => unreachable!(),
+        }
+        .unwrap();
+        let evidence = checked_clock_result(&trace, format)
+            .unwrap_or_else(|why| panic!("{format} timed-event conformance: {why}"));
+        assert!(evidence.queried_equal_time_events > 0, "{format}: no exact repeated event timestamp with both sides; public Before/After behavior was not measured");
+        let metadata_bytes = fs::read(&metadata).unwrap();
+        let metadata_json: Value = serde_json::from_slice(&metadata_bytes).unwrap();
+        assert_eq!(metadata_json["class"], "TimedClock");
+        assert_eq!(
+            Path::new(metadata_json["output_result_file"].as_str().unwrap()),
+            path
+        );
+        let version = metadata_json["backend_version"].as_str().unwrap();
+        assert!(
+            version.starts_with("OpenModelica ")
+                && version
+                    .split_whitespace()
+                    .any(|word| word.trim_start_matches('v') == "1.27.1"),
+            "unverified backend version: {version}"
+        );
+        let settings = metadata_json["solver_settings"].as_str().unwrap();
+        let solver = settings
+            .split(',')
+            .filter_map(|field| field.split_once('='))
+            .find_map(|(key, value)| {
+                (key.trim() == "method").then(|| value.trim().trim_matches(['\'', '"']))
+            });
+        assert_eq!(solver, Some("dassl"), "{settings}");
+        println!("{format} {version}: {} stored rows, event sides {:?}, {} exact repeated events queried Before/After, max event time error {}, max state absolute error {}, terminal x={} (reference 3), ticks=4", evidence.rows, evidence.events, evidence.queried_equal_time_events, evidence.max_event_abs_error, evidence.max_state_abs_error, evidence.terminal);
+        assert_eq!(fs::read(&model).unwrap(), original);
+        prior.push((path.clone(), fs::read(path).unwrap()));
+        prior.push((metadata, metadata_bytes));
+    }
+    for (path, bytes) in prior {
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "later format changed {}",
+            path.display()
+        );
+    }
+}

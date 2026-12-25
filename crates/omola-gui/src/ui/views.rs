@@ -8,7 +8,8 @@ use crate::text_editor::{draw_readonly_text_editor, draw_text_editor, lines_for_
 use crate::theme;
 use egui::{Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Vec2};
 use egui_material_icons::icons::*;
-pub use omola_core::plot::{format_tick, minor_step, nice_range, nice_step, ticks};
+use omola_core::plot::{axis_fraction, axis_value, nondegenerate_range, range_step, visible_axis};
+pub use omola_core::plot::{format_tick, minor_step, ticks};
 
 /// Curve colours in plot order.
 pub const CURVE_COLORS: [Color32; 6] = [
@@ -864,9 +865,10 @@ impl OmolaApp {
                 egui::vec2(panel.width(), slot_height),
             );
             let style = self.diagrams[index].style.clone();
+            let bounds = data_bounds(curves.iter());
             let x_range = style
                 .x_view
-                .or_else(|| data_bounds(curves.iter()).map(|(x0, x1, _, _)| (x0, x1)));
+                .or_else(|| bounds.map(|(x0, x1, _, _)| (x0, x1)));
             let widths: Vec<f32> = curves
                 .iter()
                 .map(|curve| {
@@ -876,30 +878,69 @@ impl OmolaApp {
                         .x
                 })
                 .collect();
-            let rows = if style.legend == crate::plot::LegendPos::Hidden {
-                Vec::new()
-            } else {
-                legend_rows(&widths, (slot.width() - 80.0).max(1.0))
+            let mut left_margin = 53.0_f32;
+            let (rows, frame, y_axis, fit) = loop {
+                let rows = if style.legend == crate::plot::LegendPos::Hidden {
+                    Vec::new()
+                } else {
+                    legend_rows(&widths, (slot.width() - left_margin - 27.0).max(1.0))
+                };
+                let legend_extra = rows.len().saturating_sub(1) as f32 * 16.0;
+                let bottom_legend =
+                    style.legend == crate::plot::LegendPos::Bottom && !rows.is_empty();
+                let frame = egui::Rect::from_min_max(
+                    egui::pos2(
+                        slot.left() + left_margin,
+                        slot.top() + 31.0 + if bottom_legend { 0.0 } else { legend_extra },
+                    ),
+                    egui::pos2(
+                        slot.right() - 24.0,
+                        slot.bottom()
+                            - 29.0
+                            - if bottom_legend {
+                                16.0 + legend_extra
+                            } else {
+                                0.0
+                            },
+                    ),
+                );
+                if frame.width() < 40.0 || frame.height() < 40.0 {
+                    break (rows, frame, None, false);
+                }
+                let y_axis = visible_axis(
+                    self.diagrams[index].y_view,
+                    bounds.map(|(_, _, y0, y1)| (y0, y1)),
+                    frame.height() / 50.0,
+                );
+                let required = y_axis.map_or(53.0, |(y0, y1, step)| {
+                    let label_width = ticks(y0, y1, step)
+                        .iter()
+                        .map(|v| {
+                            painter
+                                .layout_no_wrap(
+                                    format_tick(*v, step),
+                                    FontId::proportional(11.5),
+                                    theme::TEXT,
+                                )
+                                .size()
+                                .x
+                        })
+                        .fold(0.0_f32, f32::max);
+                    required_y_margin(label_width)
+                });
+                if required <= left_margin {
+                    break (rows, frame, y_axis, true);
+                }
+                left_margin = required;
             };
-            let legend_extra = rows.len().saturating_sub(1) as f32 * 16.0;
-            let bottom_legend = style.legend == crate::plot::LegendPos::Bottom && !rows.is_empty();
-            let frame = egui::Rect::from_min_max(
-                egui::pos2(
-                    slot.left() + 53.0,
-                    slot.top() + 31.0 + if bottom_legend { 0.0 } else { legend_extra },
-                ),
-                egui::pos2(
-                    slot.right() - 24.0,
-                    slot.bottom()
-                        - 29.0
-                        - if bottom_legend {
-                            16.0 + legend_extra
-                        } else {
-                            0.0
-                        },
-                ),
-            );
-            if frame.width() < 40.0 || frame.height() < 40.0 {
+            if !fit {
+                painter.text(
+                    slot.center(),
+                    Align2::CENTER_CENTER,
+                    "Plot too small for axis labels",
+                    FontId::proportional(12.0),
+                    theme::TEXT,
+                );
                 continue;
             }
             // Legend above the frame.
@@ -947,16 +988,7 @@ impl OmolaApp {
                 );
                 continue;
             };
-            // y: the diagram's own zoom, else fitted to its curves.
-            let fitted = data_bounds(curves.iter()).map(|(_, _, y0, y1)| {
-                let (y0, y1, step) = nice_range(y0, y1, frame.height() / 50.0);
-                ((y0, y1), step)
-            });
-            let y_step = fitted.map(|(_, step)| step);
-            let y_range = self.diagrams[index]
-                .y_view
-                .or(fitted.map(|(range, _)| range));
-            let Some(y_range) = y_range else {
+            let Some((y0, y1, y_step)) = y_axis else {
                 painter.rect_stroke(
                     frame,
                     0.0,
@@ -968,9 +1000,17 @@ impl OmolaApp {
             let map = Mapping {
                 frame,
                 x: sane(x0, x1),
-                y: sane(y_range.0, y_range.1),
+                y: (y0, y1),
             };
-            draw_diagram(&painter, &map, curves, y_step, style.grid, style.line_width);
+            draw_diagram(
+                &painter,
+                slot,
+                &map,
+                curves,
+                y_step,
+                style.grid,
+                style.line_width,
+            );
 
             // Interaction: click selects, drag a rectangle zooms, double-click resets.
             let response = ui.interact(
@@ -1066,20 +1106,23 @@ struct Mapping {
 impl Mapping {
     fn to_screen(&self, x: f64, y: f64) -> egui::Pos2 {
         egui::pos2(
-            self.frame.left()
-                + ((x - self.x.0) / (self.x.1 - self.x.0)) as f32 * self.frame.width(),
-            self.frame.bottom()
-                - ((y - self.y.0) / (self.y.1 - self.y.0)) as f32 * self.frame.height(),
+            self.frame.left() + axis_fraction(x, self.x.0, self.x.1) as f32 * self.frame.width(),
+            self.frame.bottom() - axis_fraction(y, self.y.0, self.y.1) as f32 * self.frame.height(),
         )
     }
 
     fn to_data(&self, p: egui::Pos2) -> (f64, f64) {
         (
-            self.x.0
-                + ((p.x - self.frame.left()) / self.frame.width()) as f64 * (self.x.1 - self.x.0),
-            self.y.0
-                + ((self.frame.bottom() - p.y) / self.frame.height()) as f64
-                    * (self.y.1 - self.y.0),
+            axis_value(
+                ((p.x - self.frame.left()) / self.frame.width()) as f64,
+                self.x.0,
+                self.x.1,
+            ),
+            axis_value(
+                ((self.frame.bottom() - p.y) / self.frame.height()) as f64,
+                self.y.0,
+                self.y.1,
+            ),
         )
     }
 }
@@ -1093,28 +1136,143 @@ fn diagram_scale(diagram: &crate::diagram::Diagram, rect: egui::Rect, zoom: f32)
 }
 
 fn sane(a: f64, b: f64) -> (f64, f64) {
-    if b > a {
-        (a, b)
-    } else {
-        (a - 1.0, a + 1.0)
+    nondegenerate_range(a, b)
+}
+
+fn required_y_margin(label_width: f32) -> f32 {
+    (label_width + 12.0).max(53.0)
+}
+
+/// Centre an axis label within its actual slot and reject overlap with the
+/// previously drawn label. A label wider than the slot cannot be shown faithfully.
+fn horizontal_label_center(
+    position: f32,
+    width: f32,
+    left: f32,
+    right: f32,
+    previous_right: f32,
+) -> Option<(f32, f32)> {
+    if width > right - left {
+        return None;
     }
+    let half = width / 2.0;
+    let center = position.clamp(left + half, right - half);
+    (center - half >= previous_right + 2.0).then_some((center, center + half))
+}
+
+type UnitPoint = (f64, f64);
+
+/// Clip a segment to the unit viewport in f64 before creating screen-space
+/// strokes. The caller bounds normalized input magnitude to avoid losing the
+/// viewport intersection to floating-point cancellation in extreme zoom.
+fn clip_unit_segment(a: UnitPoint, b: UnitPoint) -> Option<(UnitPoint, UnitPoint)> {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let (mut enter, mut leave) = (0.0_f64, 1.0_f64);
+    for (p, q) in [(-dx, a.0), (dx, 1.0 - a.0), (-dy, a.1), (dy, 1.0 - a.1)] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else if p < 0.0 {
+            enter = enter.max(q / p);
+        } else {
+            leave = leave.min(q / p);
+        }
+        if enter > leave {
+            return None;
+        }
+    }
+    let point = |t: f64| {
+        let (x, y) = if t == 0.0 {
+            a
+        } else if t == 1.0 {
+            b
+        } else {
+            (a.0 + t * dx, a.1 + t * dy)
+        };
+        (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0))
+    };
+    Some((point(enter), point(leave)))
+}
+
+/// Convert only visible segments to bounded screen coordinates. A vastly
+/// off-axis normalized point can lose the actual intersection to rounding;
+/// refuse that curve explicitly instead of approximating it by clamping the
+/// original data or passing huge segments to dash generation.
+fn visible_curve_runs(
+    map: &Mapping,
+    points: impl IntoIterator<Item = (f64, f64)>,
+) -> Option<Vec<Vec<egui::Pos2>>> {
+    const MAX_NORMALIZED_MAGNITUDE: f64 = 1e6;
+    let unit: Vec<_> = points
+        .into_iter()
+        .map(|(x, y)| {
+            (
+                axis_fraction(x, map.x.0, map.x.1),
+                axis_fraction(y, map.y.0, map.y.1),
+            )
+        })
+        .collect();
+    if unit.iter().any(|(x, y)| {
+        !x.is_finite()
+            || !y.is_finite()
+            || x.abs() > MAX_NORMALIZED_MAGNITUDE
+            || y.abs() > MAX_NORMALIZED_MAGNITUDE
+    }) {
+        return None;
+    }
+    let screen = |(x, y): UnitPoint| {
+        egui::pos2(
+            map.frame.left() + x as f32 * map.frame.width(),
+            map.frame.bottom() - y as f32 * map.frame.height(),
+        )
+    };
+    if unit.len() == 1 {
+        let p = unit[0];
+        return Some(
+            if (0.0..=1.0).contains(&p.0) && (0.0..=1.0).contains(&p.1) {
+                vec![vec![screen(p)]]
+            } else {
+                Vec::new()
+            },
+        );
+    }
+    let mut runs = Vec::new();
+    let mut current = Vec::new();
+    for pair in unit.windows(2) {
+        if let Some((a, b)) = clip_unit_segment(pair[0], pair[1]) {
+            let (a, b) = (screen(a), screen(b));
+            if current.last() != Some(&a) {
+                if !current.is_empty() {
+                    runs.push(std::mem::take(&mut current));
+                }
+                current.push(a);
+            }
+            current.push(b);
+        } else if !current.is_empty() {
+            runs.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        runs.push(current);
+    }
+    Some(runs)
 }
 
 /// Grid, tick labels and curves of one diagram.
 fn draw_diagram(
     painter: &egui::Painter,
+    slot: egui::Rect,
     map: &Mapping,
     curves: &[Curve<'_>],
-    y_step: Option<f64>,
+    y_major: f64,
     grid_visible: bool,
     line_width: f32,
 ) {
     let frame = map.frame;
     let (x0, x1) = map.x;
     let (y0, y1) = map.y;
-    let x_major = nice_step((x1 - x0) / (frame.width() / 130.0).max(1.0) as f64);
-    let y_major =
-        y_step.unwrap_or_else(|| nice_step((y1 - y0) / (frame.height() / 50.0).max(1.0) as f64));
+    let x_major = range_step(x0, x1, (frame.width() / 130.0).max(1.0) as f64);
     let grid = Stroke::new(1.0, Color32::from_rgb(0xEA, 0xEA, 0xEA));
     let axis = Color32::from_rgb(0x3A, 0x3A, 0x3A);
     if grid_visible {
@@ -1140,37 +1298,86 @@ fn draw_diagram(
         }
     }
     let label_font = FontId::proportional(11.5);
-    for x in ticks(x0, x1, x_major) {
+    let x_labels: Vec<_> = ticks(x0, x1, x_major)
+        .iter()
+        .map(|x| {
+            (
+                *x,
+                painter.layout_no_wrap(format_tick(*x, x_major), label_font.clone(), theme::TEXT),
+            )
+        })
+        .collect();
+    if x_labels
+        .iter()
+        .any(|(_, label)| label.size().x > slot.width() - 4.0)
+    {
+        painter.text(
+            frame.center(),
+            Align2::CENTER_CENTER,
+            "Plot too small for axis labels",
+            FontId::proportional(12.0),
+            theme::TEXT,
+        );
+        return;
+    }
+    let mut previous_right = f32::NEG_INFINITY;
+    let mut drawn_x_labels = 0;
+    let x_count = x_labels.len();
+    for (x, label) in x_labels {
         let p = map.to_screen(x, y0);
         painter.vline(
             p.x.round() + 0.5,
             frame.bottom()..=(frame.bottom() + 4.0),
             Stroke::new(1.0, axis),
         );
-        painter.text(
-            egui::pos2(p.x, frame.bottom() + 12.0),
-            Align2::CENTER_CENTER,
-            format_tick(x, x_major),
-            label_font.clone(),
-            theme::TEXT,
-        );
+        if let Some((center, right)) = horizontal_label_center(
+            p.x,
+            label.size().x,
+            slot.left() + 2.0,
+            slot.right() - 2.0,
+            previous_right,
+        ) {
+            let pos = egui::pos2(
+                center - label.size().x / 2.0,
+                frame.bottom() + 12.0 - label.size().y / 2.0,
+            );
+            painter.galley(pos, label, theme::TEXT);
+            previous_right = right;
+            drawn_x_labels += 1;
+        }
     }
-    for y in ticks(y0, y1, y_major) {
-        let p = map.to_screen(x0, y);
+    let mut previous_top = f32::INFINITY;
+    let y_ticks = ticks(y0, y1, y_major);
+    let mut drawn_y_labels = 0;
+    for y in &y_ticks {
+        let p = map.to_screen(x0, *y);
         painter.hline(
             (frame.left() - 6.0)..=frame.left(),
             p.y.round() + 0.5,
             Stroke::new(1.0, axis),
         );
+        let label =
+            painter.layout_no_wrap(format_tick(*y, y_major), label_font.clone(), theme::TEXT);
+        let half = label.size().y / 2.0;
+        if p.y + half <= previous_top - 2.0 {
+            let pos = egui::pos2(frame.left() - 8.0 - label.size().x, p.y - half);
+            painter.galley(pos, label, theme::TEXT);
+            previous_top = p.y - half;
+            drawn_y_labels += 1;
+        }
+    }
+    if (x_count >= 2 && drawn_x_labels < 2) || (y_ticks.len() >= 2 && drawn_y_labels < 2) {
         painter.text(
-            egui::pos2(frame.left() - 8.0, p.y),
-            Align2::RIGHT_CENTER,
-            format_tick(y, y_major),
-            label_font.clone(),
+            frame.center(),
+            Align2::CENTER_CENTER,
+            "Plot too small for axis labels",
+            FontId::proportional(12.0),
             theme::TEXT,
         );
+        return;
     }
     let clip = painter.with_clip_rect(frame);
+    let mut undrawable = false;
     for curve in curves {
         let indices = crate::decimate::min_max_indices(
             curve.time,
@@ -1179,15 +1386,31 @@ fn draw_diagram(
             map.x.1,
             frame.width().ceil() as usize,
         );
-        let points: Vec<egui::Pos2> = indices
-            .into_iter()
-            .map(|i| map.to_screen(curve.time[i], curve.values[i]))
-            .collect();
-        clip.add(curve_shape(
-            points,
-            curve.pattern,
-            Stroke::new(line_width, curve.color),
-        ));
+        let Some(runs) = visible_curve_runs(
+            map,
+            indices
+                .into_iter()
+                .map(|i| (curve.time[i], curve.values[i])),
+        ) else {
+            undrawable = true;
+            continue;
+        };
+        for points in runs {
+            clip.add(curve_shape(
+                points,
+                curve.pattern,
+                Stroke::new(line_width, curve.color),
+            ));
+        }
+    }
+    if undrawable {
+        painter.text(
+            frame.center(),
+            Align2::CENTER_CENTER,
+            "Curve outside representable zoom; reset zoom",
+            FontId::proportional(12.0),
+            theme::TEXT,
+        );
     }
     painter.rect_stroke(frame, 0.0, Stroke::new(1.0, axis), egui::StrokeKind::Inside);
 }
@@ -1298,7 +1521,10 @@ fn canvas_sheet(ui: &mut egui::Ui) -> (egui::Rect, egui::Rect) {
 
 #[cfg(test)]
 mod tests {
-    use super::{curve_pattern, format_tick, legend_rows, tab_label};
+    use super::{
+        curve_pattern, format_tick, horizontal_label_center, legend_rows, required_y_margin,
+        tab_label, visible_curve_runs, Mapping,
+    };
 
     #[test]
     fn secondary_click_selects_only_the_clicked_diagram_target() {
@@ -1464,6 +1690,169 @@ mod tests {
     }
 
     #[test]
+    fn plot_window_manual_y_bounds_paint_visible_major_labels_and_grid() {
+        use crate::app::OmolaApp;
+        use crate::backend::{SimulationOutcome, Worker};
+        use omola_core::mat::{ResultVariable, TrajectoryResult};
+
+        fn text_in_shape(shape: &egui::Shape, needle: &str, clip: egui::Rect) -> bool {
+            match shape {
+                egui::Shape::Text(t) => {
+                    t.galley.text() == needle
+                        && clip.contains_rect(egui::Rect::from_min_size(t.pos, t.galley.size()))
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().any(|s| text_in_shape(s, needle, clip)),
+                _ => false,
+            }
+        }
+        fn horizontal_grid(shape: &egui::Shape) -> bool {
+            match shape {
+                egui::Shape::LineSegment { points, stroke } => {
+                    points[0].y == points[1].y
+                        && points[0].x != points[1].x
+                        && stroke.color == egui::Color32::from_rgb(0xEA, 0xEA, 0xEA)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().any(horizontal_grid),
+                _ => false,
+            }
+        }
+
+        let (worker, _events, _jobs) = Worker::replay_events();
+        let mut app = OmolaApp::with_worker(worker);
+        app.add_run(SimulationOutcome {
+            class: "ZoomFixture".into(),
+            result_file: "unused.mat".into(),
+            result: TrajectoryResult {
+                variables: vec![
+                    ResultVariable {
+                        name: "time".into(),
+                        description: String::new(),
+                        is_parameter: false,
+                    },
+                    ResultVariable {
+                        name: "x".into(),
+                        description: String::new(),
+                        is_parameter: false,
+                    },
+                ],
+                time: vec![0.0, 1.0, 2.0, 3.0],
+                values: vec![vec![0.0, 1.0, 2.0, 3.0], vec![0.0, 41.01, 41.09, 100.0]],
+            },
+            elapsed_seconds: 0.0,
+        });
+        assert_eq!(app.diagrams[0].signals.len(), 1);
+        app.diagrams[0].style.legend = crate::plot::LegendPos::Hidden;
+        let ctx = egui::Context::default();
+        let draw = |app: &mut OmolaApp| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(640.0, 400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.plot_window(ui),
+            );
+            output.textures_delta.clear();
+            output.shapes
+        };
+        for (view, labels) in [
+            ((41.01, 41.09), ["41.02", "41.08"]),
+            ((-1_000_000.0, 1_000_000.0), ["-400000", "400000"]),
+        ] {
+            app.diagrams[0].y_view = Some(view);
+            let shapes = draw(&mut app);
+            for label in labels {
+                assert!(
+                    shapes
+                        .iter()
+                        .any(|s| text_in_shape(&s.shape, label, s.clip_rect)),
+                    "missing Y label {label} for {view:?}"
+                );
+            }
+            assert!(
+                shapes.iter().any(|s| horizontal_grid(&s.shape)),
+                "missing Y grid for {view:?}"
+            );
+        }
+        app.diagrams[0].rescale();
+        let shapes = draw(&mut app);
+        assert!(app.diagrams[0].y_view.is_none());
+        assert!(shapes
+            .iter()
+            .any(|s| text_in_shape(&s.shape, "20", s.clip_rect)));
+        assert!(shapes
+            .iter()
+            .any(|s| text_in_shape(&s.shape, "100", s.clip_rect)));
+    }
+
+    #[test]
+    fn mapping_round_trips_finite_extreme_axes() {
+        let frame = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 100.0));
+        let map = Mapping {
+            frame,
+            x: (-f64::MAX, f64::MAX),
+            y: (-1e308, 1e308),
+        };
+        assert_eq!(map.to_screen(-f64::MAX, -1e308), frame.left_bottom());
+        assert_eq!(map.to_screen(f64::MAX, 1e308), frame.right_top());
+        assert_eq!(map.to_screen(0.0, 0.0), frame.center());
+        assert_eq!(map.to_data(frame.center()), (0.0, 0.0));
+        assert_eq!(map.to_data(frame.right_top()), (f64::MAX, 1e308));
+    }
+
+    #[test]
+    fn viewport_clipping_bounds_dashed_geometry_and_refuses_unrepresentable_zoom() {
+        let frame = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(100.0, 100.0));
+        let map = Mapping {
+            frame,
+            x: (0.0, 1.0),
+            y: (0.0, 1.0),
+        };
+        let runs = visible_curve_runs(&map, [(-1.0, -1.0), (2.0, 2.0)]).unwrap();
+        assert_eq!(runs, vec![vec![frame.left_bottom(), frame.right_top()]]);
+        let runs = visible_curve_runs(&map, [(0.0, 0.5), (0.5, 2.0), (1.0, 0.5)]).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().flatten().all(|p| frame.contains(*p)));
+        assert!(visible_curve_runs(&map, [(0.0, 0.0), (1.0, 1e20)]).is_none());
+        let huge = Mapping {
+            frame,
+            x: (-f64::MAX, f64::MAX),
+            y: (-f64::MAX, f64::MAX),
+        };
+        let runs =
+            visible_curve_runs(&huge, [(-f64::MAX, -f64::MAX), (f64::MAX, f64::MAX)]).unwrap();
+        assert_eq!(runs, vec![vec![frame.left_bottom(), frame.right_top()]]);
+    }
+
+    #[test]
+    fn measured_long_axis_labels_fit_or_are_refused_without_overlap() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = egui::FontId::proportional(11.5);
+            let label = format_tick(1.0000000000000002e20, 4096.0);
+            let width = ui
+                .painter()
+                .layout_no_wrap(label, font, egui::Color32::BLACK)
+                .size()
+                .x;
+            assert!(width > 45.0, "{width}");
+            assert!(required_y_margin(width) >= width + 12.0);
+            let (first, end) =
+                horizontal_label_center(0.0, width, 0.0, 400.0, f32::NEG_INFINITY).unwrap();
+            assert!(first - width / 2.0 >= 0.0);
+            assert!(horizontal_label_center(first + 1.0, width, 0.0, 400.0, end).is_none());
+            let (last, end2) = horizontal_label_center(400.0, width, 0.0, 400.0, end).unwrap();
+            assert!(last + width / 2.0 <= 400.0 && end2 <= 400.0);
+            assert!(
+                horizontal_label_center(0.0, width, 0.0, width - 1.0, f32::NEG_INFINITY).is_none()
+            );
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
     fn tick_labels_follow_the_step() {
         assert_eq!(format_tick(0.12, 0.04), "0.12");
         assert_eq!(format_tick(-0.04, 0.04), "-0.04");
@@ -1477,7 +1866,8 @@ mod tests {
 
     #[test]
     fn nice_ranges_match_reference_axes() {
-        use super::{minor_step, nice_range, nice_step};
+        use super::minor_step;
+        use omola_core::plot::{nice_range, nice_step};
         // Pendulum: phi in [-0.1, 0.1] over 330 px -> [-0.12, 0.12] with 0.04 labels.
         let (a, b, step) = nice_range(-0.1, 0.1, 330.0 / 50.0);
         assert!(
