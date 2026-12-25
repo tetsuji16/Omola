@@ -20,7 +20,11 @@ stop_time = 3.0
 parameters = { restitution = 0.65, initialHeight = 2.0 }
 ```
 
-`[[dependencies]]` entries use a Modelica package name and an exact version, for example `{ name = "Modelica", version = "4.1.0" }`. OMC resolves versioned package directories/files such as `Modelica 4.1.0/package.mo` under each package root. Omola does not download or redistribute dependencies. It prepends manifest package roots to the OMC Modelica path, keeps the installation/user paths, and asks OMC to load each pinned version before the entry model. A missing pin makes validation fail even if the model could otherwise auto-load a different version. Vendor packages retain their own access and licensing requirements.
+`[[dependencies]]` entries use a Modelica package name and an exact version, for example `{ name = "Modelica", version = "4.1.0" }`. OMC resolves versioned package directories/files such as `Modelica 4.1.0/package.mo` under each package root. Omola does not download or redistribute dependencies. It prepends manifest package roots to the OMC Modelica path, keeps the installation/user paths, and asks OMC to load each pinned version before the entry model. After user-source loading, Omola also checks the selected version with
+`getVersion` against each pin before checking, simulating, translating or
+linearizing the model. A missing or mismatched pin fails rather than accepting a
+different version. This does not imply that OMC changes versions on user-source
+load in a particular real installation. Vendor packages retain their own access and licensing requirements.
 
 From the repository root, with Rust and OpenModelica installed:
 
@@ -85,6 +89,26 @@ preserve the UTF-8/CRLF model, package, `package.order` and manifest bytes. The
 test also rejects invalid entry names on inspect, validate, simulate and open
 before backend discovery. This checks the manifest boundary and relocation,
 not actual loaded library versions or a migrated native Dymola project.
+
+### Post-source dependency pin regression
+
+The Unix CLI regression `cargo test -p omola --test project_pin_validation`
+injects a controlled post-source version mismatch into the backend process
+protocol. It verifies that project validation, GUI preflight, MOS check,
+simulation, translation and linearization reject a mismatch even if the
+backend reports success and emits only the reserved failure marker alongside a
+plausible check or artifact. The regression also emits the reserved marker on
+either output pipe with an unterminated line on the other, and tests quoted
+CRLF markers; independent stdout/stderr line boundaries must not be lost.
+Matching pins and ordinary marker-like diagnostic text retain their normal
+success paths.
+A failed preflight does not launch the GUI; no rejected simulation result,
+run sidecar or linearized model is published. A failed translation is not
+reported as a successful artifact pair; its isolated build directory may
+retain diagnostics. Previously produced artifacts remain unchanged.
+This is fault injection, not a measurement that a particular OMC release
+actually switches the selected version. The existing pinned-package
+OpenModelica CI continues to check real backend behavior.
 
 ## Editor and GUI roadmap
 

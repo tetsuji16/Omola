@@ -289,10 +289,14 @@ impl Omc {
         script.push_str("clearMessages();\n");
         script.push_str(&load_libraries_script(libraries)?);
         script.push_str(&format!(
-            "loaded := loadFile(\"{}\");\nif not loaded then print(getErrorString()); end if;\nif loaded then result := checkModel({}); print(result); print(getErrorString()); end if;\n",
-            modelica_string(&source.to_string_lossy()), class
+            "loaded := loadFile(\"{}\");\nif not loaded then print(getErrorString()); end if;\n",
+            modelica_string(&source.to_string_lossy())
         ));
-        let result = self.run_script(&script)?;
+        script.push_str(&verify_loaded_library_versions_script(libraries));
+        script.push_str(&format!(
+            "if loaded then result := checkModel({class}); print(result); print(getErrorString()); end if;\n"
+        ));
+        let result = reject_failed_library_pin(self.run_script(&script)?, libraries)?;
         if contains_false(&result.output) {
             return Err(BackendError::CompilerDiagnostic {
                 version: result.omc_version,
@@ -475,16 +479,10 @@ impl Omc {
             format!("-override={}", overrides.join(","))
         };
         script.push_str(&user_sources_script(&sources));
-        // Verify the actual loaded version after the user source and its uses
-        // dependencies were processed, not just the requested selection.
-        for (name, version) in libraries {
-            script.push_str(&format!(
-                "if getVersion({name}) <> \"{version}\" then print(\"Error: exact library {name} {version} loaded version \" + getVersion({name}) + \"\\n\"); end if;\n",
-                version = modelica_string(version),
-            ));
-        }
+        script.push_str(&verify_loaded_library_versions_script(libraries));
         script.push_str(&simulate_call(class, &output_prefix, &config, &simflags)?);
-        let (mut result, workspace, _cleanup) = self.run_script_in_temp(&script)?;
+        let (result, workspace, _cleanup) = self.run_script_in_temp(&script)?;
+        let mut result = reject_failed_library_pin(result, libraries)?;
         // A simulation can complete after OMC ignores an override. Verify the
         // generated inventory before publishing the result.
         if !parameters.is_empty() || !initial.is_empty() {
@@ -697,7 +695,7 @@ impl Omc {
         class: &str,
         directory: &Path,
     ) -> Result<Translation, BackendError> {
-        self.run_translation_build(directory, class, |build| {
+        self.run_translation_build_with_pins(directory, class, libraries, |build| {
             translate_sources_script(sources, libraries, class, build)
         })
     }
@@ -710,9 +708,20 @@ impl Omc {
         class: &str,
         script: impl FnOnce(&Path) -> Result<String, BackendError>,
     ) -> Result<Translation, BackendError> {
+        self.run_translation_build_with_pins(directory, class, &[], script)
+    }
+
+    fn run_translation_build_with_pins(
+        &self,
+        directory: &Path,
+        class: &str,
+        libraries: &[(String, String)],
+        script: impl FnOnce(&Path) -> Result<String, BackendError>,
+    ) -> Result<Translation, BackendError> {
         validate_class(class)?;
         let build = new_translation_directory(directory)?;
-        let result = self.run_query_script(&script(&build)?)?;
+        let result =
+            reject_failed_library_pin(self.run_query_script(&script(&build)?)?, libraries)?;
         parse_translation_for_class(result, &build, class)
     }
 
@@ -748,10 +757,13 @@ impl Omc {
         );
         script.push_str(&load_libraries_script(libraries)?);
         script.push_str(&user_sources_script(&sources));
+        script.push_str(&verify_loaded_library_versions_script(libraries));
         script.push_str(&format!(
             "omolaLinear := linearize({class}, stopTime={time:?});\nprint(\"OMOLA_LINEARIZE_RESULT:\" + omolaLinear.resultFile + \"\\n\");\nprint(\"OMOLA_LINEARIZE_MESSAGES:\" + omolaLinear.messages + \"\\n\");\nprint(getErrorString());\n"
         ));
-        let result = self.run_query_script(&script)?;
+        // Even if a backend returns success despite the pin guard, never
+        // parse or publish a linearization from the rejected environment.
+        let result = reject_failed_library_pin(self.run_query_script(&script)?, libraries)?;
         let mut generated = Vec::new();
         for candidate in linear::candidate_files(&stage_path, class) {
             match fs::symlink_metadata(&candidate) {
@@ -841,12 +853,13 @@ impl Omc {
         let mut script = String::from("clearMessages();\n");
         script.push_str(&load_libraries_script(libraries)?);
         script.push_str(&user_sources_script(&sources));
+        script.push_str(&verify_loaded_library_versions_script(libraries));
         // The source loader echoes `false` for its bookkeeping assignments, so success is
         // read from an explicit marker: checkModel returns an empty string on failure.
         script.push_str(&format!(
             "omolaCheck := checkModel({class});\nprint(omolaCheck + \"\\n\");\nif omolaCheck == \"\" then print(\"OMOLA_CHECK_FAILED\\n\" + getErrorString()); else print(\"OMOLA_CHECK_OK\\n\"); end if;\n"
         ));
-        let result = self.run_script(&script)?;
+        let result = reject_failed_library_pin(self.run_script(&script)?, libraries)?;
         if !result
             .output
             .lines()
@@ -1584,12 +1597,7 @@ pub fn translate_sources_script(
         .map(|source| ordinary_translation_path(source))
         .collect::<Vec<_>>();
     script.push_str(&user_sources_script(&sources));
-    for (name, version) in libraries {
-        script.push_str(&format!(
-            "if getVersion({name}) <> \"{version}\" then print(\"Error: translation library {name} did not load requested version {version}\\n\"); end if;\n",
-            version = modelica_string(version),
-        ));
-    }
+    script.push_str(&verify_loaded_library_versions_script(libraries));
     script.push_str(&translation_build_statement(class)?);
     Ok(script)
 }
@@ -1708,6 +1716,36 @@ pub fn reject_duplicate_overrides(
     Ok(())
 }
 
+const EXACT_LIBRARY_PIN_FAILED: &str = "OMOLA_EXACT_LIBRARY_PIN_FAILED";
+
+fn exact_library_pin_failed(output: &str, libraries: &[(String, String)]) -> bool {
+    !libraries.is_empty()
+        && output.lines().any(|line| {
+            let line = line.trim().trim_matches('"');
+            line == EXACT_LIBRARY_PIN_FAILED
+                || libraries.iter().any(|(name, version)| {
+                    line.starts_with(&format!("Error: exact library {name} {version} "))
+                })
+        })
+}
+
+/// Only operations with explicit pins interpret the reserved guard response.
+/// A backend may return success despite emitting the marker; never trust an
+/// apparently successful result, artifact pair or check marker in that case.
+fn reject_failed_library_pin(
+    result: CommandResult,
+    libraries: &[(String, String)],
+) -> Result<CommandResult, BackendError> {
+    if exact_library_pin_failed(&result.output, libraries) {
+        Err(BackendError::CompilerDiagnostic {
+            version: result.omc_version,
+            output: format!("exact library pin validation failed\n{}", result.output),
+        })
+    } else {
+        Ok(result)
+    }
+}
+
 fn load_libraries_script(libraries: &[(String, String)]) -> Result<String, BackendError> {
     let mut script = String::new();
     for (name, version) in libraries {
@@ -1722,7 +1760,7 @@ fn load_libraries_script(libraries: &[(String, String)]) -> Result<String, Backe
             )));
         }
         script.push_str(&format!(
-            "packageLoaded := loadModel({}, {{\"{}\"}}, requireExactVersion=true);\nif not packageLoaded then print(getErrorString()); print(\"Error: exact library {} {} could not be loaded\\n\"); end if;\n",
+            "packageLoaded := loadModel({}, {{\"{}\"}}, requireExactVersion=true);\nif not packageLoaded then print(getErrorString()); print(\"Error: exact library {} {} could not be loaded\\n{EXACT_LIBRARY_PIN_FAILED}\\n\"); exit(1); end if;\n",
             name,
             modelica_string(version),
             name,
@@ -1730,6 +1768,20 @@ fn load_libraries_script(libraries: &[(String, String)]) -> Result<String, Backe
         ));
     }
     Ok(script)
+}
+
+/// Recheck the actual selected version after all user sources (including their
+/// uses annotations) have been loaded. `load_libraries_script` has already
+/// validated the package names and version literals for these same pins.
+fn verify_loaded_library_versions_script(libraries: &[(String, String)]) -> String {
+    let mut script = String::new();
+    for (name, version) in libraries {
+        script.push_str(&format!(
+            "if getVersion({name}) <> \"{version}\" then print(\"Error: exact library {name} {version} loaded version \" + getVersion({name}) + \"\\n{EXACT_LIBRARY_PIN_FAILED}\\n\"); exit(1); end if;\n",
+            version = modelica_string(version),
+        ));
+    }
+    script
 }
 
 /// Validate exact dependency versions without needing to start OpenModelica.
@@ -2236,11 +2288,25 @@ fn failed(version: &str, out: Output) -> BackendError {
     }
 }
 fn output_text(out: &Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    )
+    join_process_output(&out.stdout, &out.stderr)
+}
+
+fn join_process_output(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(stdout).into_owned();
+    // Each pipe is an independent stream. If stdout's last line was not
+    // terminated, do not fuse it with the first stderr line (which can be
+    // an exact compiler protocol marker). Preserve existing separators
+    // and single-stream output; insert only the missing line boundary.
+    if !stdout.is_empty()
+        && !stdout.ends_with(b"\n")
+        && !stderr.is_empty()
+        && !stderr.starts_with(b"\n")
+        && !stderr.starts_with(b"\r\n")
+    {
+        text.push('\n');
+    }
+    text.push_str(&String::from_utf8_lossy(stderr));
+    text
 }
 fn modelica_string(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
@@ -2364,6 +2430,61 @@ mod tests {
             validate_library_pins(&[("FixtureLib".into(), "1.0\") ; print(1)".into())]).is_err()
         );
         assert!(validate_library_pins(&[("Bad;Name".into(), "1.0".into())]).is_err());
+    }
+
+    #[test]
+    fn independent_process_streams_preserve_marker_line_boundaries() {
+        let marker = EXACT_LIBRARY_PIN_FAILED.as_bytes();
+        let joined = join_process_output(b"stdout without LF", marker);
+        assert_eq!(
+            joined,
+            format!("stdout without LF\n{EXACT_LIBRARY_PIN_FAILED}")
+        );
+        assert!(exact_library_pin_failed(
+            &joined,
+            &[("FixtureLib".into(), "1.0".into())]
+        ));
+        let joined = join_process_output(marker, b"ordinary stderr");
+        assert_eq!(
+            joined,
+            format!("{EXACT_LIBRARY_PIN_FAILED}\nordinary stderr")
+        );
+        for (stdout, stderr, expected) in [
+            (b"a\n".as_slice(), b"b".as_slice(), "a\nb"),
+            (b"a\r\n", b"b", "a\r\nb"),
+            (b"a", b"\nb", "a\nb"),
+            (b"a", b"\r\nb", "a\r\nb"),
+            (b"a", b"", "a"),
+            (b"", b"b", "b"),
+            (b"", b"", ""),
+        ] {
+            assert_eq!(join_process_output(stdout, stderr), expected);
+        }
+    }
+
+    #[test]
+    fn reserved_pin_result_marker_is_scoped_to_pinned_operations() {
+        let pins = [("FixtureLib".into(), "1.0".into())];
+        let result = |output: &str| CommandResult {
+            omc_version: "test".into(),
+            output: output.into(),
+            result_file: None,
+        };
+        let marker = "OMOLA_EXACT_LIBRARY_PIN_FAILED";
+        assert!(reject_failed_library_pin(result(marker), &pins).is_err());
+        assert_eq!(
+            reject_failed_library_pin(result(marker), &[])
+                .unwrap()
+                .output,
+            marker
+        );
+        let ordinary = "a description containing OMOLA_EXACT_LIBRARY_PIN_FAILED as text";
+        assert!(reject_failed_library_pin(result(ordinary), &pins).is_ok());
+        assert!(reject_failed_library_pin(
+            result("Error: exact library FixtureLib 1.0 loaded version 2.0"),
+            &pins,
+        )
+        .is_err());
     }
 
     #[test]

@@ -190,11 +190,6 @@ fn open_project(
     if let Some(message) = &version_status.warning {
         eprintln!("omola: warning: {message}");
     }
-    if !project.libraries.is_empty() {
-        eprintln!(
-            "omola: notice: manifest library pins passed a preflight in a separate OMC process; OMEdit loads libraries independently, so the versions actually selected by its GUI session are unverified. Check OMEdit's messages and library browser."
-        );
-    }
 
     // Resolve exact manifest pins and project roots before opening the GUI so a
     // missing or wrong library version is diagnosed before opening the GUI.
@@ -204,6 +199,11 @@ fn open_project(
         &project.libraries,
         &project.package_roots,
     )?;
+    if !project.libraries.is_empty() {
+        eprintln!(
+            "omola: notice: manifest library pins passed a preflight in a separate OMC process; OMEdit loads libraries independently, so the versions actually selected by its GUI session are unverified. Check OMEdit's messages and library browser."
+        );
+    }
     let modelica_path = omedit::project_library_path(&omc, &project.package_roots)?;
     let exit_code = omedit::launch(
         &omedit_path,
