@@ -46,6 +46,15 @@ fn main(){
     _=>fs::write(&expected,actual).unwrap(),
  }
  let absolute=env::current_dir().unwrap().join(&expected);
+ if mode=="display-alias" {
+    let alias=format!("{}/./{expected}",env::current_dir().unwrap().to_string_lossy().replace('\\',"/"));
+    let before=format!("Note 日本語: current backend result {alias}; filename {expected}\r\nrecord SimulationResult\r\n    resultFile = ");
+    let after=format!(",\r\n    simulationOptions = \"stopTime = 1.0, result note {expected}\",\r\n    messages = \"LOG_SUCCESS: generated {alias}; filename {expected}\r\nsecond line with quote \\\"{expected}\\\"\",\r\n    timeTotal = 0.5\r\nend SimulationResult;\r\nNote: diagnostic path {alias}\r\n");
+    fs::write(env::var_os("DISPLAY_BEFORE").unwrap(),&before).unwrap();
+    fs::write(env::var_os("DISPLAY_AFTER").unwrap(),&after).unwrap();
+    print!("{before}\"{alias}\"{after}");
+    return;
+ }
  // Native 1.27.1 prints the complete record (no explicit marker). Keep
  // any diagnostic-like text from earlier output distinct from that record.
  if mode=="earlier-log" {println!("Earlier diagnostic: resultFile = \"{}\"",older.display());}
@@ -115,6 +124,8 @@ fn main(){
             .env("RESULT_MODE", mode)
             .env("OLDER_RESULT", self.dir.join("older.csv"))
             .env("FIXTURE_MAT", self.dir.join("fixture.mat"))
+            .env("DISPLAY_BEFORE", self.dir.join("display-before.txt"))
+            .env("DISPLAY_AFTER", self.dir.join("display-after.txt"))
             .args(args)
             .output()
             .unwrap()
@@ -324,4 +335,53 @@ fn pinned_omc_native_record_without_extra_marker_is_successful() {
             .last(),
         Some("1,0")
     );
+}
+
+#[test]
+fn printed_result_file_rewrites_only_owned_field_and_preserves_raw_diagnostics() {
+    let f = Fixture::new();
+    let output_dir = if cfg!(windows) {
+        "display space"
+    } else {
+        "display quote\" slash\\ tab\t"
+    };
+    // Deliberately pass a forward slash to exercise mixed path separators on Windows.
+    let output = format!("{output_dir}/Probe");
+    let actual = f.simulate("display-alias", &output);
+    assert!(actual.status.success(), "{actual:?}");
+    // The published file has a native separator before its basename. Construct
+    // the expected destination from independent path components, not the CLI spelling.
+    let result = f.dir.join(output_dir).join("Probe_res.csv");
+    let metadata = result.with_extension("json");
+    assert_eq!(fs::read(&result).unwrap(), b"time,x\n0,0\n1,0\n");
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(&metadata).unwrap()).unwrap();
+    assert_eq!(
+        PathBuf::from(json["output_result_file"].as_str().unwrap()),
+        result
+    );
+    let before = fs::read_to_string(f.dir.join("display-before.txt")).unwrap();
+    let after = fs::read_to_string(f.dir.join("display-after.txt")).unwrap();
+    let destination = result
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\t', "\\t");
+    // Fake compiler independently records the original prefix/suffix bytes,
+    // including repeated private-path/filename mentions, Unicode and CRLF.
+    // Only the resultFile scalar between them may change.
+    let expected = format!(
+        "Fake OMC 1.27.1\nResult: {}\nRun metadata: {}\n{before}\"{destination}\"{after}",
+        result.display(),
+        metadata.display()
+    );
+    assert_eq!(String::from_utf8(actual.stdout).unwrap(), expected);
+    let settings = after
+        .split_once("simulationOptions = \"")
+        .unwrap()
+        .1
+        .split_once('"')
+        .unwrap()
+        .0;
+    assert_eq!(json["solver_settings"], settings);
+    f.assert_decoy_unchanged();
 }
