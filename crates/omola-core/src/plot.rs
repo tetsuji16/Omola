@@ -118,6 +118,23 @@ pub fn nice_range(lo: f64, hi: f64, intervals: f32) -> (f64, f64, f64) {
     (a, b, step)
 }
 
+/// Choose the visible axis bounds and their matching major grid step.
+/// Manual/zoomed bounds are never padded to the full data range; only an
+/// automatic fit expands data bounds to a nice range. Normalize the manual
+/// bounds once so layout and drawing can share the exact same axis.
+pub fn visible_axis(
+    manual: Option<(f64, f64)>,
+    data: Option<(f64, f64)>,
+    intervals: f32,
+) -> Option<(f64, f64, f64)> {
+    if let Some((a, b)) = manual {
+        let (lo, hi) = nondegenerate_range(a, b);
+        Some((lo, hi, range_step(lo, hi, intervals as f64)))
+    } else {
+        data.map(|(lo, hi)| nice_range(lo, hi, intervals))
+    }
+}
+
 /// Finite, strictly increasing ticks within the range.
 pub fn ticks(lo: f64, hi: f64, step: f64) -> Vec<f64> {
     if !lo.is_finite() || !hi.is_finite() || hi < lo || !step.is_finite() || step <= 0.0 {
@@ -694,5 +711,30 @@ mod tests {
         assert_eq!(curve_style(0).1, "");
         assert!(curve_style(6).1.contains("6 3"));
         assert!(curve_style(13).1.contains("2 2"));
+    }
+}
+
+#[cfg(test)]
+mod visible_axis_tests {
+    use super::*;
+
+    #[test]
+    fn manual_axis_step_is_derived_from_visible_range_and_fit_resets() {
+        for (data, manual) in [
+            ((0.0, 100.0), (41.01, 41.09)),
+            ((0.0, 1.0), (-1e6, 1e6)),
+            ((-1e308, 1e308), (-1.0, 1.0)),
+        ] {
+            let (lo, hi, step) = visible_axis(Some(manual), Some(data), 6.0).unwrap();
+            assert_eq!((lo, hi), manual);
+            assert!(ticks(lo, hi, step).len() >= 2, "{manual:?}");
+            assert!(ticks(lo, hi, minor_step(step)).len() >= 2, "{manual:?}");
+            assert_eq!(
+                visible_axis(None, Some(data), 6.0),
+                Some(nice_range(data.0, data.1, 6.0))
+            );
+        }
+        assert_eq!(visible_axis(None, None, 6.0), None);
+        assert_eq!(visible_axis(Some((1., 2.)), None, 6.0), Some((1., 2., 0.2)));
     }
 }
