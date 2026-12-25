@@ -166,7 +166,7 @@
       "issue": 192,
       "name": "Numerical comparison",
       "inventory_status": "incomplete",
-      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+      "remaining": "The independent timed-discrete event and continuous integral oracle is described in tests/compat/numerical/README.md; its pinned OpenModelica CI result is required for measurement. Native Dymola numerical references, general event/solver coverage and the full feature-level inventory remain unmeasured."
     },
     {
       "id": "D13",
