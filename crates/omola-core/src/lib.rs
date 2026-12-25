@@ -494,22 +494,14 @@ impl Omc {
                 &result,
             )?;
         }
-        let generated = match find_result_file(&result.output) {
-            Some(path) if path.is_absolute() => path,
-            Some(path) => workspace.join(path),
-            None => {
-                return Err(BackendError::InvalidCompilerResponse {
-                    version: result.omc_version,
-                    output: result.output,
-                })
-            }
-        };
-        if !generated.is_file() {
-            return Err(BackendError::InvalidCompilerResponse {
-                version: result.omc_version,
-                output: result.output,
-            });
-        }
+        let expected = workspace.join(format!("{output_prefix}_res.{extension}"));
+        let generated =
+            resolve_simulation_result(&result.output, &workspace, &expected).map_err(|reason| {
+                BackendError::InvalidCompilerResponse {
+                    version: result.omc_version.clone(),
+                    output: format!("{reason}\n{}", result.output),
+                }
+            })?;
         let mut source_file = fs::File::open(&generated)?;
         let destination = if automatic_result {
             let parent = prefix.parent().expect("absolute automatic output prefix");
@@ -1753,16 +1745,18 @@ pub fn validate_library_pins(libraries: &[(String, String)]) -> Result<(), Backe
 
 /// Build the `simulate(...)` statement used by [`Omc::simulate_class`].
 ///
-/// Options that are `None` are left out entirely, so the generated script is byte for byte
-/// the one written before `start_time`/`number_of_intervals`/`tolerance`/`method` existed
-/// as long as callers do not set them.
+/// Options that are `None` are left out entirely. Capture the returned record
+/// explicitly and parse the native SimulationResult record.
 fn simulate_call(
     class: &str,
     output_prefix: &str,
     config: &SimulationConfig<'_>,
     simflags: &str,
 ) -> Result<String, BackendError> {
-    let mut call = format!("simulate({}, stopTime={}", class, config.stop_time);
+    let mut call = format!(
+        "omolaSimulationResult := simulate({}, stopTime={}",
+        class, config.stop_time
+    );
     if let Some(start_time) = config.start_time {
         if !start_time.is_finite() {
             return Err(BackendError::InvalidInput(
@@ -1810,7 +1804,7 @@ fn simulate_call(
         }
     }
     call.push_str(&format!(
-        ", fileNamePrefix=\"{}\", simflags=\"{}\");\nprint(\"OMOLA_RESULT_FILE:\" + simulationResult.resultFile);\n",
+        ", fileNamePrefix=\"{}\", simflags=\"{}\");\n",
         output_prefix,
         modelica_string(simflags)
     ));
@@ -1970,24 +1964,235 @@ fn contains_false(text: &str) -> bool {
     text.lines()
         .any(|line| matches!(line.trim(), "false" | "\"false\""))
 }
-fn find_result_file(text: &str) -> Option<PathBuf> {
-    for line in text.lines() {
-        if let Some((_, value)) = line.split_once("OMOLA_RESULT_FILE:") {
-            let value = value.trim().trim_matches('"');
-            if !value.is_empty() && value != "<undefined>" {
-                return Some(PathBuf::from(value));
-            }
-            return None;
-        }
-        if let Some((_, value)) = line.split_once("resultFile =") {
-            let value = value.trim().trim_end_matches(',').trim().trim_matches('"');
-            if !value.is_empty() && value != "<undefined>" {
-                return Some(PathBuf::from(value));
-            }
-            return None;
+// OpenModelica 1.27.1 prints simulate()'s SimulationResult record on both
+// tested platforms. Read the resultFile member of that record only; arbitrary
+// diagnostics and quoted message content are never result-file authority.
+#[derive(Default)]
+struct RecordQuotes {
+    quoted: bool,
+    escaped: bool,
+}
+
+impl RecordQuotes {
+    fn feed(&mut self, ch: char) {
+        if self.escaped {
+            self.escaped = false;
+        } else if self.quoted && ch == '\\' {
+            self.escaped = true;
+        } else if ch == '"' {
+            self.quoted = !self.quoted;
         }
     }
-    None
+}
+
+fn record_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
+fn record_start(line: &str) -> Option<&str> {
+    let name = line.trim().strip_prefix("record ")?;
+    name.split('.').all(record_identifier).then_some(name)
+}
+
+fn result_path_string(value: &str) -> Result<PathBuf, String> {
+    let mut chars = value.trim().chars();
+    if chars.next() != Some('"') {
+        return Err("simulation resultFile is not a quoted string".into());
+    }
+    let mut path = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                if chars.any(|ch| !ch.is_whitespace()) {
+                    return Err("simulation resultFile has trailing syntax".into());
+                }
+                if path.is_empty() || path == "<undefined>" {
+                    return Err("simulation resultFile has no file".into());
+                }
+                return Ok(PathBuf::from(path));
+            }
+            '\\' => path.push(match chars.next() {
+                Some('\\') => '\\',
+                Some('"') => '"',
+                Some('\'') => '\'',
+                Some('?') => '?',
+                Some('a') => '\x07',
+                Some('b') => '\x08',
+                Some('f') => '\x0c',
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some('t') => '\t',
+                Some('v') => '\x0b',
+                _ => return Err("simulation resultFile contains an invalid escape".into()),
+            }),
+            ch => path.push(ch),
+        }
+    }
+    Err("simulation resultFile string is unterminated".into())
+}
+
+// SimulationResult contains only scalar strings and timing numbers. Require
+// one complete value per field; a missing comma must not hide another field
+// inside an otherwise accepted value. Diagnostic strings remain opaque.
+fn record_scalar(value: &str) -> bool {
+    let value = value.trim();
+    if !value.starts_with('"') {
+        return value.parse::<f64>().is_ok();
+    }
+    let mut quotes = RecordQuotes::default();
+    for (offset, ch) in value.char_indices() {
+        quotes.feed(ch);
+        if offset != 0 && !quotes.quoted {
+            return value[offset + ch.len_utf8()..].trim().is_empty();
+        }
+    }
+    false
+}
+
+fn simulation_record_path(body: &str) -> Result<PathBuf, String> {
+    let mut quotes = RecordQuotes::default();
+    let mut start = 0;
+    let mut fields = Vec::new();
+    for (offset, ch) in body.char_indices() {
+        if ch == ',' && !quotes.quoted {
+            fields.push(&body[start..offset]);
+            start = offset + 1;
+        }
+        quotes.feed(ch);
+    }
+    if quotes.quoted {
+        return Err("simulation result record contains an unterminated string".into());
+    }
+    fields.push(&body[start..]);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut result = None;
+    for field in fields {
+        let (name, value) = field
+            .trim()
+            .split_once('=')
+            .ok_or("simulation result record has a malformed field")?;
+        let name = name.trim();
+        if !record_identifier(name) || !record_scalar(value) {
+            return Err("simulation result record has a malformed field".into());
+        }
+        if !seen.insert(name) {
+            return Err("simulation result record has a duplicate field".into());
+        }
+        if name == "resultFile" {
+            result = Some(result_path_string(value)?);
+        }
+    }
+    result.ok_or_else(|| "simulation result record has no resultFile field".into())
+}
+
+fn simulation_result_record(text: &str) -> Result<PathBuf, String> {
+    struct ActiveRecord<'a> {
+        name: &'a str,
+        end: String,
+        body: String,
+        quotes: RecordQuotes,
+    }
+
+    let mut active: Option<ActiveRecord<'_>> = None;
+    let mut outer_string = RecordQuotes::default();
+    let mut result = None;
+    for line in text.lines() {
+        if let Some(record) = &mut active {
+            if !record.quotes.quoted && line.trim() == record.end {
+                if record.name == "SimulationResult" {
+                    result = Some(simulation_record_path(&record.body)?);
+                }
+                active = None;
+                continue;
+            }
+            if record.name == "SimulationResult"
+                && !record.quotes.quoted
+                && record_start(line).is_some()
+            {
+                return Err("simulation result record is malformed or ambiguous".into());
+            }
+            if record.name == "SimulationResult" {
+                record.body.push_str(line);
+                record.body.push('\n');
+            }
+            for ch in line.chars().chain(std::iter::once('\n')) {
+                record.quotes.feed(ch);
+            }
+        } else if outer_string.quoted || line.trim_start().starts_with('"') {
+            // OMC also prints standalone quoted scripting values (e.g. cd()).
+            // A record-shaped line inside a multiline quoted value is data.
+            for ch in line.chars().chain(std::iter::once('\n')) {
+                outer_string.feed(ch);
+            }
+        } else if let Some(name) = record_start(line) {
+            if name == "SimulationResult" && result.is_some() {
+                return Err("simulation result record is ambiguous".into());
+            }
+            active = Some(ActiveRecord {
+                name,
+                end: format!("end {name};"),
+                body: String::new(),
+                quotes: RecordQuotes::default(),
+            });
+        }
+    }
+    if active.is_some() || outer_string.quoted {
+        return Err("simulation result record output is unterminated".into());
+    }
+    result.ok_or_else(|| "simulation result record missing".into())
+}
+
+fn resolve_simulation_result(
+    text: &str,
+    workspace: &Path,
+    expected: &Path,
+) -> Result<PathBuf, String> {
+    let reported = simulation_result_record(text)?;
+    let reported = if reported.is_absolute() {
+        reported
+    } else {
+        workspace.join(reported)
+    };
+    // A regular file must exist at the privately allocated expected result
+    // filename. Do not follow a final symlink, and never open an arbitrary
+    // path just because the compiler printed it.
+    let expected_metadata = fs::symlink_metadata(expected).map_err(|error| {
+        format!(
+            "simulation result file unavailable at {}: {error}",
+            expected.display()
+        )
+    })?;
+    if !expected_metadata.file_type().is_file() {
+        return Err("simulation result is not an owned regular file".into());
+    }
+    let canonical_expected = fs::canonicalize(expected)
+        .map_err(|error| format!("could not resolve expected simulation result: {error}"))?;
+    let canonical_workspace = fs::canonicalize(workspace)
+        .map_err(|error| format!("could not resolve simulation workspace: {error}"))?;
+    if canonical_expected.parent() != Some(canonical_workspace.as_path()) {
+        return Err("simulation result is outside its private workspace".into());
+    }
+    // Use the filesystem's canonical path comparison (relative/absolute,
+    // Windows drive spelling and path separators) rather than string prefix
+    // checks. The actual file opened below is always the expected path.
+    let canonical_reported = fs::canonicalize(&reported)
+        .map_err(|error| format!("reported simulation result unavailable: {error}"))?;
+    if canonical_reported != canonical_expected {
+        return Err("reported simulation result does not match the owned result file".into());
+    }
+    // Even an alias resolving to the right target must not be a symlink.
+    if !fs::symlink_metadata(&reported)
+        .map_err(|error| format!("reported simulation result unavailable: {error}"))?
+        .file_type()
+        .is_file()
+    {
+        return Err("reported simulation result is not a regular file".into());
+    }
+    Ok(expected.to_path_buf())
 }
 fn failed(version: &str, out: Output) -> BackendError {
     BackendError::CompilerFailed {
@@ -2150,17 +2355,57 @@ mod tests {
         ));
         assert!(!has_error_diagnostic("true\n"));
         assert!(contains_false("false\n"));
-        assert_eq!(
-            find_result_file("record SimulationResult\n resultFile = \"\"\nend SimulationResult;"),
-            None
+    }
+
+    #[test]
+    fn simulation_result_record_rejects_ambiguous_and_nonrecord_result_paths() {
+        for invalid in [
+            "",
+            "Note: resultFile = \"older.mat\"",
+            "OMOLA_RESULT_FILE:older.mat",
+            "\"record-like scripting value:\nrecord SimulationResult\nresultFile = \\\"x.mat\\\"\nend SimulationResult;\n\"",
+            "record SimulationResult\n resultFile = \"x.mat\"",
+            "record SimulationResult\n resultFile = \"x.mat\",\nend SimulationResult;",
+            "record SimulationResult\n resultFile = x.mat\nend SimulationResult;",
+            "record SimulationResult\n resultFile = \"\"\nend SimulationResult;",
+            "record SimulationResult\n messages = \"resultFile = x.mat\"\nend SimulationResult;",
+            "record SimulationResult\n resultFile = \"x.mat\", resultFile = \"x.mat\"\nend SimulationResult;",
+            "record SimulationResult\n resultFile = \"x.mat\"\nend SimulationResult;\nrecord SimulationResult\n resultFile = \"y.mat\"\nend SimulationResult;",
+            "record SimulationResult\n resultFile = \"x.mat\", messages = \"unterminated\nend SimulationResult;",
+            "record SimulationResult\n resultFile = \"x.mat\", messages = \"text\" resultFile = \"other.mat\"\nend SimulationResult;",
+            "record SimulationResult\n resultFile = \"x.mat\", timeTotal = 1.0 resultFile = \"other.mat\"\nend SimulationResult;",
+        ] {
+            assert!(simulation_result_record(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn simulation_result_record_reads_only_a_structural_field_outside_quoted_text() {
+        let native = concat!(
+            "Note: resultFile = \"older.mat\"\r\n",
+            "\"standalone multiline scripting value:\r\n",
+            "record SimulationResult\r\nresultFile = \\\"older.mat\\\"\r\n",
+            "end SimulationResult;\r\n\"\r\n",
+            "record Unrelated\r\n    resultFile = \"older.mat\",\r\n",
+            "    messages = \"record SimulationResult\r\n",
+            "end SimulationResult;\r\n\"\r\nend Unrelated;\r\n",
+            "record SimulationResult\r\n",
+            "    resultFile = \"path with spaces/run_res.mat\",\r\n",
+            "    simulationOptions = \"startTime = 0.0, stopTime = 1.0\",\r\n",
+            "    messages = \"a quote: \\\"\r\nresultFile = \\\"older.mat\\\"\r\n",
+            "record SimulationResult\r\nend SimulationResult;\r\n\",\r\n",
+            "    timeFrontend = 0.001\r\nend SimulationResult;\r\n"
         );
         assert_eq!(
-            find_result_file("OMOLA_RESULT_FILE:run_res.mat\n"),
-            Some(PathBuf::from("run_res.mat"))
+            simulation_result_record(native).unwrap(),
+            PathBuf::from("path with spaces/run_res.mat")
         );
+        let windows = r#"record SimulationResult
+    resultFile = "C:\\a space\\run_res.mat"
+end SimulationResult;"#;
         assert_eq!(
-            find_result_file("record SimulationResult\n resultFile = \"path with spaces/run_res.mat\",\nend SimulationResult;"),
-            Some(PathBuf::from("path with spaces/run_res.mat"))
+            simulation_result_record(windows).unwrap(),
+            PathBuf::from(r"C:\a space\run_res.mat")
         );
     }
 
@@ -2283,11 +2528,11 @@ mod tests {
     }
 
     #[test]
-    fn simulate_call_is_unchanged_when_no_option_is_set() {
+    fn simulate_call_assigns_record_without_unrequested_options() {
         let call = simulate_call("M", "run", &simulate_config(None, None, None, None), "").unwrap();
         assert_eq!(
             call,
-            "simulate(M, stopTime=2, fileNamePrefix=\"run\", simflags=\"\");\nprint(\"OMOLA_RESULT_FILE:\" + simulationResult.resultFile);\n"
+            "omolaSimulationResult := simulate(M, stopTime=2, fileNamePrefix=\"run\", simflags=\"\");\n"
         );
     }
 
@@ -2302,7 +2547,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             call,
-            "simulate(Modelica.Blocks.Examples.PID_Controller, stopTime=2, startTime=0, numberOfIntervals=10, tolerance=0.000001, method=\"euler\", fileNamePrefix=\"run\", simflags=\"-override=k=2\");\nprint(\"OMOLA_RESULT_FILE:\" + simulationResult.resultFile);\n"
+            "omolaSimulationResult := simulate(Modelica.Blocks.Examples.PID_Controller, stopTime=2, startTime=0, numberOfIntervals=10, tolerance=0.000001, method=\"euler\", fileNamePrefix=\"run\", simflags=\"-override=k=2\");\n"
         );
     }
 
