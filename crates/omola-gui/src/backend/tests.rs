@@ -23,7 +23,7 @@ fn translate_job_reports_success_through_fake_omc() {
     std::fs::copy(std::env::current_exe().unwrap(), &artifact).unwrap();
     std::fs::write(
         &fake,
-        format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'OpenModelica 1.27.1 (fake)'; exit 0; fi\nbuild=$(find '{}' -mindepth 1 -maxdepth 1 -type d)\ncp '{}' \"$build/M\"\nprintf '<fmiModelDescription modelName=\"M\"><ModelVariables/></fmiModelDescription>' > \"$build/M_init.xml\"\nprintf 'OMOLA_TRANSLATE_EXECUTABLE:M\\nOMOLA_TRANSLATE_INIT:M_init.xml\\nOMOLA_TRANSLATE_ERRORS\\n'\n", build.display(), artifact.display()),
+        format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'OpenModelica 1.27.1 (fake)'; exit 0; fi\nif grep -q 'buildModel(Broken)' \"$1\"; then printf 'OMOLA_TRANSLATE_ERRORS\\r\\nError: dependent translation failure sentinel\\r\\n'; exit 0; fi\nbuild=$(find '{}' -mindepth 1 -maxdepth 1 -type d)\ncp '{}' \"$build/M\"\nprintf '<fmiModelDescription modelName=\"M\"><ModelVariables/></fmiModelDescription>' > \"$build/M_init.xml\"\nprintf 'OMOLA_TRANSLATE_EXECUTABLE:M\\nOMOLA_TRANSLATE_INIT:M_init.xml\\nOMOLA_TRANSLATE_ERRORS\\r\\nWarning: dependent translation diagnostic sentinel\\r\\n'\n", build.display(), artifact.display()),
     ).unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::env::set_var("OMOLA_OMC", &fake);
@@ -57,6 +57,10 @@ fn translate_job_reports_success_through_fake_omc() {
     let message = finished.expect("translation finished");
     assert!(message.contains("Translation of M finished"), "{message}");
     assert!(message.contains("M_init.xml"), "{message}");
+    assert!(
+        message.ends_with("Warning: dependent translation diagnostic sentinel"),
+        "{message}"
+    );
     for prefix in ["Executable: ", "Init file: "] {
         let path = PathBuf::from(
             message
@@ -70,6 +74,36 @@ fn translate_job_reports_success_through_fake_omc() {
             build.canonicalize().unwrap()
         );
     }
+    worker.submit(Job::Translate {
+        class: "Broken".into(),
+        context: ClassContext {
+            other_sources: Vec::new(),
+            libraries: vec![],
+            user_source: Some("model Broken Real x = 1; end Broken;".into()),
+        },
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut failed = None;
+    while failed.is_none() && Instant::now() < deadline {
+        for event in worker.poll() {
+            match event {
+                Event::Log(LogTab::Translation, LogLevel::Error, message) => failed = Some(message),
+                Event::Log(LogTab::Translation, LogLevel::Info, message)
+                    if message.contains("finished") =>
+                {
+                    panic!("failed translation reported success: {message}")
+                }
+                Event::SimulationFinished(_) => panic!("Translate must not simulate"),
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let failed = failed.expect("translation should report failure");
+    assert!(
+        failed.contains("Error: dependent translation failure sentinel"),
+        "{failed}"
+    );
     let _ = std::fs::remove_dir_all(&root);
 }
 

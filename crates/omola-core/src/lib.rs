@@ -1262,6 +1262,52 @@ pub struct Translation {
     pub init_file: PathBuf,
 }
 
+/// Resolve a unique artifact marker using the same rules as artifact
+/// validation. The byte offset ends immediately after that line (LF or
+/// CRLF), allowing the diagnostic reader to anchor to the verified envelope.
+fn unique_translation_marker<'a>(output: &'a str, prefix: &str) -> Option<(usize, &'a str)> {
+    let mut found = None;
+    let mut end = 0;
+    for line in output.split_inclusive('\n') {
+        end += line.len();
+        if let Some(value) = line.trim().strip_prefix(prefix) {
+            if found.replace((end, value.trim())).is_some() {
+                return None;
+            }
+        }
+    }
+    found
+}
+
+impl Translation {
+    /// Diagnostics following the artifact pair in generated order. A marker
+    /// in a compiler prelude or between the artifact lines does not own the
+    /// diagnostics. Without a post-artifact marker there is no diagnostic
+    /// section; later marker-like lines are part of its raw text.
+    pub fn diagnostics(&self) -> &str {
+        let Some((executable_end, _)) =
+            unique_translation_marker(&self.output, "OMOLA_TRANSLATE_EXECUTABLE:")
+        else {
+            return "";
+        };
+        let Some((init_end, _)) = unique_translation_marker(&self.output, "OMOLA_TRANSLATE_INIT:")
+        else {
+            return "";
+        };
+        if executable_end >= init_end {
+            return "";
+        }
+        let mut remaining = &self.output[init_end..];
+        while let Some((line, next)) = remaining.split_once('\n') {
+            if line.trim_end_matches('\r') == "OMOLA_TRANSLATE_ERRORS" {
+                return next.trim();
+            }
+            remaining = next;
+        }
+        ""
+    }
+}
+
 /// What [`Omc::linearize_with_sources`] produced.
 #[derive(Debug, Clone)]
 pub struct Linearization {
@@ -1496,14 +1542,8 @@ pub fn parse_translation_for_class(
             output: "invalid translation class".into(),
         });
     }
-    let marker = |prefix: &str| {
-        let mut values = result
-            .output
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix(prefix));
-        let first = values.next()?.trim();
-        values.next().is_none().then_some(first)
-    };
+    let marker =
+        |prefix: &str| unique_translation_marker(&result.output, prefix).map(|(_, value)| value);
     let verified = (|| -> io::Result<(PathBuf, PathBuf)> {
         if has_error_diagnostic(&result.output) {
             return Err(invalid_artifact("compiler reported an error"));
@@ -2889,6 +2929,30 @@ end SimulationResult;"#;
         // A record that ends inside a quote, or continues after the closing quote, is broken.
         assert!(mat::read_csv_trajectory("time,\"a\n0,1\n").is_err());
         assert!(mat::read_csv_trajectory("time,\"a\"x\n0,1\n").is_err());
+    }
+
+    #[test]
+    fn translation_diagnostics_use_owned_marker_and_line_endings() {
+        for (output, expected) in [
+            ("OMOLA_TRANSLATE_EXECUTABLE:M\nOMOLA_TRANSLATE_INIT:M_init.xml\nOMOLA_TRANSLATE_ERRORS\nWarning: note\n", "Warning: note"),
+            ("OMOLA_TRANSLATE_EXECUTABLE:M\r\nOMOLA_TRANSLATE_INIT:M_init.xml\r\nOMOLA_TRANSLATE_ERRORS\r\nWarning: note\r\nNotification: more\r\n", "Warning: note\r\nNotification: more"),
+            ("OMOLA_TRANSLATE_ERRORS\nprelude\nOMOLA_TRANSLATE_EXECUTABLE:M\nOMOLA_TRANSLATE_ERRORS\ninterposed\nOMOLA_TRANSLATE_INIT:M_init.xml\nOMOLA_TRANSLATE_ERRORS\nreal\nOMOLA_TRANSLATE_ERRORS\nlater raw text\n", "real\nOMOLA_TRANSLATE_ERRORS\nlater raw text"),
+            ("OMOLA_TRANSLATE_ERRORS\nprelude\nOMOLA_TRANSLATE_EXECUTABLE:M\nOMOLA_TRANSLATE_INIT:M_init.xml\n", ""),
+            ("OMOLA_TRANSLATE_INIT:M_init.xml\nOMOLA_TRANSLATE_EXECUTABLE:M\nOMOLA_TRANSLATE_ERRORS\nwrong order\n", ""),
+            ("OMOLA_TRANSLATE_EXECUTABLE:M\nOMOLA_TRANSLATE_EXECUTABLE:M\nOMOLA_TRANSLATE_INIT:M_init.xml\nOMOLA_TRANSLATE_ERRORS\nduplicate\n", ""),
+            ("OMOLA_TRANSLATE_EXECUTABLE:M\nOMOLA_TRANSLATE_ERRORS\nmissing init\n", ""),
+            ("OMOLA_TRANSLATE_EXECUTABLE:M\nOMOLA_TRANSLATE_INIT:M_init.xml\nmessage OMOLA_TRANSLATE_ERRORS\nnot a diagnostic\n", ""),
+            ("OMOLA_TRANSLATE_EXECUTABLE:M\nOMOLA_TRANSLATE_INIT:M_init.xml\nOMOLA_TRANSLATE_ERRORS\n\n", ""),
+            ("OMOLA_TRANSLATE_EXECUTABLE:M\nOMOLA_TRANSLATE_INIT:M_init.xml\nOMOLA_TRANSLATE_ERRORS", ""),
+        ] {
+            let built = Translation {
+                omc_version: "test".into(),
+                output: output.into(),
+                executable: "M".into(),
+                init_file: "M_init.xml".into(),
+            };
+            assert_eq!(built.diagnostics(), expected);
+        }
     }
 
     #[test]

@@ -242,3 +242,125 @@ fn fmi1_model_exchange_real_translation_produces_a_legacy_description() {
     assert!(stdout.contains("Interfaces: Model Exchange"));
     println!("Verified generated FMI 1.0 Model Exchange archive and legacy description using {version}; binary was not executed");
 }
+
+#[test]
+fn standalone_translation_retains_compiler_diagnostics_on_success() {
+    let dir = Dir::new();
+    let fake_source = dir.0.join("fake.rs");
+    let fake = dir.0.join(if cfg!(windows) { "fake.exe" } else { "fake" });
+    fs::write(&fake_source,r#"
+use std::{env,fs,path::PathBuf};
+fn main() {
+    let arg=env::args().nth(1).unwrap();
+    if arg=="--version" {println!("Fake OMC 1.0");return;}
+    let script=fs::read_to_string(arg).unwrap();
+    assert!(script.contains("buildModel(TranslationStudy.DependentBuild)"));
+    assert!(!script.contains("simulate("));
+    let cwd=script.lines().filter_map(|line|line.strip_prefix("cd(\"").and_then(|line|line.strip_suffix("\");"))).last().unwrap().replace("\\\\","\\").replace("\\\"","\"");
+    let build=PathBuf::from(cwd);
+    let class="TranslationStudy.DependentBuild";
+    let exe=if cfg!(windows){format!("{class}.exe")}else{class.to_owned()};
+    let init=format!("{class}_init.xml");
+    fs::copy(env::current_exe().unwrap(),build.join(&exe)).unwrap();
+    fs::write(build.join(&init),format!("<fmiModelDescription modelName=\"{class}\"><ModelVariables/></fmiModelDescription>")).unwrap();
+    let mode=env::var("DIAGNOSTIC_TEST_MODE").unwrap();
+    let ending=if mode=="lf" {"\n"} else {"\r\n"};
+    let diagnostic=match mode.as_str(){
+      "error"=>"Error: dependent translation failure sentinel",
+      "none"=>"",
+      _=>"Warning: dependent translation diagnostic sentinel",
+    };
+    if matches!(mode.as_str(),"decoy"|"missing") {
+        print!("OMOLA_TRANSLATE_ERRORS{ending}Warning: prelude decoy{ending}");
+    }
+    if mode=="reversed" {
+        print!("OMOLA_TRANSLATE_INIT:{init}{ending}OMOLA_TRANSLATE_EXECUTABLE:{exe}{ending}");
+    } else {
+        print!("OMOLA_TRANSLATE_EXECUTABLE:{exe}{ending}");
+        if mode=="between" {
+            print!("OMOLA_TRANSLATE_ERRORS{ending}Warning: interposed decoy{ending}");
+        }
+        print!("OMOLA_TRANSLATE_INIT:{init}{ending}");
+    }
+    if mode!="missing" {
+        print!("OMOLA_TRANSLATE_ERRORS{ending}{diagnostic}{ending}");
+    }
+    if mode=="later" {
+        print!("OMOLA_TRANSLATE_ERRORS{ending}Notification: marker-like raw diagnostic{ending}");
+    }
+}
+"#).unwrap();
+    assert!(Command::new("rustc")
+        .arg(fake_source)
+        .arg("-o")
+        .arg(&fake)
+        .status()
+        .unwrap()
+        .success());
+    for mode in [
+        "crlf", "lf", "none", "error", "decoy", "missing", "between", "reversed", "later",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_omola"))
+            .current_dir(&dir.0)
+            .env("OMOLA_OMC", &fake)
+            .env("DIAGNOSTIC_TEST_MODE", mode)
+            .args([
+                "translate",
+                "--class",
+                "TranslationStudy.DependentBuild",
+                "--model",
+            ])
+            .arg(fixture("DependentBuild.mo"))
+            .args(["--dependency"])
+            .arg(fixture("TranslationDependency.mo"))
+            .args(["--dependency"])
+            .arg(fixture("TranslationConstants.mo"))
+            .args(["--library", "Modelica=4.1.0", "--output", mode])
+            .output()
+            .unwrap();
+        if mode == "error" {
+            assert!(!output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr)
+                    .contains("Error: dependent translation failure sentinel"),
+                "{output:?}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&output.stdout).contains("Translation: succeeded"),
+                "{output:?}"
+            );
+            continue;
+        }
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("Translation: succeeded"), "{stdout}");
+        assert!(
+            stdout.contains("Executable: ")
+                && stdout.contains("Init file: ")
+                && stdout.contains("Directory: "),
+            "{stdout}"
+        );
+        if matches!(mode, "none" | "missing" | "reversed") {
+            assert_eq!(stdout.lines().count(), 5, "{stdout}");
+        } else if mode == "later" {
+            assert!(stdout.ends_with("Warning: dependent translation diagnostic sentinel\r\nOMOLA_TRANSLATE_ERRORS\r\nNotification: marker-like raw diagnostic\n"), "{stdout}");
+        } else {
+            assert!(
+                stdout.ends_with("Warning: dependent translation diagnostic sentinel\n"),
+                "{stdout}"
+            );
+        }
+        assert!(
+            !stdout.contains("prelude decoy") && !stdout.contains("interposed decoy"),
+            "{stdout}"
+        );
+        assert!(
+            !stdout.contains("OMOLA_TRANSLATE_EXECUTABLE:")
+                && !stdout.contains("OMOLA_TRANSLATE_INIT:"),
+            "{stdout}"
+        );
+        if mode != "later" {
+            assert!(!stdout.contains("OMOLA_TRANSLATE_ERRORS"), "{stdout}");
+        }
+    }
+}
