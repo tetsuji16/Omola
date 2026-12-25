@@ -329,7 +329,7 @@ fn simulate_job_reads_result_through_fake_omc() {
     std::fs::write(
             &fake,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'OpenModelica 1.27.1 (fake)'; exit 0; fi\ncp '{}' ./fake_res.mat\necho 'OMOLA_RESULT_FILE:fake_res.mat'\n",
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'OpenModelica 1.27.1 (fake)'; exit 0; fi\nprefix=$(sed -n 's/.*fileNamePrefix=\"\\([^\"]*\\)\".*/\\1/p' \"$1\")\ntest -n \"$prefix\" || exit 1\nresult=\"$prefix\"_res.mat\ncp '{}' \"$result\"\nprintf 'record SimulationResult\\n    resultFile = \"%s\"\\nend SimulationResult;\\n' \"$result\"\n",
                 mat_path.display()
             ),
         )
@@ -1104,5 +1104,72 @@ fn successful_model_edit_worker_echoes_request_id() {
     assert_eq!(returned, id);
     assert_eq!(class, "A");
     assert_eq!(result.unwrap(), "model A Real y; end A;");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn failed_parameter_request_echoes_request_id_and_class() {
+    let id = RequestId(991);
+    let events = std::cell::RefCell::new(Vec::new());
+    fail_job(
+        Job::LoadParameters {
+            request_id: id,
+            component_type: "Real".into(),
+            class: "A".into(),
+            component: "x".into(),
+            context: ClassContext {
+                libraries: vec![],
+                user_source: None,
+                other_sources: vec![],
+            },
+        },
+        "OMC missing".into(),
+        &|event| events.borrow_mut().push(event),
+    );
+    assert!(events.borrow().iter().any(|event| matches!(event,Event::Parameters{request_id,class,component,result:Err(message)} if *request_id==id && class=="A" && component=="x" && message=="OMC missing")));
+}
+
+#[test]
+#[cfg(unix)]
+fn parameter_worker_success_echoes_request_id_and_class() {
+    let _env = FAKE_OMC.lock().unwrap_or_else(|e| e.into_inner());
+    let root =
+        std::env::temp_dir().join(format!("omola-gui-parameter-token-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let fake = root.join("fake-omc");
+    std::fs::write(&fake,"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'OpenModelica 1.27.1 (fake)'; exit 0; fi\nprintf 'OMOLA_BEGIN instance\\n{\"name\":\"A\",\"elements\":[]}\\nOMOLA_END instance\\n'\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let previous = std::env::var_os("OMOLA_OMC");
+    std::env::set_var("OMOLA_OMC", &fake);
+    let worker = Worker::spawn(root.join("work"), || {});
+    let id = RequestId(992);
+    worker.submit(Job::LoadParameters {
+        request_id: id,
+        component_type: "Real".into(),
+        class: "A".into(),
+        component: "x".into(),
+        context: ClassContext {
+            libraries: vec![],
+            user_source: None,
+            other_sources: vec![],
+        },
+    });
+    let (returned, class, component, result) = wait_for(&worker, 20, |event| match event {
+        Event::Parameters {
+            request_id,
+            class,
+            component,
+            result,
+        } => Some((request_id, class, component, result)),
+        _ => None,
+    });
+    match previous {
+        Some(value) => std::env::set_var("OMOLA_OMC", value),
+        None => std::env::remove_var("OMOLA_OMC"),
+    }
+    assert_eq!(returned, id);
+    assert_eq!(class, "A");
+    assert_eq!(component, "x");
+    assert!(result.unwrap().is_empty());
     let _ = std::fs::remove_dir_all(root);
 }

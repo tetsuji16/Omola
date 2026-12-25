@@ -34,15 +34,9 @@ pub struct SweepDialog {
     pub error: Option<String>,
 }
 
-/// Short text of a sweep value for result labels (`0.7`, not `0.7000000000000001`).
+/// Use the same round-trip sweep value labels as the CLI.
 pub fn sweep_value_text(value: f64) -> String {
-    let text = format!("{value:.6}");
-    let text = text.trim_end_matches('0').trim_end_matches('.');
-    if text.is_empty() || text == "-" {
-        "0".to_owned()
-    } else {
-        text.to_owned()
-    }
+    omola_core::sweep::value_text(value)
 }
 
 impl OmolaApp {

@@ -1,0 +1,965 @@
+{
+  "schema_version": 1,
+  "matrix_owner_issue": 181,
+  "baseline_revision": "07b38f5d1eb95f8b4ff951987c97fefdb86831e8",
+  "inventory_complete": false,
+  "targets": [
+    {
+      "id": "dymola-2026x-r1-windows",
+      "product": "Dymola Standalone",
+      "version": "2026x Refresh 1",
+      "platform": "Windows (host and compiler build not measured)",
+      "options": "Installed base/optional product entitlements not inventoried",
+      "native_measurement": "not_measured",
+      "source_ids": [
+        "ds-r1",
+        "roadmap"
+      ],
+      "inventory_complete": false
+    }
+  ],
+  "sources": [
+    {
+      "id": "ds-r1",
+      "kind": "vendor",
+      "locator": "https://3dswym.3dexperience.3ds.com/post/catia-mbse-cyber-systems/dymola-2026x-refresh-1_PGAoXZgBR6O_bPyBP6tlww",
+      "version_scope": "2026x Refresh 1",
+      "note": "Official release announcement, highlights only"
+    },
+    {
+      "id": "ds-os",
+      "kind": "vendor",
+      "locator": "https://www.3ds.com/assets/Terms/LicensedProgramSpecifications/CATIA/Dymola_2026x.pdf",
+      "version_scope": "2026x (base release, not Refresh 1)",
+      "note": "Official base-release licensing and OS specification; do not inherit it as Refresh 1 evidence"
+    },
+    {
+      "id": "ds-fmi",
+      "kind": "vendor",
+      "locator": "https://www.3ds.com/products/catia/dymola/export-capabilities-interfacing-other-software",
+      "version_scope": "unversioned",
+      "note": "Vendor overview, not exact API signatures or version-specific capability evidence"
+    },
+    {
+      "id": "roadmap",
+      "kind": "roadmap",
+      "locator": "https://github.com/tetsuji16/Omola/issues/177",
+      "version_scope": "2026x Refresh 1 (planned target)",
+      "note": "Project scope and owner registry, not a vendor feature source"
+    },
+    {
+      "id": "bridge",
+      "kind": "repository",
+      "locator": "docs/dymola-scripting-bridge.md",
+      "version_scope": "unversioned",
+      "note": "Narrow Omola mapping and explicit limits, not native version confirmation"
+    },
+    {
+      "id": "results",
+      "kind": "repository",
+      "locator": "docs/compatibility/result-evidence.json",
+      "version_scope": "Omola/OpenModelica only",
+      "note": "Recorded historical test observations, no native Dymola parity"
+    },
+    {
+      "id": "fmi",
+      "kind": "repository",
+      "locator": "docs/fmi-workflow.md",
+      "version_scope": "Omola/OpenModelica 1.27.1",
+      "note": "Documented Omola subset"
+    },
+    {
+      "id": "project",
+      "kind": "repository",
+      "locator": "docs/project-workflow.md",
+      "version_scope": "Omola schema 1",
+      "note": "Documented Omola subset"
+    },
+    {
+      "id": "gui",
+      "kind": "repository",
+      "locator": "docs/reference/dymola-gui.md",
+      "version_scope": "unversioned",
+      "note": "Omola UX implementation notes; third-party screenshots are not used as native reference evidence"
+    }
+  ],
+  "domains": [
+    {
+      "id": "D01",
+      "issue": 181,
+      "name": "Version inventory",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D02",
+      "issue": 182,
+      "name": "Cross-tool reference tests",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D03",
+      "issue": 183,
+      "name": "GUI command and status routes",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D04",
+      "issue": 184,
+      "name": "Simulation defaults",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D05",
+      "issue": 185,
+      "name": "Solvers and output grids",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D06",
+      "issue": 186,
+      "name": "Parameter/start overrides",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D07",
+      "issue": 187,
+      "name": "Check and translation",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D08",
+      "issue": 188,
+      "name": "Language and libraries",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D09",
+      "issue": 189,
+      "name": "Vendor annotations/flags",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D10",
+      "issue": 190,
+      "name": "Result file formats",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D11",
+      "issue": 191,
+      "name": "Trajectory APIs",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D12",
+      "issue": 192,
+      "name": "Numerical comparison",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D13",
+      "issue": 193,
+      "name": "Continue and state restoration",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D14",
+      "issue": 194,
+      "name": "Persistent scripting sessions",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D15",
+      "issue": 195,
+      "name": "Sweep and final values",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D16",
+      "issue": 196,
+      "name": "Scripting interfaces and syntax",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D17",
+      "issue": 197,
+      "name": "Project dependencies and URI",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D18",
+      "issue": 198,
+      "name": "Class operations and history",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D19",
+      "issue": 199,
+      "name": "Graphics annotation editing",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D20",
+      "issue": 200,
+      "name": "Documentation editing",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D21",
+      "issue": 201,
+      "name": "Plotting",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D22",
+      "issue": 202,
+      "name": "3D playback",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D23",
+      "issue": 203,
+      "name": "Debugger and analysis",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D24",
+      "issue": 204,
+      "name": "Linearization",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D25",
+      "issue": 205,
+      "name": "Optimization and identification",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D26",
+      "issue": 206,
+      "name": "FMI",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D27",
+      "issue": 207,
+      "name": "Code/export/external targets",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D28",
+      "issue": 208,
+      "name": "Commercial libraries and licenses",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D29",
+      "issue": 209,
+      "name": "Release reference evidence",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    },
+    {
+      "id": "D30",
+      "issue": 210,
+      "name": "Version update evidence",
+      "inventory_status": "incomplete",
+      "remaining": "Enumerate outstanding feature-level API arguments/returns, operations, formats, libraries and options applicable to this domain; verify against licensed exact reference."
+    }
+  ],
+  "rows": [
+    {
+      "id": "r1-variable-icons",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D03",
+      "issue": 183,
+      "kind": "gui",
+      "name": "Result browser component icons",
+      "source_ids": [
+        "ds-r1",
+        "roadmap"
+      ],
+      "implementation": [],
+      "test_ids": [],
+      "mapping_status": "unclassified",
+      "reference_measurement": "not_measured",
+      "version_availability": "vendor_announced",
+      "arguments": null,
+      "returns": null,
+      "limitations": "Vendor announces feature; exact Omola implementation, options and test scope not classified."
+    },
+    {
+      "id": "simulate-model-defaults",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D04",
+      "issue": 184,
+      "kind": "command",
+      "name": "simulateModel default/grid subset",
+      "source_ids": [
+        "roadmap",
+        "bridge"
+      ],
+      "implementation": [
+        "crates/omola-cli/src/bridge.rs"
+      ],
+      "test_ids": [
+        "fixture:bouncing-ball-simulate",
+        "fixture:msl-first-order-blocks"
+      ],
+      "mapping_status": "partial",
+      "reference_measurement": "not_measured",
+      "version_availability": "unconfirmed",
+      "arguments": [
+        "startTime",
+        "stopTime",
+        "tolerance",
+        "numberOfIntervals"
+      ],
+      "returns": "Native return signature unverified; Omola reports operation diagnostics",
+      "limitations": "Fixtures are Omola/OMC, not every default or native return contract."
+    },
+    {
+      "id": "simulate-model-method",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D05",
+      "issue": 185,
+      "kind": "argument",
+      "name": "simulateModel solver/grid/fixed step",
+      "source_ids": [
+        "roadmap",
+        "bridge"
+      ],
+      "implementation": [
+        "crates/omola-cli/src/bridge.rs"
+      ],
+      "test_ids": [],
+      "mapping_status": "partial",
+      "reference_measurement": "not_measured",
+      "version_availability": "unconfirmed",
+      "arguments": [
+        "method",
+        "outputInterval",
+        "fixedstepsize"
+      ],
+      "returns": "Not inventoried",
+      "limitations": "Unsupported methods and partial final output intervals are rejected; independent fixed integration step not implemented."
+    },
+    {
+      "id": "simulate-model-overrides",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D06",
+      "issue": 186,
+      "kind": "argument",
+      "name": "simulateModel override/result selection",
+      "source_ids": [
+        "roadmap",
+        "bridge"
+      ],
+      "implementation": [
+        "crates/omola-cli/src/bridge.rs"
+      ],
+      "test_ids": [],
+      "mapping_status": "partial",
+      "reference_measurement": "not_measured",
+      "version_availability": "unconfirmed",
+      "arguments": [
+        "initialNames",
+        "initialValues",
+        "resultFile"
+      ],
+      "returns": "Not inventoried",
+      "limitations": "Numeric subset; native array/enum and effective initial-state semantics unmeasured."
+    },
+    {
+      "id": "check-model",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D07",
+      "issue": 187,
+      "kind": "command",
+      "name": "checkModel",
+      "source_ids": [
+        "roadmap",
+        "bridge"
+      ],
+      "implementation": [
+        "crates/omola-cli/src/bridge.rs",
+        "crates/omola-cli/src/script.rs"
+      ],
+      "test_ids": [
+        "fixture:bouncing-ball-run-script"
+      ],
+      "mapping_status": "partial",
+      "reference_measurement": "not_measured",
+      "version_availability": "unconfirmed",
+      "arguments": [
+        "problem",
+        "simulate"
+      ],
+      "returns": "Omola script Boolean, native signature unverified",
+      "limitations": "Only simulate=false route mapped."
+    },
+    {
+      "id": "translate-model",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D07",
+      "issue": 187,
+      "kind": "command",
+      "name": "translateModel",
+      "source_ids": [
+        "roadmap",
+        "bridge"
+      ],
+      "implementation": [
+        "crates/omola-cli/src/bridge.rs",
+        "crates/omola-cli/src/main.rs",
+        "crates/omola-core/src/lib.rs",
+        "crates/omola-gui/src/library.rs",
+        "crates/omola-gui/src/backend.rs"
+      ],
+      "test_ids": [
+        "fixture:bouncing-ball-translate",
+        "rust:crates/omola-cli/tests/dependent_translation.rs::dependent_translation_outputs_executable_without_simulation_then_runs_analytic_model",
+        "rust:crates/omola-gui/src/backend/tests.rs::translate_dependent_model_with_real_omc"
+      ],
+      "mapping_status": "partial",
+      "reference_measurement": "not_measured",
+      "version_availability": "unconfirmed",
+      "arguments": [
+        "problem"
+      ],
+      "returns": "Omola executable/init artifact report; native return unverified",
+      "limitations": "Separate OMC process; CLI/GUI standalone dependency build validates fresh executable and init XML in a dedicated output directory (#236), not native generated artifact, translated state or numerical equivalence."
+    },
+    {
+      "id": "msl-first-order",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D08",
+      "issue": 188,
+      "kind": "library",
+      "name": "Modelica Standard Library 4.1.0 first-order blocks",
+      "source_ids": [
+        "roadmap",
+        "bridge"
+      ],
+      "implementation": [
+        "crates/omola-cli/src/bridge.rs"
+      ],
+      "test_ids": [
+        "fixture:msl-first-order-blocks"
+      ],
+      "mapping_status": "partial",
+      "reference_measurement": "not_measured",
+      "version_availability": "unconfirmed",
+      "arguments": null,
+      "returns": null,
+      "limitations": "One original fixture; no blanket MSL compatibility."
+    },
+    {
+      "id": "mat-csv",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D10",
+      "issue": 190,
+      "kind": "format",
+      "name": "MAT v4 Atrajectory 1.1 to CSV",
+      "source_ids": [
+        "roadmap",
+        "results"
+      ],
+      "implementation": [
+        "crates/omola-core/src/mat.rs",
+        "crates/omola-cli/src/results.rs"
+      ],
+      "test_ids": [
+        "result:D10-omc-mat-csv"
+      ],
+      "mapping_status": "partial",
+      "reference_measurement": "not_measured",
+      "version_availability": "unconfirmed",
+      "arguments": null,
+      "returns": null,
+      "limitations": "Historical OMC exact sample/event evidence; native format roundtrip unmeasured."
+    },
+    {
+      "id": "mat-dsres",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D10",
+      "issue": 190,
+      "kind": "format",
+      "name": "MAT payload with .dsres suffix",
+      "source_ids": [
+        "roadmap",
+        "results"
+      ],
+      "implementation": [
+        "crates/omola-core/src/mat.rs",
+        "crates/omola-cli/src/results.rs"
+      ],
+      "test_ids": [
+        "result:D10-mat-backed-dsres"
+      ],
+      "mapping_status": "partial",
+      "reference_measurement": "not_measured",
+      "version_availability": "unconfirmed",
+      "arguments": null,
+      "returns": null,
+      "limitations": "Not proprietary DSRES decoding."
+    },
+    {
+      "id": "trajectory-api",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D11",
+      "issue": 191,
+      "kind": "command",
+      "name": "Trajectory window/sample/query",
+      "source_ids": [
+        "roadmap",
+        "results"
+      ],
+      "implementation": [
+        "crates/omola-core/src/mat.rs",
+        "crates/omola-cli/src/results.rs"
+      ],
+      "test_ids": [
+        "result:D11-native-query"
+      ],
+      "mapping_status": "partial",
+      "reference_measurement": "not_measured",
+      "version_availability": "unconfirmed",
+      "arguments": [
+        "time",
+        "interpolation",
+        "event side"
+      ],
+      "returns": "Omola samples including repeated event rows",
+      "limitations": "Omola API only; native readTrajectory signatures unverified."
+    },
+    {
+      "id": "trajectory-gui",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D11",
+      "issue": 191,
+      "kind": "gui",
+      "name": "Query CSV from results",
+      "source_ids": [
+        "roadmap",
+        "results"
+      ],
+      "implementation": [
+        "crates/omola-gui/src/app/dialogs.rs",
+        "crates/omola-gui/src/ui/dialogs.rs"
+      ],
+      "test_ids": [
+        "result:D11-gui-query"
+      ],
+      "mapping_status": "partial",
+      "reference_measurement": "not_measured",
+      "version_availability": "unconfirmed",
+      "arguments": null,
+      "returns": null,
+      "limitations": "Application-state/OMC worker evidence, no physical native chooser or Dymola test."
+    },
+    {
+      "id": "session-error-query",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D14",
+      "issue": 194,
+      "kind": "command",
+      "name": "getLastError",
+      "source_ids": [
+        "roadmap",
+        "bridge"
+      ],
+      "implementation": [],
+      "test_ids": [],
+      "mapping_status": "not_supported",
+      "reference_measurement": "not_measured",
+      "version_availability": "unconfirmed",
+      "arguments": [],
+      "returns": "Native return unverified",
+      "limitations": "No persistent simulator session; errors attached to operation."
+    },
+    {
+      "id": "sweep-final-values",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D15",
+      "issue": 195,
+      "kind": "return",
+      "name": "simulateMultiExtendedModel",
+      "source_ids": [
+        "roadmap",
+        "bridge"
+      ],
+      "implementation": [
+        "crates/omola-cli/src/bridge.rs",
+        "crates/omola-cli/src/sweep.rs"
+      ],
+      "test_ids": [
+        "fixture:first-order-sweep"
+      ],
+      "mapping_status": "partial",
+      "reference_measurement": "not_measured",
+      "version_availability": "unconfirmed",
+      "arguments": [
+        "initialNames",
+        "initialValues",
+        "finalNames"
+      ],
+      "returns": "Omola sweep.json with final_values/final_time",
+      "limitations": "Omola summary preserves requested order and row failures, not native return matrix."
+    },
+    {
+      "id": "run-script",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D16",
+      "issue": 196,
+      "kind": "command",
+      "name": "MOS script subset",
+      "source_ids": [
+        "roadmap",
+        "bridge"
+      ],
+      "implementation": [
+        "crates/omola-cli/src/bridge.rs",
+        "crates/omola-cli/src/script.rs"
+      ],
+      "test_ids": [
+        "fixture:bouncing-ball-run-script"
+      ],
+      "mapping_status": "partial",
+      "reference_measurement": "not_measured",
+      "version_availability": "unconfirmed",
+      "arguments": [
+        "cd",
+        "openModel",
+        "checkModel",
+        "translateModel",
+        "simulateModel",
+        "plot",
+        "exportPlotAsImage",
+        "exit"
+      ],
+      "returns": "Boolean per command; diagnostic and exit code",
+      "limitations": "Limited call grammar; no persistent runtime or general control flow."
+    },
+    {
+      "id": "pinned-project",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D17",
+      "issue": 197,
+      "kind": "format",
+      "name": "Omola project schema and exact dependencies",
+      "source_ids": [
+        "roadmap",
+        "project"
+      ],
+      "implementation": [
+        "crates/omola-cli/src/project.rs"
+      ],
+      "test_ids": [],
+      "mapping_status": "partial",
+      "reference_measurement": "not_measured",
+      "version_availability": "unconfirmed",
+      "arguments": null,
+      "returns": null,
+      "limitations": "Omola schema, no native Dymola project import guarantee."
+    },
+    {
+      "id": "documentation-view",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D20",
+      "issue": 200,
+      "kind": "gui",
+      "name": "Documentation display",
+      "source_ids": [
+        "roadmap",
+        "gui"
+      ],
+      "implementation": [
+        "crates/omola-gui/src/ui/doc_view.rs",
+        "crates/omola-gui/src/html.rs"
+      ],
+      "test_ids": [],
+      "mapping_status": "partial",
+      "reference_measurement": "not_measured",
+      "version_availability": "unconfirmed",
+      "arguments": null,
+      "returns": null,
+      "limitations": "Read-only documentation; rich text editing not implemented."
+    },
+    {
+      "id": "export-plot",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D21",
+      "issue": 201,
+      "kind": "command",
+      "name": "exportPlotAsImage",
+      "source_ids": [
+        "roadmap",
+        "bridge"
+      ],
+      "implementation": [
+        "crates/omola-cli/src/bridge.rs",
+        "crates/omola-cli/src/script.rs"
+      ],
+      "test_ids": [
+        "fixture:bouncing-ball-run-script"
+      ],
+      "mapping_status": "partial",
+      "reference_measurement": "not_measured",
+      "version_availability": "unconfirmed",
+      "arguments": [
+        "fileName",
+        "id"
+      ],
+      "returns": "Omola SVG artifact",
+      "limitations": "SVG only; id=-1, no native formats or window state."
+    },
+    {
+      "id": "plot-command",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D21",
+      "issue": 201,
+      "kind": "command",
+      "name": "plot",
+      "source_ids": [
+        "roadmap",
+        "bridge"
+      ],
+      "implementation": [
+        "crates/omola-cli/src/bridge.rs",
+        "crates/omola-cli/src/script.rs"
+      ],
+      "test_ids": [
+        "fixture:bouncing-ball-run-script"
+      ],
+      "mapping_status": "partial",
+      "reference_measurement": "not_measured",
+      "version_availability": "unconfirmed",
+      "arguments": [
+        "y"
+      ],
+      "returns": "Omola remembers plot variables",
+      "limitations": "Scripting route y vs time only; GUI state not native session."
+    },
+    {
+      "id": "r1-leo",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D23",
+      "issue": 203,
+      "kind": "gui",
+      "name": "LEO assistant (beta; 3DEXPERIENCE integration required)",
+      "source_ids": [
+        "ds-r1",
+        "roadmap"
+      ],
+      "implementation": [],
+      "test_ids": [],
+      "mapping_status": "unclassified",
+      "reference_measurement": "not_measured",
+      "version_availability": "vendor_announced",
+      "arguments": null,
+      "returns": null,
+      "limitations": "Vendor announces feature; exact Omola implementation, options and test scope not classified."
+    },
+    {
+      "id": "linearize",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D24",
+      "issue": 204,
+      "kind": "command",
+      "name": "linearizeModel",
+      "source_ids": [
+        "roadmap",
+        "bridge"
+      ],
+      "implementation": [
+        "crates/omola-cli/src/bridge.rs"
+      ],
+      "test_ids": [
+        "fixture:first-order-linearize"
+      ],
+      "mapping_status": "partial",
+      "reference_measurement": "not_measured",
+      "version_availability": "unconfirmed",
+      "arguments": [
+        "problem"
+      ],
+      "returns": "Omola A/B/C/D report",
+      "limitations": "Native time/solver/resultFile parameters and dslin.mat not mapped."
+    },
+    {
+      "id": "r1-calibration",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D25",
+      "issue": 205,
+      "kind": "gui",
+      "name": "Integrated parameter calibration",
+      "source_ids": [
+        "ds-r1",
+        "roadmap"
+      ],
+      "implementation": [],
+      "test_ids": [],
+      "mapping_status": "unclassified",
+      "reference_measurement": "not_measured",
+      "version_availability": "vendor_announced",
+      "arguments": null,
+      "returns": null,
+      "limitations": "Vendor announces feature; exact Omola implementation, options and test scope not classified."
+    },
+    {
+      "id": "r1-fmu-optimization",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D25",
+      "issue": 205,
+      "kind": "gui",
+      "name": "Dynamic FMU optimization (beta)",
+      "source_ids": [
+        "ds-r1",
+        "roadmap"
+      ],
+      "implementation": [],
+      "test_ids": [],
+      "mapping_status": "unclassified",
+      "reference_measurement": "not_measured",
+      "version_availability": "vendor_announced",
+      "arguments": null,
+      "returns": null,
+      "limitations": "Vendor announces feature; exact Omola implementation, options and test scope not classified."
+    },
+    {
+      "id": "r1-grouped-sweeps",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D25",
+      "issue": 205,
+      "kind": "gui",
+      "name": "Grouped sweep parameters",
+      "source_ids": [
+        "ds-r1",
+        "roadmap"
+      ],
+      "implementation": [],
+      "test_ids": [],
+      "mapping_status": "unclassified",
+      "reference_measurement": "not_measured",
+      "version_availability": "vendor_announced",
+      "arguments": null,
+      "returns": null,
+      "limitations": "Vendor announces feature; exact Omola implementation, options and test scope not classified."
+    },
+    {
+      "id": "fmi-2-export",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D26",
+      "issue": 206,
+      "kind": "format",
+      "name": "FMI 2.0 ME/CS export",
+      "source_ids": [
+        "roadmap",
+        "ds-fmi",
+        "fmi"
+      ],
+      "implementation": [
+        "crates/omola-cli/src/fmi.rs"
+      ],
+      "test_ids": [],
+      "mapping_status": "partial",
+      "reference_measurement": "not_measured",
+      "version_availability": "unconfirmed",
+      "arguments": null,
+      "returns": null,
+      "limitations": "OMC-generated archives; no native Dymola cross-tool or external master equivalence."
+    },
+    {
+      "id": "fmi-2-import",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D26",
+      "issue": 206,
+      "kind": "format",
+      "name": "FMI 2.0 ME import",
+      "source_ids": [
+        "roadmap",
+        "ds-fmi",
+        "fmi"
+      ],
+      "implementation": [
+        "crates/omola-cli/src/fmi.rs"
+      ],
+      "test_ids": [],
+      "mapping_status": "partial",
+      "reference_measurement": "not_measured",
+      "version_availability": "unconfirmed",
+      "arguments": null,
+      "returns": null,
+      "limitations": "Experimental OMC import, no wrapper numerical equivalence."
+    },
+    {
+      "id": "r1-efmi",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D27",
+      "issue": 207,
+      "kind": "format",
+      "name": "Integrated eFMI generation",
+      "source_ids": [
+        "ds-r1",
+        "roadmap"
+      ],
+      "implementation": [],
+      "test_ids": [],
+      "mapping_status": "unclassified",
+      "reference_measurement": "not_measured",
+      "version_availability": "vendor_announced",
+      "arguments": null,
+      "returns": null,
+      "limitations": "Vendor announces feature; exact Omola implementation, options and test scope not classified."
+    },
+    {
+      "id": "r1-libraries",
+      "target_id": "dymola-2026x-r1-windows",
+      "domain": "D28",
+      "issue": 208,
+      "kind": "library",
+      "name": "Release-specific library changes",
+      "source_ids": [
+        "ds-r1",
+        "roadmap"
+      ],
+      "implementation": [],
+      "test_ids": [],
+      "mapping_status": "unclassified",
+      "reference_measurement": "not_measured",
+      "version_availability": "vendor_announced",
+      "arguments": null,
+      "returns": null,
+      "limitations": "Vendor announces feature; exact Omola implementation, options and test scope not classified."
+    }
+  ]
+}
