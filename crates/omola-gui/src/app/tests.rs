@@ -1565,8 +1565,13 @@ fn save_in_model_needs_a_user_model_and_queues_one_edit() {
 #[test]
 fn sweep_value_text_is_short() {
     assert_eq!(sweep_value_text(0.0), "0");
+    assert_eq!(sweep_value_text(-0.0), "-0");
+    assert_eq!(
+        sweep_value_text(-0.0).parse::<f64>().unwrap().to_bits(),
+        (-0.0f64).to_bits()
+    );
     assert_eq!(sweep_value_text(0.5), "0.5");
-    assert_eq!(sweep_value_text(0.1 + 0.2), "0.3");
+    assert_eq!(sweep_value_text(0.1 + 0.2), "0.30000000000000004");
     assert_eq!(sweep_value_text(-2.0), "-2");
     assert_eq!(sweep_value_text(10.0), "10");
 }
@@ -2670,4 +2675,264 @@ fn matching_edit_event_never_retargets_a_different_document_id() {
     app.handle_events();
     assert!(app.pending_edit.is_none());
     assert_eq!(app.documents[0].text, original);
+}
+
+#[test]
+fn startup_doctor_never_steals_navigation_and_terminal_failure_releases_it() {
+    let (worker, events, jobs) = Worker::replay_events();
+    let mut app = OmolaApp::with_worker(worker);
+    // The startup route queues Doctor without the user's follow-view intent.
+    app.doctor_pending = app.worker.try_submit(Job::Doctor);
+    assert!(matches!(jobs.try_recv(), Ok(Job::Doctor)));
+    app.docks.bottom = false;
+    app.bottom_pane = BottomPane::Commands;
+    app.log_tab = LogTab::Syntax;
+    assert!(!app.can_locate_omc());
+    events
+        .send(Event::DoctorFinished(Err("test failure".into())))
+        .unwrap();
+    app.handle_events();
+    assert!(app.can_locate_omc());
+    assert!(!app.docks.bottom);
+    assert_eq!(app.bottom_pane, BottomPane::Commands);
+    assert_eq!(app.log_tab, LogTab::Syntax);
+    assert!(app
+        .logs
+        .iter()
+        .any(|entry| entry.text == "test failure" && entry.tab == LogTab::Version));
+}
+
+fn take_parameter_request(
+    jobs: &std::sync::mpsc::Receiver<Job>,
+    expected_class: &str,
+) -> RequestId {
+    jobs.try_iter()
+        .find_map(|job| match job {
+            Job::LoadParameters {
+                request_id,
+                class,
+                component,
+                ..
+            } => {
+                assert_eq!(class, expected_class);
+                assert_eq!(component, "x");
+                Some(request_id)
+            }
+            _ => None,
+        })
+        .expect("worker received parameter request")
+}
+
+fn parameter_test_rows(value: &str) -> Vec<crate::instance::ParamRow> {
+    vec![crate::instance::ParamRow {
+        name: "k".into(),
+        type_name: "Real".into(),
+        default_value: Some("1".into()),
+        current_value: Some(value.into()),
+        unit: String::new(),
+        comment: String::new(),
+        choices: vec![],
+    }]
+}
+
+#[test]
+fn late_parameter_response_cannot_populate_or_submit_another_models_same_named_component() {
+    let (worker, events, jobs) = Worker::replay_events();
+    let mut app = OmolaApp::with_worker(worker);
+    app.documents.push(Document::new_untitled(
+        "model A\n  Modelica.Blocks.Sources.Constant x;\nend A;",
+    ));
+    app.documents.push(Document::new_untitled(
+        "model B\n  Modelica.Blocks.Math.Gain x;\nend B;",
+    ));
+    app.refresh_outline();
+    app.open_parameter_dialog("A", "x", "Modelica.Blocks.Sources.Constant");
+    let a = take_parameter_request(&jobs, "A");
+    let stale_dialog = app.parameter_dialog.clone().unwrap();
+    app.open_parameter_dialog("B", "x", "Modelica.Blocks.Math.Gain");
+    let b = take_parameter_request(&jobs, "B");
+    assert_ne!(a, b);
+    for result in [Ok(parameter_test_rows("987")), Err("A failed".into())] {
+        events
+            .send(Event::Parameters {
+                request_id: a,
+                class: "A".into(),
+                component: "x".into(),
+                result,
+            })
+            .unwrap();
+        app.handle_events();
+        let current = app.parameter_dialog.as_ref().unwrap();
+        assert_eq!(current.class, "B");
+        assert!(current.rows.is_none());
+        assert!(current.error.is_none());
+    }
+    app.submit_parameter_dialog(stale_dialog);
+    assert!(app.pending_edit.is_none());
+    events
+        .send(Event::Parameters {
+            request_id: b,
+            class: "B".into(),
+            component: "x".into(),
+            result: Ok(parameter_test_rows("2")),
+        })
+        .unwrap();
+    app.handle_events();
+    assert_eq!(app.parameter_dialog.as_ref().unwrap().values, ["2"]);
+    let mut edited = app.parameter_dialog.clone().unwrap();
+    edited.values[0] = "3".into();
+    app.parameter_dialog = Some(edited.clone());
+    // A duplicate reply, even for the same request, must not erase typed values.
+    events
+        .send(Event::Parameters {
+            request_id: b,
+            class: "B".into(),
+            component: "x".into(),
+            result: Ok(parameter_test_rows("999")),
+        })
+        .unwrap();
+    app.handle_events();
+    assert_eq!(app.parameter_dialog.as_ref().unwrap().values, ["3"]);
+    app.submit_parameter_dialog(edited);
+    assert!(app.parameter_dialog.is_none());
+    let edit = jobs
+        .try_iter()
+        .find_map(|job| match job {
+            Job::EditModel {
+                class,
+                doc_text,
+                ops,
+                ..
+            } => Some((class, doc_text, ops)),
+            _ => None,
+        })
+        .expect("actual edit queued");
+    assert_eq!(edit.0, "B");
+    assert!(edit.1.contains("Blocks.Math.Gain"));
+    assert!(
+        matches!(edit.2.as_slice(),[EditOp::SetModifier{path,value:Some(value)}] if path=="x.k" && value=="3")
+    );
+}
+
+#[test]
+fn parameter_rerequest_cancel_and_reopen_reject_old_success_and_failure() {
+    let (worker, events, jobs) = Worker::replay_events();
+    let mut app = OmolaApp::with_worker(worker);
+    let source = "model A\n  Modelica.Blocks.Math.Gain x;\nend A;";
+    app.documents.push(Document::new_untitled(source));
+    app.refresh_outline();
+    app.open_parameter_dialog("A", "x", "Modelica.Blocks.Math.Gain");
+    let first = take_parameter_request(&jobs, "A");
+    app.open_parameter_dialog("A", "x", "Modelica.Blocks.Math.Gain");
+    let second = take_parameter_request(&jobs, "A");
+    assert_ne!(first, second);
+    events
+        .send(Event::Parameters {
+            request_id: first,
+            class: "A".into(),
+            component: "x".into(),
+            result: Err("stale error".into()),
+        })
+        .unwrap();
+    app.handle_events();
+    assert!(app.parameter_dialog.as_ref().unwrap().error.is_none());
+    app.parameter_dialog = None; // Cancel.
+    events
+        .send(Event::Parameters {
+            request_id: second,
+            class: "A".into(),
+            component: "x".into(),
+            result: Ok(parameter_test_rows("987")),
+        })
+        .unwrap();
+    app.handle_events();
+    assert!(app.parameter_dialog.is_none());
+    app.open_parameter_dialog("A", "x", "Modelica.Blocks.Math.Gain");
+    let third = take_parameter_request(&jobs, "A");
+    app.close_document(0);
+    assert!(app.parameter_dialog.is_none());
+    app.documents.push(Document::new_untitled(source));
+    app.refresh_outline();
+    app.open_parameter_dialog("A", "x", "Modelica.Blocks.Math.Gain");
+    let fourth = take_parameter_request(&jobs, "A");
+    assert_ne!(third, fourth);
+    events
+        .send(Event::Parameters {
+            request_id: third,
+            class: "A".into(),
+            component: "x".into(),
+            result: Ok(parameter_test_rows("987")),
+        })
+        .unwrap();
+    app.handle_events();
+    assert!(app.parameter_dialog.as_ref().unwrap().rows.is_none());
+    events
+        .send(Event::Parameters {
+            request_id: fourth,
+            class: "A".into(),
+            component: "x".into(),
+            result: Err("current error".into()),
+        })
+        .unwrap();
+    app.handle_events();
+    assert_eq!(
+        app.parameter_dialog.as_ref().unwrap().error.as_deref(),
+        Some("current error")
+    );
+}
+
+#[test]
+fn parameter_submit_requires_live_source_revision_and_preserves_input_on_busy_worker() {
+    let (worker, events, jobs) = Worker::replay_events();
+    let mut app = OmolaApp::with_worker(worker);
+    let source = "model A\n  Modelica.Blocks.Math.Gain x;\nend A;";
+    app.documents.push(Document::new_untitled(source));
+    app.refresh_outline();
+    app.open_parameter_dialog("A", "x", "Modelica.Blocks.Math.Gain");
+    let id = take_parameter_request(&jobs, "A");
+    events
+        .send(Event::Parameters {
+            request_id: id,
+            class: "A".into(),
+            component: "x".into(),
+            result: Ok(parameter_test_rows("2")),
+        })
+        .unwrap();
+    app.handle_events();
+    let mut edited = app.parameter_dialog.clone().unwrap();
+    edited.values[0] = "3".into();
+    assert!(app.apply_edit("A", vec![]));
+    let busy = take_edit_request(&jobs);
+    app.submit_parameter_dialog(edited.clone());
+    assert_eq!(app.parameter_dialog.as_ref().unwrap().values, ["3"]);
+    assert_eq!(app.pending_edit.as_ref().unwrap().request_id, busy);
+    events
+        .send(Event::ModelEdited {
+            request_id: busy,
+            class: "A".into(),
+            result: Err("cancelled".into()),
+        })
+        .unwrap();
+    app.handle_events();
+    app.documents[0].text.push_str("\n// changed");
+    app.user_text_changed(0);
+    assert!(app.parameter_dialog.is_none());
+    app.submit_parameter_dialog(edited);
+    assert!(app.pending_edit.is_none());
+    assert!(!jobs.try_iter().any(|j| matches!(j, Job::EditModel { .. })));
+}
+
+#[test]
+fn parameter_dialog_worker_stopped_does_not_offer_an_edit() {
+    let (worker, _events, jobs) = Worker::replay_events();
+    drop(jobs);
+    let mut app = OmolaApp::with_worker(worker);
+    app.documents
+        .push(Document::new_untitled("model A\n  Real x;\nend A;"));
+    app.refresh_outline();
+    app.open_parameter_dialog("A", "x", "Real");
+    let dialog = app.parameter_dialog.clone().unwrap();
+    assert!(dialog.rows.is_none());
+    assert!(dialog.error.unwrap().contains("worker stopped"));
+    assert!(app.pending_edit.is_none());
 }

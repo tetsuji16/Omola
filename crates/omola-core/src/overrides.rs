@@ -5,15 +5,20 @@ use crate::{BackendError, CommandResult};
 use quick_xml::{events::Event, Reader};
 use std::{collections::HashMap, path::Path};
 
-// Only simple numeric array subscripts are supported by the current comma-
-// delimited transport; reject expressions and multidimensional names.
+// The pinned OMC runtime treats commas inside one array subscript as part
+// of the scalar name. Only positive literal indices are supported; no slices,
+// nested expressions, quoted identifiers or space-normalization.
 pub(crate) fn validate_name(name: &str) -> Result<(), ()> {
     for part in name.split('.') {
         let (ident, index) = part.split_once('[').unwrap_or((part, ""));
         crate::validate_class(ident).map_err(|_| ())?;
         if part.contains('[') {
             let index = index.strip_suffix(']').ok_or(())?;
-            if index.is_empty() || !index.bytes().all(|c| c.is_ascii_digit()) {
+            if !index.split(',').all(|index| {
+                !index.is_empty()
+                    && index.bytes().all(|c| c.is_ascii_digit())
+                    && index.parse::<usize>().is_ok_and(|value| value > 0)
+            }) {
                 return Err(());
             }
         }
@@ -264,6 +269,34 @@ pub(crate) fn verify<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn multidimensional_names_keep_exact_literal_components() {
+        for name in [
+            "weights[1,2]",
+            "parts[1,2].weights[3,4,5]",
+            "part.k",
+            "weights[1]",
+        ] {
+            assert!(validate_name(name).is_ok(), "{name}");
+        }
+        for name in [
+            "weights[1,,2]",
+            "weights[0,2]",
+            "weights[1, 2]",
+            "weights[1,:]",
+            "weights[1,2][3]",
+            "weights[1,a]",
+            "weights[1,18446744073709551616]",
+            "weights[1,2].",
+            "weights[1,2]junk",
+        ] {
+            assert!(validate_name(name).is_err(), "{name}");
+        }
+        let entries =
+            crate::split_override_list("parts[1,2].weights[3,4,5]=7.5e0,k=2", "test").unwrap();
+        assert_eq!(entries, ["parts[1,2].weights[3,4,5]=7.5e0", "k=2"]);
+    }
+
     #[test]
     fn decimal_transport_is_exact_and_preserves_signed_zero() {
         for (input, expected) in [

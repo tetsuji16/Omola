@@ -30,8 +30,15 @@ pub fn value_at(time: &[f64], values: &[f64], t: f64) -> Option<f64> {
     if t1 <= t0 {
         return Some(values[lo]);
     }
-    let f = (t - t0) / (t1 - t0);
-    Some(values[lo] + (values[hi] - values[lo]) * f)
+    let f = omola_core::plot::axis_fraction(t, t0, t1);
+    let (a, b) = (values[lo], values[hi]);
+    if a.is_finite() && b.is_finite() {
+        // Convex interpolation for finite values even when the mathematical
+        // span exceeds f64::MAX; preserve decreasing series as well.
+        Some(omola_core::plot::finite_lerp(a, b, f))
+    } else {
+        Some(a + (b - a) * f)
+    }
 }
 
 /// The time range of a result, or `None` when it has no samples.
@@ -52,6 +59,22 @@ mod tests {
         assert_eq!(value_at(&time, &values, 0.5), Some(5.0));
         assert_eq!(value_at(&time, &values, 1.25), Some(12.5));
         assert_eq!(value_at(&time, &values, 1.0), Some(10.0));
+    }
+
+    #[test]
+    fn extreme_finite_cursor_interpolation_does_not_overflow() {
+        let time = [-1e308, 1e308];
+        assert_eq!(value_at(&time, &[-1e308, 1e308], 0.0), Some(0.0));
+        assert_eq!(value_at(&time, &[1e308, -1e308], 0.0), Some(0.0));
+        assert_eq!(value_at(&time, &[0.0, 20.0], 0.0), Some(10.0));
+        // Preserve the directed fraction: 1.0 - 1e-20 rounds to one.
+        for (values, expected) in [([1.0, -1e308], -1e288), ([-1.0, 1e308], 1e288)] {
+            let actual = value_at(&[0.0, 1.0], &values, 1e-20).unwrap();
+            assert!(
+                (actual / expected - 1.0).abs() < 1e-14,
+                "{actual}, {expected}"
+            );
+        }
     }
 
     #[test]
