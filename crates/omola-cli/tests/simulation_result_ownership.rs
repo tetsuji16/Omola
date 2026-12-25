@@ -340,14 +340,18 @@ fn pinned_omc_native_record_without_extra_marker_is_successful() {
 #[test]
 fn printed_result_file_rewrites_only_owned_field_and_preserves_raw_diagnostics() {
     let f = Fixture::new();
-    let output = if cfg!(windows) {
-        "display space/Probe"
+    let output_dir = if cfg!(windows) {
+        "display space"
     } else {
-        "display quote\" slash\\ tab\t/Probe"
+        "display quote\" slash\\ tab\t"
     };
-    let actual = f.simulate("display-alias", output);
+    // Deliberately pass a forward slash to exercise mixed path separators on Windows.
+    let output = format!("{output_dir}/Probe");
+    let actual = f.simulate("display-alias", &output);
     assert!(actual.status.success(), "{actual:?}");
-    let result = f.dir.join(format!("{output}_res.csv"));
+    // The published file has a native separator before its basename. Construct
+    // the expected destination from independent path components, not the CLI spelling.
+    let result = f.dir.join(output_dir).join("Probe_res.csv");
     let metadata = result.with_extension("json");
     assert_eq!(fs::read(&result).unwrap(), b"time,x\n0,0\n1,0\n");
     let json: serde_json::Value = serde_json::from_slice(&fs::read(&metadata).unwrap()).unwrap();
