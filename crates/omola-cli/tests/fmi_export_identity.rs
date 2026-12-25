@@ -73,7 +73,8 @@ fn main() {
     if arg=="--version" {println!("Fake OMC 1.27.1");return;}
     let script=fs::read_to_string(arg).unwrap();
     let expected=env::var("FAKE_TYPE").unwrap();
-    assert!(script.contains(&format!("buildModelFMU(FmiLinear, version=\"2.0\", fmuType=\"{expected}\"")));
+    let version=env::var("FAKE_VERSION").unwrap();
+    assert!(script.contains(&format!("buildModelFMU(FmiLinear, version=\"{version}\", fmuType=\"{expected}\"")));
     let prefix=script.split("fileNamePrefix=\"").nth(1).unwrap().split('\"').next().unwrap();
     let cwd=env::current_dir().unwrap();
     let marker=PathBuf::from(env::var_os("FAKE_MARKER").unwrap());
@@ -103,11 +104,22 @@ fn main() {
         Self { dir, backend }
     }
     fn command(&self, name: &str, requested: &str, artifact: &str, marker: &str) -> Command {
+        self.command_version(name, "2.0", requested, artifact, marker)
+    }
+    fn command_version(
+        &self,
+        name: &str,
+        version: &str,
+        requested: &str,
+        artifact: &str,
+        marker: &str,
+    ) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_omola"));
         command
             .current_dir(&self.dir)
             .env("OMOLA_OMC", &self.backend)
             .env("FAKE_TYPE", requested)
+            .env("FAKE_VERSION", version)
             .env("FAKE_ARTIFACT", self.dir.join(artifact))
             .env("FAKE_MARKER", self.dir.join(marker))
             .args([
@@ -118,7 +130,7 @@ fn main() {
                 "--class",
                 "FmiLinear",
                 "--version",
-                "2.0",
+                version,
                 "--type",
                 requested,
                 "--output",
@@ -758,4 +770,151 @@ fn streaming_descriptor_matches_central_crc_sizes_and_bounds() {
             }
         }
     }
+}
+
+#[test]
+fn fmi1_model_exchange_uses_legacy_root_identity_and_not_fmi2_interface_tags() {
+    let f = Fixture::new();
+    // FMI for Model Exchange 1.0 §3.1 (root modelIdentifier, not a
+    // ModelExchange child): https://fmi-standard.org/assets/releases/FMI_for_ModelExchange_v1.0.pdf#page=28
+    // The stand-in binary is not executed or represented as an actual FMU run.
+    let root = r#"<fmiModelDescription fmiVersion="1.0" modelName="FmiLinear" modelIdentifier="FmiLinear" guid="{00000000-0000-0000-0000-000000000000}" numberOfContinuousStates="1" numberOfEventIndicators="0">"#;
+    let variables = r#"<ModelVariables><ScalarVariable name="x" valueReference="0" causality="output" variability="continuous"><Real start="2" fixed="true"/></ScalarVariable></ModelVariables>"#;
+    let end = "</fmiModelDescription>";
+    let me = format!("{root}{variables}{end}");
+    let desc = "modelDescription.xml";
+    let binary = "binaries/linux64/FmiLinear.so";
+    let path = f.dir.join("legacy-me.zip");
+    description_archive(&path, &me, &[desc, binary], false);
+    let validation = validate_command(&path);
+    assert!(validation.status.success(), "{validation:?}");
+    let out = String::from_utf8_lossy(&validation.stdout);
+    assert!(out.contains("FMI version: 1.0"));
+    assert!(out.contains("Interfaces: Model Exchange"));
+    let export = f
+        .command_version(
+            "legacy-me.fmu",
+            "1.0",
+            "me",
+            "legacy-me.zip",
+            "legacy-me.marker",
+        )
+        .output()
+        .unwrap();
+    assert!(export.status.success(), "{export:?}");
+    assert_eq!(
+        fs::read(f.dir.join("legacy-me.fmu")).unwrap(),
+        fs::read(&path).unwrap()
+    );
+    let meta: serde_json::Value =
+        serde_json::from_slice(&fs::read(f.dir.join("legacy-me.json")).unwrap()).unwrap();
+    assert_eq!(meta["fmi_version"], "1.0");
+    assert_eq!(meta["fmu_type"], "me");
+    assert_eq!(
+        meta["build_options"],
+        serde_json::json!(["version=1.0", "fmuType=me"])
+    );
+    f.assert_clean("legacy-me.marker");
+
+    let unsupported = [
+        (
+            me.replace(" modelIdentifier=\"FmiLinear\"", ""),
+            "root modelIdentifier",
+        ),
+        (
+            me.replace("modelIdentifier=\"FmiLinear\"", "modelIdentifier=\"\""),
+            "C identifier",
+        ),
+        (
+            me.replace(
+                "modelIdentifier=\"FmiLinear\"",
+                "modelIdentifier=\"1-invalid\"",
+            ),
+            "C identifier",
+        ),
+        (
+            format!(
+                r#"{root}{variables}<Implementation><CoSimulation_StandAlone/></Implementation>{end}"#
+            ),
+            "Co-Simulation Implementation is unsupported",
+        ),
+        (
+            format!(
+                r#"{root}{variables}<Implementation><CoSimulation_Tool/></Implementation>{end}"#
+            ),
+            "Co-Simulation Implementation is unsupported",
+        ),
+        (
+            format!(r#"{root}{variables}<ModelExchange modelIdentifier="FmiLinear"/>{end}"#),
+            "later-version interface",
+        ),
+        (
+            format!(r#"{root}{variables}<CoSimulation modelIdentifier="FmiLinear"/>{end}"#),
+            "later-version interface",
+        ),
+    ];
+    for (i, (xml, expected)) in unsupported.iter().enumerate() {
+        let input = format!("legacy-invalid-{i}.zip");
+        let output = format!("legacy-invalid-{i}.fmu");
+        let marker = format!("legacy-invalid-{i}.marker");
+        let file = f.dir.join(&input);
+        description_archive(&file, xml, &[desc, binary], false);
+        let static_result = validate_command(&file);
+        assert!(!static_result.status.success(), "{static_result:?}");
+        assert!(
+            String::from_utf8_lossy(&static_result.stderr).contains(expected),
+            "{static_result:?}"
+        );
+        let exported = f
+            .command_version(&output, "1.0", "me", &input, &marker)
+            .output()
+            .unwrap();
+        f.assert_unpublished(&output, &exported);
+        assert!(
+            String::from_utf8_lossy(&exported.stderr).contains(expected),
+            "{exported:?}"
+        );
+        assert!(f.dir.join(&marker).is_file());
+        f.assert_clean(&marker);
+    }
+    // Preserve existing supported selectors and version mismatch behavior.
+    for kind in ["cs", "me_cs"] {
+        let output = format!("legacy-{kind}.fmu");
+        let marker = format!("legacy-{kind}.marker");
+        let rejected = f
+            .command_version(&output, "1.0", kind, "legacy-me.zip", &marker)
+            .output()
+            .unwrap();
+        f.assert_unpublished(&output, &rejected);
+        assert!(!f.dir.join(&marker).exists());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("supports Model Exchange only"));
+    }
+    let rejected = f
+        .command_version(
+            "wrong-version.fmu",
+            "1.0",
+            "me",
+            "me.zip",
+            "wrong-version.marker",
+        )
+        .output()
+        .unwrap();
+    f.assert_unpublished("wrong-version.fmu", &rejected);
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("identity mismatch"));
+    let imported = Command::new(env!("CARGO_BIN_EXE_omola"))
+        .current_dir(&f.dir)
+        .env("OMOLA_OMC", &f.backend)
+        .args([
+            "fmi",
+            "import",
+            "--file",
+            "legacy-me.fmu",
+            "--output-dir",
+            "legacy-import",
+        ])
+        .output()
+        .unwrap();
+    assert!(!imported.status.success(), "{imported:?}");
+    assert!(String::from_utf8_lossy(&imported.stderr).contains("only for FMI 2.0 Model Exchange"));
+    assert!(!f.dir.join("legacy-import").exists());
 }
