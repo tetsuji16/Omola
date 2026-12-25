@@ -301,6 +301,18 @@ impl Parser<'_> {
                             function: name,
                             arguments: Vec::new(),
                         },
+                        // Dymola's documented conversion scripts use bare clear
+                        // on its own line, without a semicolon. Do not accept
+                        // arbitrary bare commands or same-line arguments.
+                        Some(Token::Ident(_))
+                            if matches!(name.as_str(), "clear" | "Dymola.clear")
+                                && self.line() > line =>
+                        {
+                            StatementKind::Call {
+                                function: name,
+                                arguments: Vec::new(),
+                            }
+                        }
                         Some(other) => {
                             return Err(syntax_error(
                                 self.file,
@@ -500,6 +512,11 @@ const SIGNATURES: &[Signature] = &[
     Signature {
         name: "openModel",
         positional: &["path", "mustRead", "changeDirectory"],
+        named_only: &[],
+    },
+    Signature {
+        name: "clear",
+        positional: &[],
         named_only: &[],
     },
     Signature {
@@ -882,6 +899,15 @@ impl Session {
         }
     }
 
+    /// Detach only this script's remembered sources and views. The working
+    /// directory and all user files remain intact. OMC is invoked afresh for
+    /// model commands, and standard libraries are still inferred lazily.
+    fn clear(&mut self) {
+        self.opened.clear();
+        self.last_result = None;
+        self.plot = None;
+    }
+
     fn resolve(&self, path: &str) -> PathBuf {
         let path = Path::new(path);
         if path.is_absolute() {
@@ -932,6 +958,12 @@ fn execute(
     let invalid = Refusal::Invalid;
     match function {
         "exit" => Ok(Outcome::Exit),
+        "clear" => {
+            session.clear();
+            Ok(Outcome::Done(true, vec![
+                "cleared opened models, result and plot references; files and working directory unchanged".into()
+            ]))
+        }
         "cd" => match bound.string("dir").map_err(invalid)? {
             None => Ok(Outcome::Done(
                 true,
@@ -1467,6 +1499,64 @@ exit()
     }
 
     #[test]
+    fn clear_only_accepts_a_bare_line_or_no_arguments() {
+        let statements = parse(
+            "s.mos",
+            "clear\n// comment\nopenModel(\"a.mo\"); Dymola.clear(); clear;",
+        )
+        .unwrap();
+        assert_eq!(statements.len(), 4);
+        assert_eq!(statements[0].line, 1);
+        assert_eq!(call(&statements[0]), ("clear", &[][..]));
+        assert_eq!(call(&statements[2]), ("Dymola.clear", &[][..]));
+        assert!(parse("s.mos", "clear openModel(\"a.mo\");").is_err());
+        assert!(parse("s.mos", "clear \"a.mo\";").is_err());
+        assert!(parse("s.mos", "unknown\nopenModel(\"a.mo\");").is_err());
+    }
+
+    #[test]
+    fn clear_discards_only_own_session_references_without_touching_disk() {
+        let dir = temp_dir("clear");
+        let source = dir.join("models/Ball.mo");
+        let csv = dir.join("result.csv");
+        let result_bytes = b"time,x\n0,1\n1,2\n";
+        std::fs::write(&csv, result_bytes).unwrap();
+        let mut first = Session::new(dir.clone());
+        let mut second = Session::new(dir.clone());
+        for session in [&mut first, &mut second] {
+            session.opened.push(source.clone());
+            session.last_result = Some(csv.clone());
+            assert!(run_text("plot({\"x\"});", session).0.unwrap());
+        }
+        let (result, _, _) = run_text("clear(true);", &mut first);
+        assert!(result.is_err());
+        assert_eq!(first.opened.as_slice(), std::slice::from_ref(&source));
+        assert_eq!(first.last_result.as_ref(), Some(&csv));
+        assert!(first.plot.is_some());
+        let (result, out, _) = run_text("clear(); clear;", &mut first);
+        assert!(result.unwrap());
+        assert_eq!(out, "true\ntrue\n");
+        assert_eq!(first.cwd, dir);
+        assert!(first.opened.is_empty() && first.last_result.is_none() && first.plot.is_none());
+        assert_eq!(second.opened.as_slice(), std::slice::from_ref(&source));
+        assert_eq!(second.last_result.as_ref(), Some(&csv));
+        assert!(second.plot.is_some());
+        let (result, _, err) = run_text("exportPlotAsImage(\"stale.svg\");", &mut first);
+        assert!(!result.unwrap());
+        assert!(err.contains("there is no plot to export"));
+        assert!(!dir.join("stale.svg").exists());
+        let (result, _, err) = run_text("plot({\"x\"});", &mut first);
+        assert!(!result.unwrap());
+        assert!(err.contains("no simulation result"));
+        assert_eq!(std::fs::read(&csv).unwrap(), result_bytes);
+        assert_eq!(
+            std::fs::read_to_string(&source).unwrap(),
+            "model Ball end Ball;"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_false_result_stops_the_script_and_keeps_earlier_output() {
         let dir = temp_dir("false");
         let mut session = Session::new(dir.clone());
@@ -1677,6 +1767,7 @@ exit()
             [
                 "cd",
                 "openModel",
+                "clear",
                 "checkModel",
                 "translateModel",
                 "simulateModel",

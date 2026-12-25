@@ -24,6 +24,7 @@ The script keeps a session, as Dymola does: a working directory (the process's c
 
 | Command | Arguments mapped | Behaviour |
 | --- | --- | --- |
+| `clear`, `clear()`, `clear;` | none | Detaches opened model paths, last result and plot references for this script. The working directory, source files, saved results and exports are unchanged. Reopen a user model before checking, translating or simulating it; standard Modelica library loading stays lazy. No persistent native flags or variable workspace is mapped. |
 | `cd(dir)` | `dir` | Changes the session's working directory; with no argument prints it. A missing directory returns `false`. |
 | `openModel(path, mustRead, changeDirectory)` | all | Adds the file to the session. `changeDirectory=true` (the default) changes the working directory to the file's folder. The file is parsed when a later command loads it; `mustRead` has no effect because every command reloads the opened files. |
 | `checkModel(problem, simulate)` | `problem`; `simulate=false` only | OMC `checkModel` after loading the opened files. |
@@ -48,3 +49,5 @@ Dymola's scripting service is part of its commercial tool environment. Omola's b
 ### Solver and output grid limitations
 
 An explicitly named solver is accepted only when it has a direct OpenModelica integration method mapping (DASSL, IDA, CVODE, Euler, classical RK4, or an explicit native OMC method). Names such as Heun and Radau are rejected rather than silently substituting RK4 or DASSL. Omitting the method retains the existing default. A positive output interval must divide the simulation span into whole intervals (allowing floating-point representation error). A partial final interval or independent fixed integration step is not currently supported; rejection is preferable to moving the requested sample times. See the [OpenModelica solver documentation](https://openmodelica.org/doc/OpenModelicaUsersGuide/1.26/solving.html). Native Dymola parity has not been verified.
+
+The historical vendor-authored [Dymola 5 User Manual, conversion scripts (PDF page 275)](https://people.inf.ethz.ch/fcellier/Lect/MMPS/Refs/Dymola5Manual.pdf#page=275) documents a standalone `clear` line before reopening a model. Its Clear All discussion (PDF page 134) describes resetting loaded model definitions; the [2026x vendor manual, scripting example (PDF page 126)](https://www.ltx.de/download/Dymola/DymolaFullUserManual_Dymola2026x.pdf#page=126) describes the analogous GUI reset workflow. Omola's `clear` is a deliberately scoped script-session reset, not a native Dymola process, flags or workspace reset, and never saves over or deletes user files. The specific model/result/plot detachment behavior is the Omola contract; exact Dymola 2026x Refresh 1 behavior has not been measured.

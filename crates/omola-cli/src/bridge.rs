@@ -37,7 +37,7 @@ const MAPPINGS: &[Mapping] = &[
         dymola_function: "RunScript",
         status: "partial",
         omola_equivalent: Some("omola run-script FILE.mos [--work-dir DIR]"),
-        limitation: "Runs a Dymola .mos script with Omola's own parser (the script is never passed to OMC). Supported commands: cd, openModel, checkModel, translateModel, simulateModel and exit, with literal arguments (strings, numbers, true/false, {...} arrays), positional and named arguments, // and /* */ comments. Each command prints true or false; the script stops at the first false. Any other command, assignment (such as Advanced.* settings) or argument stops the script with FILE:LINE: unsupported Dymola command. simulateModel overwrites its result file as Dymola does.",
+        limitation: "Runs a Dymola .mos script with Omola's own parser (the script is never passed to OMC). Supported commands: cd, openModel, clear, checkModel, translateModel, simulateModel, plot, exportPlotAsImage and exit, with literal arguments (strings, numbers, true/false, {...} arrays), positional and named arguments, // and /* */ comments. Each command prints true or false; the script stops at the first false. Any other command, assignment (such as Advanced.* settings) or argument stops the script with FILE:LINE: unsupported Dymola command. simulateModel overwrites its result file as Dymola does.",
         evidence_fixtures: &["bouncing-ball-run-script"],
     },
     Mapping {
@@ -46,6 +46,13 @@ const MAPPINGS: &[Mapping] = &[
         omola_equivalent: Some("openModel(path, mustRead, changeDirectory) inside omola run-script"),
         limitation: "Records the file for the commands that follow and, with changeDirectory=true (the default), changes the script's working directory to the file's folder. The file is parsed by OMC only when a later check, translate or simulate command loads it, so a syntax error is reported there. mustRead is accepted and has no effect, because every command reloads the opened files.",
         evidence_fixtures: &["bouncing-ball-run-script"],
+    },
+    Mapping {
+        dymola_function: "clear",
+        status: "partial",
+        omola_equivalent: Some("clear, clear(); or clear; inside omola run-script"),
+        limitation: "Detaches this script's opened-model, last-result and plot references. Leaves working directory and all files unchanged; standard library loading stays lazy. There is no persistent native Dymola model, flag or variable workspace to reset.",
+        evidence_fixtures: &[],
     },
     Mapping {
         dymola_function: "cd",
@@ -613,7 +620,7 @@ mod tests {
     #[test]
     fn inventory_counts_and_limits_are_explicit() {
         let report = inventory(&["--format".into(), "json".into()]).unwrap();
-        assert!(report.contains("\"partial\": 11"));
+        assert!(report.contains("\"partial\": 12"));
         assert!(report.contains("\"unsupported\": 1"));
         assert!(report.contains("Dymola parity"));
     }
