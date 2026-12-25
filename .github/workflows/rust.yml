@@ -101,6 +101,7 @@ jobs:
             cat target/linearize-ball/linearized_model.mo &&
             cargo run -p omola -- sweep --model examples/BouncingBall.mo --class BouncingBall --stop-time 1 --parameter restitution=0.5,0.8 --parameter initialHeight=1:2:2 --output "target/sweep spaces" &&
             cat "target/sweep spaces/sweep.json" && test "$(grep -c "\"status\": \"ok\"" "target/sweep spaces/sweep.json")" = 4 &&
+            cargo test -p omola --test sweep_objective -- --ignored --exact --nocapture real_omc_finite_grid_terminal_objectives_match_analytic_values &&
             cargo run -p omola -- bridge call --function Dymola.simulateMultiExtendedModel --model examples/BouncingBall.mo --class BouncingBall --stop-time 1 --initial-names initialHeight --initial-values "1;2" --output target/multi-extended &&
             test "$(grep -c "\"status\": \"ok\"" target/multi-extended/sweep.json)" = 2 &&
             cargo run -p omola -- project validate tests/project-root/project.toml &&

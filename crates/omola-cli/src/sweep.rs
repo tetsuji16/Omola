@@ -50,6 +50,8 @@ struct Summary {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     final_names: Vec<String>,
     runs: Vec<RunRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    objective_ranking: Option<ObjectiveRanking>,
 }
 
 #[derive(Debug, Serialize)]
@@ -66,10 +68,73 @@ struct RunRecord {
     final_time: Option<f64>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Direction {
+    Min,
+    Max,
+}
+
+struct Objective {
+    variable: String,
+    direction: Direction,
+    terminal_time: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct ObjectiveRanking {
+    variable: String,
+    direction: Direction,
+    terminal_time: f64,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    best_candidate: Option<BestCandidate>,
+}
+
+#[derive(Debug, Serialize)]
+struct BestCandidate {
+    ordinal: usize,
+    run: String,
+    values: BTreeMap<String, f64>,
+    objective: f64,
+}
+
+impl Objective {
+    fn rank(&self, records: &[RunRecord]) -> Option<BestCandidate> {
+        let mut best: Option<BestCandidate> = None;
+        for (index, record) in records.iter().enumerate() {
+            // Fail closed on incomplete or unverifiable runs, even if an earlier
+            // candidate has a better objective than every other completed run.
+            if record.status != "ok" || record.final_time != Some(self.terminal_time) {
+                return None;
+            }
+            let values = record.final_values.as_deref()?;
+            let [value] = values else { return None };
+            if !value.is_finite() {
+                return None;
+            }
+            if best.as_ref().is_none_or(|old| match self.direction {
+                Direction::Min => *value < old.objective,
+                Direction::Max => *value > old.objective,
+            }) {
+                best = Some(BestCandidate {
+                    ordinal: index + 1,
+                    run: record.run.clone(),
+                    values: record.values.clone(),
+                    objective: *value,
+                });
+            }
+        }
+        best
+    }
+}
+
 pub fn run(args: &[String]) -> Result<String, BackendError> {
     let mut passthrough: Vec<(String, String)> = Vec::new();
     let mut parameters: Vec<(String, Vec<f64>)> = Vec::new();
     let mut output = None;
+    let mut objective_final = None;
+    let mut direction = None;
     let mut limit = sweep::DEFAULT_RUN_LIMIT;
     let mut index = 0;
     while index < args.len() {
@@ -102,6 +167,31 @@ pub fn run(args: &[String]) -> Result<String, BackendError> {
                         )
                     })?;
             }
+            "--objective-final" if objective_final.is_none() => {
+                if value.trim().is_empty() || value == "time" {
+                    return Err(BackendError::InvalidInput(
+                        "--objective-final must name one nonempty scalar data variable, not time"
+                            .into(),
+                    ));
+                }
+                objective_final = Some(value.clone());
+            }
+            "--direction" if direction.is_none() => {
+                direction = Some(match value.as_str() {
+                    "min" => Direction::Min,
+                    "max" => Direction::Max,
+                    _ => {
+                        return Err(BackendError::InvalidInput(
+                            "--direction must be min or max".into(),
+                        ))
+                    }
+                });
+            }
+            option @ ("--objective-final" | "--direction") => {
+                return Err(BackendError::InvalidInput(format!(
+                    "option repeated: {option}"
+                )));
+            }
             option if SIMULATE_OPTIONS.contains(&option) => {
                 if passthrough.iter().any(|(seen, _)| seen == option) {
                     return Err(BackendError::InvalidInput(format!(
@@ -121,7 +211,33 @@ pub fn run(args: &[String]) -> Result<String, BackendError> {
         .collect();
     omola_core::validate_parameter_overrides(&names)?;
     let runs = sweep::combinations(&parameters, limit).map_err(BackendError::InvalidInput)?;
-    run_all(&passthrough, &runs, OverrideKind::Parameters, &output)
+    match (objective_final, direction) {
+        (None, None) => run_all(&passthrough, &runs, OverrideKind::Parameters, &output),
+        (Some(variable), Some(direction)) => {
+            let terminal_time = crate::simulation_stop_time(
+                passthrough
+                    .iter()
+                    .find(|(key, _)| key == "--stop-time")
+                    .map(|(_, value)| value.as_str()),
+            )?;
+            let objective = Objective {
+                variable,
+                direction,
+                terminal_time,
+            };
+            run_with_options(
+                &passthrough,
+                &runs,
+                OverrideKind::Parameters,
+                &output,
+                std::slice::from_ref(&objective.variable),
+                Some(&objective),
+            )
+        }
+        _ => Err(BackendError::InvalidInput(
+            "--objective-final and --direction must be supplied together".into(),
+        )),
+    }
 }
 
 /// Simulate every run into `output/run-NNN` and write `output/sweep.json`.
@@ -141,6 +257,17 @@ pub(crate) fn run_all_with_final_values(
     kind: OverrideKind,
     output: &Path,
     final_names: &[String],
+) -> Result<String, BackendError> {
+    run_with_options(passthrough, runs, kind, output, final_names, None)
+}
+
+fn run_with_options(
+    passthrough: &[(String, String)],
+    runs: &[Vec<(String, f64)>],
+    kind: OverrideKind,
+    output: &Path,
+    final_names: &[String],
+    objective: Option<&Objective>,
 ) -> Result<String, BackendError> {
     let model = passthrough
         .iter()
@@ -181,21 +308,33 @@ pub(crate) fn run_all_with_final_values(
         );
         let label = sweep::run_label(run);
         let values = run.iter().cloned().collect();
-        match crate::simulate(&arguments) {
-            Ok(text) => {
-                let line = |prefix: &str| {
-                    text.lines()
-                        .find_map(|line| line.strip_prefix(prefix))
-                        .map(str::to_owned)
-                };
-                let result_file = line("Result: ");
+        match crate::simulate_result(&arguments) {
+            Ok((result, metadata)) => {
+                let result_file = result
+                    .result_file
+                    .as_ref()
+                    .map(|path| path.display().to_string());
                 let final_sample = if final_names.is_empty() {
                     Ok(None)
                 } else {
-                    result_file
+                    result.result_file
                         .as_deref()
                         .ok_or_else(|| "simulation returned no result path".to_owned())
-                        .and_then(|path| final_sample(Path::new(path), final_names))
+                        .and_then(|path| final_sample(path, final_names))
+                        .and_then(|(time, row)| {
+                            if let Some(objective) = objective {
+                                // No nearest timestamp, extrapolation or tolerance:
+                                // the requested terminal sample must actually exist
+                                // as the last stored event.
+                                if time != objective.terminal_time {
+                                    return Err(format!(
+                                        "last stored time {time} does not equal requested terminal time {}",
+                                        objective.terminal_time
+                                    ));
+                                }
+                            }
+                            Ok((time, row))
+                        })
                         .map(Some)
                 };
                 let (status, error, final_values, final_time) = match final_sample {
@@ -215,7 +354,7 @@ pub(crate) fn run_all_with_final_values(
                     values,
                     status,
                     result_file,
-                    run_metadata: line("Run metadata: "),
+                    run_metadata: Some(metadata.display().to_string()),
                     error,
                     final_values,
                     final_time,
@@ -244,6 +383,31 @@ pub(crate) fn run_all_with_final_values(
         .iter()
         .filter(|record| record.status != "ok")
         .count();
+    let objective_ranking = objective.map(|objective| {
+        let best_candidate = objective.rank(&records);
+        if let Some(best) = &best_candidate {
+            report.push_str(&format!(
+                "Finite-grid ranking complete: {} (candidate {}), {} = {} at t={}\n",
+                best.run, best.ordinal, objective.variable, best.objective, objective.terminal_time
+            ));
+        } else {
+            report.push_str("Finite-grid ranking incomplete: no best candidate selected\n");
+        }
+        ObjectiveRanking {
+            variable: objective.variable.clone(),
+            direction: objective.direction,
+            terminal_time: objective.terminal_time,
+            status: if best_candidate.is_some() {
+                "complete"
+            } else {
+                "incomplete"
+            },
+            best_candidate,
+        }
+    });
+    let ranking_incomplete = objective_ranking
+        .as_ref()
+        .is_some_and(|ranking| ranking.best_candidate.is_none());
     let summary = Summary {
         schema_version: 1,
         model,
@@ -254,6 +418,7 @@ pub(crate) fn run_all_with_final_values(
         },
         final_names: final_names.to_vec(),
         runs: records,
+        objective_ranking,
     };
     let json = serde_json::to_string_pretty(&summary)
         .map_err(|error| BackendError::InvalidInput(error.to_string()))?;
@@ -264,7 +429,7 @@ pub(crate) fn run_all_with_final_values(
         runs.len() - failed,
         summary_path.display()
     );
-    if failed > 0 {
+    if failed > 0 || ranking_incomplete {
         Err(BackendError::InvalidInput(text))
     } else {
         Ok(text)
@@ -306,7 +471,7 @@ fn final_sample(path: &Path, names: &[String]) -> Result<(f64, Vec<f64>), String
 
 fn usage() -> BackendError {
     BackendError::InvalidInput(
-        "usage: sweep --model FILE.mo --class Modelica.Class --parameter NAME=1,2,3|NAME=from:to:points [--parameter ...] --output DIR [--max-runs N] [--start-time S] [--stop-time S] [--number-of-intervals N | --output-interval S] [--tolerance T] [--method ALGORITHM] [--result-format mat|csv]".into(),
+        "usage: sweep --model FILE.mo --class Modelica.Class --parameter NAME=1,2,3|NAME=from:to:points [--parameter ...] --output DIR [--max-runs N] [--objective-final NAME --direction min|max] [--start-time S] [--stop-time S] [--number-of-intervals N | --output-interval S] [--tolerance T] [--method ALGORITHM] [--result-format mat|csv]".into(),
     )
 }
 
