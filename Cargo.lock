@@ -2271,8 +2271,8 @@ name = "omola"
 version = "0.2.0"
 dependencies = [
  "omola-core",
- "quick-xml 0.38.4",
  "regex",
+ "roxmltree",
  "serde",
  "serde_json",
  "sha2",
