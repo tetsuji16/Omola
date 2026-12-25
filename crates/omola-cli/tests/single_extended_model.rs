@@ -54,7 +54,7 @@ fn main() {
     let path = PathBuf::from(format!("{prefix}_res.csv"));
     fs::write(&path, "time,x,y,x[1]\n0,1,2,7\n1,3,4,8\n1,5,6,9\n").unwrap();
     fs::write(format!("{prefix}_init.xml"), r#"<fmiModelDescription><ModelVariables><ScalarVariable name="n" variability="parameter" isValueChangeable="true"><Real/></ScalarVariable></ModelVariables></fmiModelDescription>"#).unwrap();
-    println!("OMOLA_RESULT_FILE:{}", path.display());
+    println!("record SimulationResult\n    resultFile = \"{}\"\nend SimulationResult;", path.display());
 }
 "##).unwrap();
     assert!(Command::new("rustc")
@@ -99,6 +99,20 @@ fn single_extended_runs_once_and_returns_ordered_terminal_values() {
     assert_eq!(rows[0]["values"]["n"], 2.0);
     assert_eq!(rows[0]["final_time"], 1.0);
     assert_eq!(rows[0]["final_values"], serde_json::json!([6.0, 5.0]));
+    let actual_result = PathBuf::from(rows[0]["result_file"].as_str().unwrap());
+    let actual_metadata = PathBuf::from(rows[0]["run_metadata"].as_str().unwrap());
+    assert_eq!(
+        fs::canonicalize(&actual_result).unwrap(),
+        fs::canonicalize(dir.join("one/run-001/M_res.csv")).unwrap()
+    );
+    assert_eq!(
+        fs::canonicalize(&actual_metadata).unwrap(),
+        fs::canonicalize(dir.join("one/run-001/M_res.json")).unwrap()
+    );
+    assert_eq!(
+        fs::read(&actual_result).unwrap(),
+        b"time,x,y,x[1]\n0,1,2,7\n1,3,4,8\n1,5,6,9\n"
+    );
     let metadata: serde_json::Value =
         serde_json::from_slice(&fs::read(rows[0]["run_metadata"].as_str().unwrap()).unwrap())
             .unwrap();
@@ -109,9 +123,18 @@ fn single_extended_runs_once_and_returns_ordered_terminal_values() {
     assert!(trace.contains("simflags=\"-override=n=2\""));
     assert!(!trace.contains("numberOfIntervals="));
     let before = fs::read(dir.join("one/sweep.json")).unwrap();
+    let before_result = fs::read(&actual_result).unwrap();
+    let before_metadata = fs::read(&actual_metadata).unwrap();
     let retry = bridge(&dir, &fake, &["--output", "one", "--final-names", "x"]);
     assert!(!retry.status.success());
+    assert!(
+        String::from_utf8_lossy(&retry.stderr)
+            .contains("could not reserve new single extended-model output directory"),
+        "{retry:?}"
+    );
     assert_eq!(fs::read(dir.join("one/sweep.json")).unwrap(), before);
+    assert_eq!(fs::read(&actual_result).unwrap(), before_result);
+    assert_eq!(fs::read(&actual_metadata).unwrap(), before_metadata);
     assert_eq!(fs::read_to_string(dir.join("trace.txt")).unwrap(), trace);
 }
 
@@ -190,24 +213,64 @@ fn optional_overrides_and_missing_final_value_have_explicit_outcomes() {
 #[test]
 fn invalid_vectors_and_options_stop_before_backend_or_output() {
     let (dir, fake) = fixture();
-    for extra in [
-        vec!["--initial-names", "n"],
-        vec!["--initial-values", "1"],
-        vec!["--initial-names", "n", "--initial-values", "1;2"],
-        vec!["--initial-names", "n,n", "--initial-values", "1,2"],
-        vec!["--initial-names", "n", "--initial-values", "NaN"],
-        vec!["--final-names", "x,x"],
-        vec!["--final-names", "time"],
-        vec!["--result-file", "custom"],
-        vec!["--start-time", "2"],
-        vec!["--tolerance", "1"],
-        vec!["--method", "Bogus"],
-        vec!["--output-interval", "0.3"],
+    for (extra, diagnostic) in [
+        (
+            vec!["--initial-names", "n"],
+            "initialNames requires initialValues",
+        ),
+        (
+            vec!["--initial-values", "1"],
+            "initialValues requires initialNames",
+        ),
+        (
+            vec!["--initial-names", "n", "--initial-values", "1;2"],
+            "malformed Dymola list",
+        ),
+        (
+            vec!["--initial-names", "n,n", "--initial-values", "1,2"],
+            "start value override repeated: n",
+        ),
+        (
+            vec!["--initial-names", "n", "--initial-values", "NaN"],
+            "must have a finite numeric value",
+        ),
+        (
+            vec!["--final-names", "x,x"],
+            "finalNames must be distinct data variables",
+        ),
+        (
+            vec!["--final-names", "time"],
+            "finalNames must be distinct data variables",
+        ),
+        (
+            vec!["--result-file", "custom"],
+            "unsupported Dymola.simulateExtendedModel option",
+        ),
+        (
+            vec!["--start-time", "2"],
+            "start time must not be later than stop time",
+        ),
+        (
+            vec!["--tolerance", "1"],
+            "tolerance must be greater than 0 and smaller than 1",
+        ),
+        (
+            vec!["--method", "Bogus"],
+            "unknown Dymola integration algorithm",
+        ),
+        (
+            vec!["--output-interval", "0.3"],
+            "requires a partial final interval",
+        ),
     ] {
         let mut args = vec!["--output", "invalid"];
         args.extend(extra);
         let result = bridge(&dir, &fake, &args);
         assert!(!result.status.success(), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(diagnostic),
+            "expected {diagnostic}: {result:?}"
+        );
         assert!(!dir.join("invalid").exists(), "{result:?}");
         assert!(!dir.join("trace.txt").exists(), "{result:?}");
     }

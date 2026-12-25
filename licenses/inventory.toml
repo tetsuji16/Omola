@@ -1050,6 +1050,18 @@ license = "MIT"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 
 [[cargo_packages]]
+name = "num-bigint"
+version = "0.4.8"
+license = "MIT OR Apache-2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[cargo_packages]]
+name = "num-integer"
+version = "0.1.47"
+license = "MIT OR Apache-2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[cargo_packages]]
 name = "num-traits"
 version = "0.2.19"
 license = "MIT OR Apache-2.0"

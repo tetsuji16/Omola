@@ -1,0 +1,301 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Omola D01 partial compatibility inventory",
+  "description": "Schema 1 records unmeasured native reference targets and incomplete feature inventories. The executable validator additionally resolves repository paths, source/domain/test IDs and ownership.",
+  "$id": "https://github.com/tetsuji16/Omola/blob/main/docs/compatibility/matrix.schema.json",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "matrix_owner_issue": {
+      "const": 181
+    },
+    "baseline_revision": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "inventory_complete": {
+      "const": false
+    },
+    "targets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "product": {
+            "type": "string",
+            "minLength": 1
+          },
+          "version": {
+            "type": "string",
+            "minLength": 1
+          },
+          "platform": {
+            "type": "string",
+            "minLength": 1
+          },
+          "options": {
+            "type": "string",
+            "minLength": 1
+          },
+          "native_measurement": {
+            "const": "not_measured"
+          },
+          "source_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "uniqueItems": true
+          },
+          "inventory_complete": {
+            "const": false
+          }
+        },
+        "required": [
+          "id",
+          "product",
+          "version",
+          "platform",
+          "options",
+          "native_measurement",
+          "source_ids",
+          "inventory_complete"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "kind": {
+            "enum": [
+              "vendor",
+              "roadmap",
+              "repository"
+            ]
+          },
+          "locator": {
+            "type": "string",
+            "minLength": 1
+          },
+          "version_scope": {
+            "type": "string",
+            "minLength": 1
+          },
+          "note": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "locator",
+          "version_scope",
+          "note"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "domains": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^D(0[1-9]|[12][0-9]|30)$"
+          },
+          "issue": {
+            "type": "integer",
+            "minimum": 181,
+            "maximum": 210
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "inventory_status": {
+            "const": "incomplete"
+          },
+          "remaining": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "id",
+          "issue",
+          "name",
+          "inventory_status",
+          "remaining"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "rows": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "target_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "domain": {
+            "type": "string",
+            "minLength": 1
+          },
+          "issue": {
+            "type": "integer",
+            "minimum": 181,
+            "maximum": 210
+          },
+          "kind": {
+            "enum": [
+              "command",
+              "argument",
+              "return",
+              "gui",
+              "format",
+              "library"
+            ]
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "source_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 1,
+            "uniqueItems": true
+          },
+          "implementation": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 0,
+            "uniqueItems": true
+          },
+          "test_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            },
+            "minItems": 0,
+            "uniqueItems": true
+          },
+          "mapping_status": {
+            "enum": [
+              "partial",
+              "not_supported",
+              "unclassified"
+            ]
+          },
+          "reference_measurement": {
+            "const": "not_measured"
+          },
+          "version_availability": {
+            "enum": [
+              "unconfirmed",
+              "vendor_announced"
+            ]
+          },
+          "arguments": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "minItems": 0,
+                "uniqueItems": true
+              }
+            ]
+          },
+          "returns": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "string",
+                "minLength": 1
+              }
+            ]
+          },
+          "limitations": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "id",
+          "target_id",
+          "domain",
+          "issue",
+          "kind",
+          "name",
+          "source_ids",
+          "implementation",
+          "test_ids",
+          "mapping_status",
+          "reference_measurement",
+          "version_availability",
+          "arguments",
+          "returns",
+          "limitations"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    }
+  },
+  "required": [
+    "schema_version",
+    "matrix_owner_issue",
+    "baseline_revision",
+    "inventory_complete",
+    "targets",
+    "sources",
+    "domains",
+    "rows"
+  ],
+  "additionalProperties": false
+}

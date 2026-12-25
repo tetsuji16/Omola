@@ -209,6 +209,7 @@ pub enum Job {
         generation: u64,
     },
     LoadParameters {
+        request_id: RequestId,
         component_type: String,
         class: String,
         component: String,
@@ -307,6 +308,8 @@ pub enum Event {
     /// Output of a command-window line (echoed command first).
     Command(String),
     OmcVersion(Option<String>),
+    /// Exactly one terminal result for a requested Doctor job.
+    DoctorFinished(Result<(String, PathBuf), String>),
     /// A job started (`true`) or finished (`false`); drives the busy indicator.
     Busy(bool),
     LibraryLoaded(LibrarySpec, Result<LoadedLibrary, String>),
@@ -317,6 +320,8 @@ pub enum Event {
     /// The `u64` is the request generation from [`Job::LoadInstance`].
     Instance(String, u64, Result<crate::instance::InstanceData, String>),
     Parameters {
+        request_id: RequestId,
+        class: String,
         component: String,
         result: Result<Vec<crate::instance::ParamRow>, String>,
     },
@@ -461,6 +466,16 @@ fn run_job(
 ) {
     // Reading a result file needs no OMC, so it also works before OpenModelica is set up.
     let job = match job {
+        Job::Doctor => {
+            let result = Omc::discover()
+                .map(|omc| omc.with_cancel_flag(cancel.clone()))
+                .and_then(|omc| {
+                    let version = omc.version()?;
+                    Ok((version, omc.executable().to_path_buf()))
+                })
+                .map_err(|error| error.to_string());
+            return send(Event::DoctorFinished(result));
+        }
         Job::LoadResult { path } => return load_result(&path, send),
         Job::CopyResult { source, dest } => {
             let result = copy_result_file(&source, &dest, true);
@@ -484,28 +499,7 @@ fn run_job(
         }
     };
     match job {
-        Job::Doctor => match omc.version() {
-            Ok(version) => {
-                send(Event::Log(
-                    LogTab::Version,
-                    LogLevel::Info,
-                    format!(
-                        "Backend: {}\nCompiler: {}",
-                        version,
-                        omc.executable().display()
-                    ),
-                ));
-                send(Event::OmcVersion(Some(version)));
-            }
-            Err(error) => {
-                send(Event::OmcVersion(None));
-                send(Event::Log(
-                    LogTab::Version,
-                    LogLevel::Error,
-                    error.to_string(),
-                ));
-            }
-        },
+        Job::Doctor => unreachable!("doctor handled before shared OMC discovery"),
         Job::LoadLibrary(spec) => {
             let result = library::library_index_script(&spec)
                 .map_err(|e| e.to_string())
@@ -594,6 +588,7 @@ fn run_job(
             send(Event::Instance(class, generation, result));
         }
         Job::LoadParameters {
+            request_id,
             component_type,
             class,
             component,
@@ -625,7 +620,12 @@ fn run_job(
                     component_json,
                 ))
             });
-            send(Event::Parameters { component, result });
+            send(Event::Parameters {
+                request_id,
+                class,
+                component,
+                result,
+            });
         }
         Job::LoadIcon { class, context } => {
             let result = with_user_files(run_dir, &class, &context, |file| {
@@ -868,7 +868,14 @@ fn fail_job(job: Job, message: String, send: &dyn Fn(Event)) {
         Job::LoadInstance {
             class, generation, ..
         } => send(Event::Instance(class, generation, Err(message))),
-        Job::LoadParameters { component, .. } => send(Event::Parameters {
+        Job::LoadParameters {
+            request_id,
+            class,
+            component,
+            ..
+        } => send(Event::Parameters {
+            request_id,
+            class,
             component,
             result: Err(message),
         }),
@@ -1071,12 +1078,10 @@ fn translate(omc: &Omc, run_dir: &Path, class: &str, context: &ClassContext, sen
                 built.executable.display(),
                 built.init_file.display()
             );
-            if let Some((_, diagnostics)) = built.output.split_once("OMOLA_TRANSLATE_ERRORS\n") {
-                let diagnostics = diagnostics.trim();
-                if !diagnostics.is_empty() {
-                    text.push('\n');
-                    text.push_str(diagnostics);
-                }
+            let diagnostics = built.diagnostics();
+            if !diagnostics.is_empty() {
+                text.push('\n');
+                text.push_str(diagnostics);
             }
             log(LogLevel::Info, text);
         }
