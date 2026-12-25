@@ -12,6 +12,8 @@ Both destination paths must be absent. The archive and metadata are fully prepar
 
 The pinned Linux and Windows OMC CI run `fmi1_model_exchange_real_translation_produces_a_legacy_description` in the `dependent_translation` integration test target. It exports an original scalar ME model with the real compiler, checks the actual FMI 1.0 XML declaration and sidecar, and invokes static validation without loading or executing the exported library.
 
+The Linux-only `fmi2_cs_external_master` integration test is separate from the product validator. It exports its own scalar Co-Simulation fixture with the pinned compiler, builds a small independent POSIX C test master against the installed FMI2 ABI header, and runs only that newly generated binary in a bounded child test process. It checks five exact communication points against the analytic solution `x=2+3t` and a direct simulation. This is not a general FMU runner, native Dymola parity or complete FMI conformance.
+
 On the pinned development container, the verified commands are:
 
 ```sh
