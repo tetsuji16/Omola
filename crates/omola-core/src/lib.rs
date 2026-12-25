@@ -495,7 +495,7 @@ impl Omc {
             )?;
         }
         let expected = workspace.join(format!("{output_prefix}_res.{extension}"));
-        let generated =
+        let (generated, quoted_result_field) =
             resolve_simulation_result(&result.output, &workspace, &expected).map_err(|reason| {
                 BackendError::InvalidCompilerResponse {
                     version: result.omc_version.clone(),
@@ -536,18 +536,12 @@ impl Omc {
                 ),
             )));
         }
-        result.output = result.output.replace(
-            &generated.to_string_lossy().to_string(),
-            &result_path.to_string_lossy(),
-        );
-        result.output = result.output.replace(
-            &generated
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string(),
-            &result_path.to_string_lossy(),
-        );
+        // We located the exact native resultFile string while validating
+        // ownership. Replace only that token after publication succeeds;
+        // path-like substrings in diagnostic text and options are opaque.
+        result
+            .output
+            .replace_range(quoted_result_field, &quote_result_destination(&result_path));
         result.result_file = Some(result_path);
         Ok(result)
     }
@@ -2053,13 +2047,40 @@ fn record_scalar(value: &str) -> bool {
     false
 }
 
-fn simulation_record_path(body: &str) -> Result<PathBuf, String> {
+struct LocatedResultFile {
+    path: PathBuf,
+    quoted_range: std::ops::Range<usize>,
+}
+
+// Encode just the displayed Modelica string, not the native path held in
+// CommandResult or the run-metadata sidecar.
+fn quote_result_destination(path: &Path) -> String {
+    let mut quoted = String::from("\"");
+    for ch in path.to_string_lossy().chars() {
+        match ch {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '\x07' => quoted.push_str("\\a"),
+            '\x08' => quoted.push_str("\\b"),
+            '\x0c' => quoted.push_str("\\f"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            '\x0b' => quoted.push_str("\\v"),
+            ch => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn simulation_record_path(body: &str) -> Result<LocatedResultFile, String> {
     let mut quotes = RecordQuotes::default();
     let mut start = 0;
     let mut fields = Vec::new();
     for (offset, ch) in body.char_indices() {
         if ch == ',' && !quotes.quoted {
-            fields.push(&body[start..offset]);
+            fields.push((start, &body[start..offset]));
             start = offset + 1;
         }
         quotes.feed(ch);
@@ -2067,15 +2088,14 @@ fn simulation_record_path(body: &str) -> Result<PathBuf, String> {
     if quotes.quoted {
         return Err("simulation result record contains an unterminated string".into());
     }
-    fields.push(&body[start..]);
+    fields.push((start, &body[start..]));
     let mut seen = std::collections::BTreeSet::new();
     let mut result = None;
-    for field in fields {
-        let (name, value) = field
-            .trim()
+    for (field_start, field) in fields {
+        let (raw_name, value) = field
             .split_once('=')
             .ok_or("simulation result record has a malformed field")?;
-        let name = name.trim();
+        let name = raw_name.trim();
         if !record_identifier(name) || !record_scalar(value) {
             return Err("simulation result record has a malformed field".into());
         }
@@ -2083,28 +2103,42 @@ fn simulation_record_path(body: &str) -> Result<PathBuf, String> {
             return Err("simulation result record has a duplicate field".into());
         }
         if name == "resultFile" {
-            result = Some(result_path_string(value)?);
+            let token_start =
+                field_start + raw_name.len() + 1 + (value.len() - value.trim_start().len());
+            result = Some(LocatedResultFile {
+                path: result_path_string(value)?,
+                quoted_range: token_start..token_start + value.trim().len(),
+            });
         }
     }
     result.ok_or_else(|| "simulation result record has no resultFile field".into())
 }
 
-fn simulation_result_record(text: &str) -> Result<PathBuf, String> {
+fn simulation_result_record(text: &str) -> Result<LocatedResultFile, String> {
     struct ActiveRecord<'a> {
         name: &'a str,
         end: String,
-        body: String,
+        body_start: usize,
         quotes: RecordQuotes,
     }
 
     let mut active: Option<ActiveRecord<'_>> = None;
     let mut outer_string = RecordQuotes::default();
     let mut result = None;
-    for line in text.lines() {
+    let mut offset = 0;
+    // Keep native line endings and UTF-8 bytes intact. The returned span
+    // indexes the original stdout, not a newly constructed record string.
+    for raw_line in text.split_inclusive('\n') {
+        let line_start = offset;
+        offset += raw_line.len();
+        let line = raw_line.trim_end_matches(['\r', '\n']);
         if let Some(record) = &mut active {
             if !record.quotes.quoted && line.trim() == record.end {
                 if record.name == "SimulationResult" {
-                    result = Some(simulation_record_path(&record.body)?);
+                    let mut field = simulation_record_path(&text[record.body_start..line_start])?;
+                    field.quoted_range.start += record.body_start;
+                    field.quoted_range.end += record.body_start;
+                    result = Some(field);
                 }
                 active = None;
                 continue;
@@ -2115,17 +2149,13 @@ fn simulation_result_record(text: &str) -> Result<PathBuf, String> {
             {
                 return Err("simulation result record is malformed or ambiguous".into());
             }
-            if record.name == "SimulationResult" {
-                record.body.push_str(line);
-                record.body.push('\n');
-            }
-            for ch in line.chars().chain(std::iter::once('\n')) {
+            for ch in raw_line.chars() {
                 record.quotes.feed(ch);
             }
         } else if outer_string.quoted || line.trim_start().starts_with('"') {
             // OMC also prints standalone quoted scripting values (e.g. cd()).
             // A record-shaped line inside a multiline quoted value is data.
-            for ch in line.chars().chain(std::iter::once('\n')) {
+            for ch in raw_line.chars() {
                 outer_string.feed(ch);
             }
         } else if let Some(name) = record_start(line) {
@@ -2135,7 +2165,7 @@ fn simulation_result_record(text: &str) -> Result<PathBuf, String> {
             active = Some(ActiveRecord {
                 name,
                 end: format!("end {name};"),
-                body: String::new(),
+                body_start: offset,
                 quotes: RecordQuotes::default(),
             });
         }
@@ -2150,8 +2180,11 @@ fn resolve_simulation_result(
     text: &str,
     workspace: &Path,
     expected: &Path,
-) -> Result<PathBuf, String> {
-    let reported = simulation_result_record(text)?;
+) -> Result<(PathBuf, std::ops::Range<usize>), String> {
+    let LocatedResultFile {
+        path: reported,
+        quoted_range,
+    } = simulation_result_record(text)?;
     let reported = if reported.is_absolute() {
         reported
     } else {
@@ -2192,7 +2225,7 @@ fn resolve_simulation_result(
     {
         return Err("reported simulation result is not a regular file".into());
     }
-    Ok(expected.to_path_buf())
+    Ok((expected.to_path_buf(), quoted_range))
 }
 fn failed(version: &str, out: Output) -> BackendError {
     BackendError::CompilerFailed {
@@ -2396,17 +2429,33 @@ mod tests {
             "record SimulationResult\r\nend SimulationResult;\r\n\",\r\n",
             "    timeFrontend = 0.001\r\nend SimulationResult;\r\n"
         );
+        let field = simulation_result_record(native).unwrap();
+        assert_eq!(field.path, PathBuf::from("path with spaces/run_res.mat"));
         assert_eq!(
-            simulation_result_record(native).unwrap(),
-            PathBuf::from("path with spaces/run_res.mat")
+            &native[field.quoted_range],
+            "\"path with spaces/run_res.mat\""
         );
         let windows = r#"record SimulationResult
     resultFile = "C:\\a space\\run_res.mat"
 end SimulationResult;"#;
+        let field = simulation_result_record(windows).unwrap();
+        assert_eq!(field.path, PathBuf::from(r"C:\a space\run_res.mat"));
         assert_eq!(
-            simulation_result_record(windows).unwrap(),
-            PathBuf::from(r"C:\a space\run_res.mat")
+            &windows[field.quoted_range],
+            r#""C:\\a space\\run_res.mat""#
         );
+    }
+
+    #[test]
+    fn displayed_result_destination_is_a_modelica_quoted_string() {
+        let windows = PathBuf::from(r#"D:\a space\quote"name.mat"#);
+        let quoted = quote_result_destination(&windows);
+        assert_eq!(quoted, r#""D:\\a space\\quote\"name.mat""#);
+        assert_eq!(result_path_string(&quoted).unwrap(), windows);
+        let controls = PathBuf::from("a\tb\r\nc\x07\x08\x0c\x0b");
+        let quoted = quote_result_destination(&controls);
+        assert_eq!(quoted, r#""a\tb\r\nc\a\b\f\v""#);
+        assert_eq!(result_path_string(&quoted).unwrap(), controls);
     }
 
     #[test]
