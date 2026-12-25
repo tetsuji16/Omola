@@ -31,6 +31,37 @@ error when any run failed. An existing `sweep.json` is never overwritten.
 `--output-interval` and `--result-format` are passed to every run. `--max-runs` lowers the
 limit.
 
+### Rank a finite grid by one terminal objective
+
+```sh
+omola sweep --model examples/BouncingBall.mo --class BouncingBall --stop-time 1 \
+  --parameter restitution=0.5:0.9:5 --output ranked-out \
+  --objective-final height --direction max
+```
+
+Supply both `--objective-final NAME` (one exact scalar result-variable name, not
+the time column) and `--direction min|max`. The objective is the last stored,
+post-event value for that variable, not a value interpolated or extrapolated
+to the requested stop time. The stored terminal timestamp must equal the requested
+binary64 stop time (default 1) exactly. A result that ends early or late, including
+a one-ULP mismatch, cannot be ranked. Both MAT and CSV use the existing validated
+result readers; missing, ambiguous, malformed or non-finite result data is refused.
+
+The ordinary run list is retained, with `final_names`, `final_values` and
+`final_time` for successfully observed candidates. The additional
+`objective_ranking` object records `variable`, `direction`, `terminal_time`, and
+`status`. Only if every requested candidate succeeds and has a validated finite
+objective at that terminal time is its status `complete` and a
+`best_candidate` published with one-based `ordinal`, `run`, exact binary64
+parameter `values`, and `objective`. Exact objective ties keep the first
+candidate in stable sweep order. Otherwise the status is `incomplete`, no
+`best_candidate` is present, all run records/errors are retained, and the CLI
+exits unsuccessfully. Without the two options, ordinary sweep output is unchanged.
+
+This is a comparison of the requested finite grid only, not continuous/global
+optimization, parameter identification, DOE, Monte Carlo, or native Dymola
+compatibility.
+
 ## `Dymola.simulateMultiExtendedModel`
 
 ```sh
@@ -58,4 +89,9 @@ stops the remaining ones.
 The compatibility fixture `first-order-sweep` simulates `FirstOrder` with two start values
 of `x` and fails when the runs end with the same value, so a start value that OMC ignored
 is caught. CI also runs `omola sweep` and `Dymola.simulateMultiExtendedModel` on the
-bouncing ball.
+bouncing ball. The pinned Linux OpenModelica integration also runs one analytic
+terminal-objective test: the five-candidate grid from -1 to 3 is evaluated at
+t=1 using a real model with x(0)=0, der(x)=1 and objective=(p-2)^2*x. It checks
+the independently known terminal values and selected finite-grid minimum
+(CSV) and maximum (MAT); this is not a native Dymola or global-optimization
+measurement.
