@@ -682,10 +682,13 @@ fn problem_class(problem: &str) -> Result<(String, Vec<(String, String)>), Refus
         Refusal::Invalid(format!("modifier list of `{problem}` has no closing `)`"))
     })?;
     let mut modifiers = Vec::new();
-    for item in inner
-        .split(',')
+    if inner.trim().is_empty() {
+        return Ok((class, modifiers));
+    }
+    for item in omola_core::split_override_list(inner, "modifier")
+        .map_err(|error| Refusal::Invalid(error.to_string()))?
+        .into_iter()
         .map(str::trim)
-        .filter(|item| !item.is_empty())
     {
         let (name, value) = item.split_once('=').ok_or_else(|| {
             Refusal::Unsupported(format!(

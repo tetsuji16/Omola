@@ -1702,6 +1702,41 @@ pub fn validate_result_file_name(name: &str) -> Result<(), BackendError> {
     Ok(())
 }
 
+/// Split comma-separated scalar override entries without splitting a literal
+/// multidimensional subscript. This intentionally accepts only one bracket
+/// level, matching the pinned OMC runtime tokenizer. Name and numeric-value
+/// validation remain separate; no input spelling is rewritten here.
+pub fn split_override_list<'a>(value: &'a str, kind: &str) -> Result<Vec<&'a str>, BackendError> {
+    let invalid = || {
+        BackendError::InvalidInput(format!("invalid {kind} list: expected comma-separated name=value numeric overrides with balanced scalar subscripts"))
+    };
+    let mut entries = Vec::new();
+    let mut in_subscript = false;
+    let mut start = 0;
+    for (index, ch) in value.char_indices() {
+        match ch {
+            '[' if !in_subscript => in_subscript = true,
+            ']' if in_subscript => in_subscript = false,
+            '[' | ']' => return Err(invalid()),
+            ',' if !in_subscript => {
+                let item = &value[start..index];
+                if item.trim().is_empty() {
+                    return Err(invalid());
+                }
+                entries.push(item);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = &value[start..];
+    if in_subscript || last.trim().is_empty() {
+        return Err(invalid());
+    }
+    entries.push(last);
+    Ok(entries)
+}
+
 pub fn validate_parameter_overrides(parameters: &[(String, String)]) -> Result<(), BackendError> {
     validate_numeric_overrides(parameters, "parameter")
 }

@@ -768,7 +768,7 @@ fn parse_parameter_overrides(
         ));
     }
     let mut result = Vec::new();
-    for item in value.split(',') {
+    for item in omola_core::split_override_list(value, "parameter override")? {
         let (name, number) = item.split_once('=').ok_or_else(|| {
             BackendError::InvalidInput(format!(
                 "invalid parameter override `{item}`; expected name=value"
@@ -797,7 +797,7 @@ fn parse_named_overrides(
         )));
     }
     let mut result = Vec::new();
-    for item in value.split(',') {
+    for item in omola_core::split_override_list(value, flag)? {
         let (name, number) = item.split_once('=').ok_or_else(|| {
             BackendError::InvalidInput(format!(
                 "invalid {flag} entry `{item}`; expected name=value"

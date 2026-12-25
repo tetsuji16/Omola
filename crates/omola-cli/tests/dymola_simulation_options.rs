@@ -528,3 +528,116 @@ end D06Overrides;
         .to_string_lossy()
         .starts_with("omola-script-result-")));
 }
+
+#[test]
+#[ignore = "requires real OpenModelica 1.27.1 via PATH or OMOLA_OMC"]
+fn multidimensional_scalar_overrides_match_analytic_trajectory_and_metadata() {
+    let dir = TestDir::new("d06-multidimensional");
+    fs::write(
+        dir.join("ArrayOverrides.mo"),
+        r#"model ArrayOverrides
+  parameter Real weights[2,2] = [1,2;3,4];
+  Real x[2,2](each start=1, each fixed=true);
+  Real y;
+equation
+  der(x) = -x;
+  y = weights[1,2]*x[2,1] + weights[2,2];
+end ArrayOverrides;
+"#,
+    )
+    .unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_omola"))
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    successful_stdout(cli(&[
+        "simulate",
+        "--model",
+        "ArrayOverrides.mo",
+        "--class",
+        "ArrayOverrides",
+        "--output",
+        "direct",
+        "--parameters",
+        "weights[1,2]=7.5,weights[2,2]=4",
+        "--initial",
+        "x[2,1]=3",
+        "--stop-time",
+        "0.5",
+        "--tolerance",
+        "1e-7",
+    ]));
+    let check = |name: &str, expected: &[(&str, &str, &str, f64)]| {
+        let path = dir.join(name);
+        let trace = omola_core::mat::read_trajectory_file(&path).unwrap();
+        assert_eq!(trace.series("weights[1,2]").unwrap()[0], 7.5);
+        assert_eq!(trace.series("weights[2,2]").unwrap()[0], 4.0);
+        assert_eq!(trace.series("x[2,1]").unwrap()[0], 3.0);
+        assert!(trace.time.len() >= 2);
+        assert_eq!(trace.time.first(), Some(&0.0));
+        assert_eq!(trace.time.last(), Some(&0.5));
+        let y_values = trace.series("y").unwrap();
+        assert_eq!(y_values.len(), trace.time.len());
+        for (t, y) in trace.time.iter().zip(y_values) {
+            assert!((y - (22.5 * (-t).exp() + 4.0)).abs() < 2e-4, "{t}: {y}");
+        }
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&fs::read(path.with_extension("json")).unwrap()).unwrap();
+        let observations = metadata["override_observations"].as_array().unwrap();
+        assert_eq!(observations.len(), expected.len());
+        for (row, &(var, kind, requested, observed)) in observations.iter().zip(expected) {
+            assert_eq!(row["name"], var);
+            assert_eq!(row["kind"], kind);
+            assert_eq!(row["requested"], requested);
+            assert_eq!(row["source"], "mat_first_stored_sample");
+            assert_eq!(row["observed_time"].as_f64(), Some(trace.time[0]));
+            assert_eq!(row["observed_value"].as_f64(), Some(observed));
+            assert_eq!(trace.series(var).unwrap()[0], observed);
+        }
+    };
+    check(
+        "direct_res.mat",
+        &[
+            ("weights[1,2]", "parameter", "7.5", 7.5),
+            ("weights[2,2]", "parameter", "4", 4.0),
+            ("x[2,1]", "initial", "3", 3.0),
+        ],
+    );
+    fs::write(dir.join("run.mos"),r#"openModel("ArrayOverrides.mo"); simulateModel("ArrayOverrides(weights[1,2]=7.5)", initialNames={"x[2,1]"}, initialValues={3}, stopTime=0.5, tolerance=1e-7, resultFile="script");"#).unwrap();
+    successful_stdout(cli(&["run-script", "run.mos"]));
+    check(
+        "script.mat",
+        &[
+            ("weights[1,2]", "parameter", "7.5", 7.5),
+            ("x[2,1]", "initial", "3", 3.0),
+        ],
+    );
+    let before = fs::read(dir.join("script.mat")).unwrap();
+    let meta = fs::read(dir.join("script.json")).unwrap();
+    // Test a fresh destination to exclude accidental name-collision refusal,
+    // then the script's replace-on-success route against an existing result.
+    for destination in ["invalid-index", "script"] {
+        fs::write(
+            dir.join("run.mos"),
+            format!(
+                r#"openModel("ArrayOverrides.mo"); simulateModel("ArrayOverrides(weights[3,2]=7.5)", resultFile="{destination}");"#
+            ),
+        )
+        .unwrap();
+        let rejected = cli(&["run-script", "run.mos"]);
+        assert!(!rejected.status.success(), "{destination}: {rejected:?}");
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains(
+                "Cannot override 'weights[3,2]': not found in the generated model-variable inventory"
+            ),
+            "{destination}: {rejected:?}"
+        );
+        assert!(!dir.join("invalid-index.mat").exists());
+        assert!(!dir.join("invalid-index.json").exists());
+        assert_eq!(fs::read(dir.join("script.mat")).unwrap(), before);
+        assert_eq!(fs::read(dir.join("script.json")).unwrap(), meta);
+    }
+}
