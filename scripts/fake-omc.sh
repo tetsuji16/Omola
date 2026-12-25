@@ -32,4 +32,4 @@ prefix=$(sed -n 's/.*fileNamePrefix="\([^"]*\)".*/\1/p' "$script")
 test -n "$prefix"
 result="${prefix}_res.mat"
 cp "$OMOLA_FAKE_MAT" "$result"
-echo "OMOLA_RESULT_FILE:$result"
+printf 'record SimulationResult\n    resultFile = "%s"\nend SimulationResult;\n' "$result"

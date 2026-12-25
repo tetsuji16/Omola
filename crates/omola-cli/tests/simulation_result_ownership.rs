@@ -28,7 +28,7 @@ fn main(){
  if arg=="--version" {println!("Fake OMC 1.27.1");return;}
  let script=fs::read_to_string(arg).unwrap();
  assert!(script.contains("omolaSimulationResult := simulate("));
- assert!(script.contains("print(\"\\nOMOLA_RESULT_FILE:\" + omolaSimulationResult.resultFile + \"\\n\");"));
+ assert!(!script.contains("OMOLA_RESULT_FILE:"));
  let prefix=script.split("fileNamePrefix=\"").nth(1).unwrap().split('"').next().unwrap();
  let p=script.split("-override=p=").nth(1).map(|x|x.split('"').next().unwrap().parse::<f64>().unwrap()).unwrap_or(1.);
  let mode=env::var("RESULT_MODE").unwrap();
@@ -46,38 +46,57 @@ fn main(){
     _=>fs::write(&expected,actual).unwrap(),
  }
  let absolute=env::current_dir().unwrap().join(&expected);
- // Simulate OMC's ordinary diagnostic/record lines, then the explicit
- // script marker. A note is not an assertion of this run's result path.
+ // Native 1.27.1 prints the complete record (no explicit marker). Keep
+ // any diagnostic-like text from earlier output distinct from that record.
  if mode=="earlier-log" {println!("Earlier diagnostic: resultFile = \"{}\"",older.display());}
  if mode=="embedded-marker" {println!("Earlier diagnostic: OMOLA_RESULT_FILE:{}",older.display());}
  if mode=="earlier-empty" {println!("Earlier diagnostic: resultFile = \"\"");}
- println!("record SimulationResult\n    resultFile = \"{}\",\nend SimulationResult;",absolute.display());
- match mode.as_str(){
-    "absolute"|"earlier-log"|"embedded-marker"|"earlier-empty"=>println!("OMOLA_RESULT_FILE:{}", absolute.display()),
-    "forward-absolute"=>println!("OMOLA_RESULT_FILE:{}",absolute.to_string_lossy().replace('\\',"/")),
+ if mode=="quoted-outer" {
+    println!("\"A standalone multiline scripting value:\nrecord SimulationResult\n    resultFile = \\\"{}\\\"\nend SimulationResult;\n\"",older.to_string_lossy().replace('\\',"/"));
+ }
+ if mode=="unrelated-record" {
+    println!("record OtherRecord\n    resultFile = \"{}\",\n    message = \"Note in unrelated record:\nrecord SimulationResult\nend SimulationResult;\n\"\nend OtherRecord;",older.to_string_lossy().replace('\\',"/"));
+ }
+ let reported=match mode.as_str(){
+    "relative"=>expected.clone(),
     "case-alias"=>{
        let upper=expected.to_ascii_uppercase();
-       // On a case-insensitive volume, this is the same existing file.
-       // A case-sensitive directory has no such equivalent spelling.
-       if PathBuf::from(&upper).is_file() {println!("OMOLA_RESULT_FILE:{upper}");}
-       else {println!("OMOLA_RESULT_FILE:{expected}");}
+       if PathBuf::from(&upper).is_file() {upper} else {expected.clone()}
     },
-    "missing-marker"=>{},
-    "empty-marker"=>println!("OMOLA_RESULT_FILE:"),
-    "undefined-marker"=>println!("OMOLA_RESULT_FILE:<undefined>"),
-    "outside"=>println!("OMOLA_RESULT_FILE:{}",older.display()),
-    "duplicate"=>println!("OMOLA_RESULT_FILE:{expected}\nOMOLA_RESULT_FILE:{expected}"),
-    "conflicting"=>println!("OMOLA_RESULT_FILE:{expected}\nOMOLA_RESULT_FILE:{}",older.display()),
+    "outside"=>older.to_string_lossy().replace('\\',"/"),
     "wrong-prefix"=>{
        fs::copy(&expected,"unrelated_res.csv").unwrap();
-       println!("OMOLA_RESULT_FILE:unrelated_res.csv");
+       "unrelated_res.csv".into()
     },
     "wrong-extension"=>{
        fs::copy(&expected,format!("{prefix}_res.mat")).unwrap();
-       println!("OMOLA_RESULT_FILE:{prefix}_res.mat");
+       format!("{prefix}_res.mat")
     },
-    _=>println!("OMOLA_RESULT_FILE:{expected}"),
+    "empty-file"=>String::new(),
+    "undefined-file"=>"<undefined>".into(),
+    "escaped-windows"=>absolute.to_string_lossy().replace('\\',"\\\\"),
+    _=>absolute.to_string_lossy().replace('\\',"/"),
+ };
+ let record=|path:&str, extra:&str| {
+    // Physical Linux/Windows CI log shape: quoted options and multiline
+    // messages followed by numeric timings, with no OMOLA_RESULT_FILE.
+    format!("true\nfalse\ntrue\n\nrecord SimulationResult\n    resultFile = \"{}\",\n    simulationOptions = \"startTime = 0.0, stopTime = 1.0, fileNamePrefix = '{}', outputFormat = '{}'\",\n    messages = \"LOG_SUCCESS       | info    | The initialization finished successfully without homotopy method.\nLOG_SUCCESS       | info    | The simulation finished successfully.\n{}\",\n    timeFrontend = 0.001,\n    timeBackend = 0.002,\n    timeSimCode = 4.9e-4,\n    timeTemplates = 0.001,\n    timeCompile = 0.4,\n    timeSimulation = 0.01,\n    timeTotal = 0.5\nend SimulationResult;",path,prefix,if csv {"csv"} else {"mat"},extra)
+ };
+ match mode.as_str(){
+    "missing-record"=>println!("resultFile = \"{reported}\"\nOMOLA_RESULT_FILE:{reported}"),
+    "duplicate"=>println!("{}\n{}",record(&reported,""),record(&reported,"")),
+    "conflicting"=>println!("{}\n{}",record(&older.to_string_lossy().replace('\\',"/"),""),record(&reported,"")),
+    "unfinished-record"=>println!("{}",record(&reported,"").replace("end SimulationResult;","")),
+    "duplicate-field"=>println!("{}",record(&reported,"").replace("    simulationOptions =", &format!("    resultFile = \"{reported}\",\n    simulationOptions ="))),
+    "missing-field"=>println!("{}",record(&reported,"").replace("resultFile =", "otherField =")),
+    "malformed-field"=>println!("{}",record(&reported,"").replace("    timeTotal = 0.5","    timeTotal = 0.5 resultFile = \"extra.mat\"")),
+    "missing-separator"=>println!("{}",record(&reported,"").replace("timeFrontend = 0.001,","timeFrontend = 0.001")),
+    "unquoted-field"=>println!("{}",record(&reported,"").replace(&format!("resultFile = \"{reported}\""),&format!("resultFile = {reported}"))),
+    "malformed-quote"=>println!("{}",record(&reported,"").replace(&format!("resultFile = \"{reported}\""),&format!("resultFile = \"{reported}"))),
+    "quoted-decoy"=>println!("{}",record(&reported, &format!("quoted diagnostic contains a quote: \\\"\nresultFile = \\\"{}\\\"\nend SimulationResult;\nrecord SimulationResult\n",older.to_string_lossy().replace('\\',"/")))),
+    _=>println!("{}",record(&reported,"")),
  }
+
 }
 "#).unwrap();
         assert!(Command::new("rustc")
@@ -137,6 +156,10 @@ fn actual_cli_uses_the_unique_result_for_both_simulate_and_sweep() {
         "earlier-log",
         "embedded-marker",
         "earlier-empty",
+        "unrelated-record",
+        "quoted-outer",
+        "quoted-decoy",
+        "escaped-windows",
     ] {
         let output = format!("space dir/{mode}");
         let out = f.simulate(mode, &output);
@@ -152,6 +175,13 @@ fn actual_cli_uses_the_unique_result_for_both_simulate_and_sweep() {
         assert_eq!(
             PathBuf::from(sidecar["output_result_file"].as_str().unwrap()),
             result
+        );
+        assert!(sidecar["solver_settings"]
+            .as_str()
+            .unwrap()
+            .contains("stopTime = 1.0"));
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("The simulation finished successfully.")
         );
     }
     let out = f.run(
@@ -192,9 +222,16 @@ fn actual_cli_uses_the_unique_result_for_both_simulate_and_sweep() {
 fn ambiguous_or_unowned_result_never_publishes_a_trajectory() {
     let f = Fixture::new();
     let modes = [
-        "missing-marker",
-        "empty-marker",
-        "undefined-marker",
+        "missing-record",
+        "empty-file",
+        "undefined-file",
+        "unfinished-record",
+        "duplicate-field",
+        "missing-field",
+        "malformed-field",
+        "missing-separator",
+        "unquoted-field",
+        "malformed-quote",
         "outside",
         "duplicate",
         "conflicting",
@@ -273,4 +310,18 @@ fn mat_and_explicit_result_name_preserve_owned_bytes_and_sidecar() {
     }
     assert_eq!(fs::read(f.dir.join("fixture.mat")).unwrap(), bytes);
     f.assert_decoy_unchanged();
+}
+
+#[test]
+fn pinned_omc_native_record_without_extra_marker_is_successful() {
+    let f = Fixture::new();
+    let out = f.simulate("native-record-only", "native");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        fs::read_to_string(f.dir.join("native_res.csv"))
+            .unwrap()
+            .lines()
+            .last(),
+        Some("1,0")
+    );
 }

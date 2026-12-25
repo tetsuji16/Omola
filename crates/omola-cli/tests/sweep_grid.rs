@@ -30,7 +30,7 @@ fn main(){
  writeln!(log,"{:016x}",value.to_bits()).unwrap();
  fs::write(format!("{prefix}_init.xml"),"<fmiModelDescription><ModelVariables><ScalarVariable name=\"p\" isValueChangeable=\"true\" variability=\"parameter\"><Real/></ScalarVariable></ModelVariables></fmiModelDescription>").unwrap();
  fs::write(format!("{prefix}_res.csv"),format!("time,x\n0,{value:e}\n1,{value:e}\n")).unwrap();
- println!("OMOLA_RESULT_FILE:{prefix}_res.csv");
+ println!("record SimulationResult\n    resultFile = \"{prefix}_res.csv\"\nend SimulationResult;");
 }
 "#).unwrap();
     assert!(Command::new("rustc")

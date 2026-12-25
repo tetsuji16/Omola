@@ -295,7 +295,7 @@ fn simulate_job_reads_result_through_fake_omc() {
     std::fs::write(
             &fake,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'OpenModelica 1.27.1 (fake)'; exit 0; fi\nprefix=$(sed -n 's/.*fileNamePrefix=\"\\([^\"]*\\)\".*/\\1/p' \"$1\")\ntest -n \"$prefix\" || exit 1\nresult=\"$prefix\"_res.mat\ncp '{}' \"$result\"\necho \"OMOLA_RESULT_FILE:$result\"\n",
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'OpenModelica 1.27.1 (fake)'; exit 0; fi\nprefix=$(sed -n 's/.*fileNamePrefix=\"\\([^\"]*\\)\".*/\\1/p' \"$1\")\ntest -n \"$prefix\" || exit 1\nresult=\"$prefix\"_res.mat\ncp '{}' \"$result\"\nprintf 'record SimulationResult\\n    resultFile = \"%s\"\\nend SimulationResult;\\n' \"$result\"\n",
                 mat_path.display()
             ),
         )
