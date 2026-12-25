@@ -9,7 +9,7 @@ OMC simulation with the values passed as `-override`.
 Each parameter takes either a list or a range:
 
 - `0.5, 0.7, 0.9`: these values, in this order. A repeated value is refused.
-- `0.5:0.9:3`: 3 evenly spaced values from 0.5 to 0.9, ending exactly at 0.9.
+- `0.5:0.9:3`: 3 evenly spaced values from 0.5 to 0.9, including both exact binary64 endpoints. Interior values round once from the exact weighted rational, avoiding overflow in extreme ranges. If the requested grid cannot represent that many distinct ordered binary64 values, it is rejected before creating any output or launching the compiler. Result labels use round-trip numeric representations instead of rounding distinct values to the same text.
 
 The runs are every combination of the values, the last parameter changing fastest. Two
 parameters with 2 and 3 values give 6 runs.
