@@ -165,10 +165,8 @@ fn tokenize(html: &str) -> Vec<Token> {
         if let Some(name) = inner.strip_prefix('/') {
             out.push(Token::Close(tag_name(name)));
         } else {
-            let self_closing = inner.trim_end().ends_with('/');
-            let inner = inner.trim_end().trim_end_matches('/');
             let name = tag_name(inner);
-            let attrs = parse_attrs(&inner[name.len().min(inner.len())..]);
+            let (attrs, self_closing) = parse_attrs(&inner[name.len().min(inner.len())..]);
             // Drop the content of script/style entirely.
             if name == "script" || name == "style" {
                 let close = format!("</{name}");
@@ -215,7 +213,7 @@ fn tag_name(s: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn parse_attrs(s: &str) -> Vec<(String, String)> {
+fn parse_attrs(s: &str) -> (Vec<(String, String)>, bool) {
     let mut out = Vec::new();
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0;
@@ -223,8 +221,20 @@ fn parse_attrs(s: &str) -> Vec<(String, String)> {
         while i < chars.len() && chars[i].is_whitespace() {
             i += 1;
         }
+        if i == chars.len() {
+            break;
+        }
+        // A standalone slash may close the tag here, but a slash consumed in an
+        // unquoted attribute value belongs to that value (e.g. href=https://host/).
+        if chars[i] == '/' {
+            if chars[i + 1..].iter().all(|c| c.is_whitespace()) {
+                return (out, true);
+            }
+            i += 1;
+            continue;
+        }
         let start = i;
-        while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '=' {
+        while i < chars.len() && !chars[i].is_whitespace() && !matches!(chars[i], '=' | '/') {
             i += 1;
         }
         let name: String = chars[start..i]
@@ -263,7 +273,7 @@ fn parse_attrs(s: &str) -> Vec<(String, String)> {
             i += 1;
         }
     }
-    out
+    (out, false)
 }
 
 fn push_text(out: &mut Vec<Token>, raw: &str) {
@@ -936,5 +946,62 @@ mod unicode_entity_regression {
         assert!(inlines.iter().any(
             |i| matches!(i, Inline::Image(image) if image.src==src && image.alt=="&日本語あ")
         ));
+    }
+}
+
+#[cfg(test)]
+mod attribute_solidus_regression {
+    use super::*;
+
+    #[test]
+    fn trailing_solidus_is_part_of_unquoted_url_not_the_tag() {
+        let blocks = parse("<p><a href=https://example.test/path/>link</a> <img src=modelica://P/Resources/image/> after</p>");
+        let Block::Paragraph(inlines) = &blocks[0] else {
+            panic!("expected paragraph")
+        };
+        assert!(inlines.iter().any(|i|matches!(i,Inline::Text{text,link:Some(link),..} if text=="link" && link=="https://example.test/path/")));
+        assert!(inlines.iter().any(
+            |i| matches!(i,Inline::Image(image) if image.src=="modelica://P/Resources/image/")
+        ));
+        assert!(plain_text(&blocks).contains("after"));
+    }
+
+    #[test]
+    fn standalone_solidus_is_still_a_self_closing_marker() {
+        for (source, expected_src, expected_self_closing) in [
+            ("<img src=path/>", "path/", false),
+            ("<img src=path//>", "path//", false),
+            ("<img src=path/ />", "path/", true),
+            ("<img src='path/'/>", "path/", true),
+            ("<img src=\"path/\" />", "path/", true),
+            ("<img src=path />", "path", true),
+        ] {
+            let tokens = tokenize(source);
+            let Token::Open {
+                attrs,
+                self_closing,
+                ..
+            } = &tokens[0]
+            else {
+                panic!("expected token")
+            };
+            assert_eq!(*self_closing, expected_self_closing, "{source}");
+            assert!(
+                attrs
+                    .iter()
+                    .any(|(key, value)| key == "src" && value == expected_src),
+                "{source}: {attrs:?}"
+            );
+        }
+        assert!(matches!(
+            &tokenize("<br/>")[0],
+            Token::Open {
+                self_closing: true,
+                ..
+            }
+        ));
+        assert!(
+            matches!(&tokenize("<img hidden/>")[0], Token::Open{self_closing:true,attrs,..} if attrs==&vec![("hidden".into(),String::new())])
+        );
     }
 }
