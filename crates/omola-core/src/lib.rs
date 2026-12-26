@@ -174,6 +174,14 @@ pub struct CommandResult {
     pub result_file: Option<PathBuf>,
 }
 
+/// Source provenance captured in the same compiler invocation as a script simulation.
+/// An input list identifies requested files, not proof that every file was loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimulationSourceProvenance {
+    pub model: Option<PathBuf>,
+    pub requested_sources: Vec<PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Omc {
     executable: PathBuf,
@@ -391,6 +399,28 @@ impl Omc {
         class: &str,
         config: SimulationConfig<'_>,
     ) -> Result<CommandResult, BackendError> {
+        self.simulate_sources(sources, class, config, false)
+            .map(|(result, _)| result)
+    }
+
+    /// Simulate a class from an ordered script session. Capture its compiler-
+    /// reported defining source without assuming that the last input owns it.
+    pub fn simulate_class_with_source_provenance(
+        &self,
+        sources: &[PathBuf],
+        class: &str,
+        config: SimulationConfig<'_>,
+    ) -> Result<(CommandResult, SimulationSourceProvenance), BackendError> {
+        self.simulate_sources(sources, class, config, true)
+    }
+
+    fn simulate_sources(
+        &self,
+        sources: &[PathBuf],
+        class: &str,
+        config: SimulationConfig<'_>,
+        capture_source: bool,
+    ) -> Result<(CommandResult, SimulationSourceProvenance), BackendError> {
         let SimulationConfig {
             stop_time,
             result,
@@ -480,9 +510,26 @@ impl Omc {
         };
         script.push_str(&user_sources_script(&sources));
         script.push_str(&verify_loaded_library_versions_script(libraries));
+        // Write the optional source report into this invocation's private
+        // workspace, rather than infer a file from a diagnostic or load order.
+        // getSourceFile returns an empty string when no filename is available.
+        let source_report = format!("{output_prefix}_class_source.txt");
+        if capture_source {
+            script.push_str(&format!(
+                "writeFile(\"{source_report}\", getSourceFile({class}));\n"
+            ));
+        }
         script.push_str(&simulate_call(class, &output_prefix, &config, &simflags)?);
         let (result, workspace, _cleanup) = self.run_script_in_temp(&script)?;
         let mut result = reject_failed_library_pin(result, libraries)?;
+        let provenance = SimulationSourceProvenance {
+            model: if capture_source {
+                source_from_report(&workspace.join(&source_report), &sources)
+            } else {
+                None
+            },
+            requested_sources: sources,
+        };
         // A simulation can complete after OMC ignores an override. Verify the
         // generated inventory before publishing the result.
         if !parameters.is_empty() || !initial.is_empty() {
@@ -541,7 +588,7 @@ impl Omc {
             .output
             .replace_range(quoted_result_field, &quote_result_destination(&result_path));
         result.result_file = Some(result_path);
-        Ok(result)
+        Ok((result, provenance))
     }
 
     /// Export one FMU through OMC and copy the resulting archive without overwriting.
@@ -1176,6 +1223,18 @@ impl Drop for TempDir {
             let _ = fs::remove_dir_all(&self.path);
         }
     }
+}
+
+fn source_from_report(report: &Path, sources: &[PathBuf]) -> Option<PathBuf> {
+    let reported = fs::read_to_string(report).ok()?;
+    let path = Path::new(&reported);
+    // Missing/relative names (including interactive buffers) cannot establish
+    // ownership. Do not treat an unrelated/library filename as an opened file.
+    if !path.is_absolute() {
+        return None;
+    }
+    let canonical = fs::canonicalize(path).ok()?;
+    sources.iter().find(|source| **source == canonical).cloned()
 }
 
 fn readable_model(path: &Path) -> Result<PathBuf, BackendError> {
