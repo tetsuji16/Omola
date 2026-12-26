@@ -301,6 +301,18 @@ impl Parser<'_> {
                             function: name,
                             arguments: Vec::new(),
                         },
+                        // Dymola's documented conversion scripts use bare clear
+                        // on its own line, without a semicolon. Do not accept
+                        // arbitrary bare commands or same-line arguments.
+                        Some(Token::Ident(_))
+                            if matches!(name.as_str(), "clear" | "Dymola.clear")
+                                && self.line() > line =>
+                        {
+                            StatementKind::Call {
+                                function: name,
+                                arguments: Vec::new(),
+                            }
+                        }
                         Some(other) => {
                             return Err(syntax_error(
                                 self.file,
@@ -503,6 +515,11 @@ const SIGNATURES: &[Signature] = &[
         named_only: &[],
     },
     Signature {
+        name: "clear",
+        positional: &[],
+        named_only: &[],
+    },
+    Signature {
         name: "checkModel",
         positional: &["problem", "simulate"],
         named_only: &[],
@@ -682,10 +699,13 @@ fn problem_class(problem: &str) -> Result<(String, Vec<(String, String)>), Refus
         Refusal::Invalid(format!("modifier list of `{problem}` has no closing `)`"))
     })?;
     let mut modifiers = Vec::new();
-    for item in inner
-        .split(',')
+    if inner.trim().is_empty() {
+        return Ok((class, modifiers));
+    }
+    for item in omola_core::split_override_list(inner, "modifier")
+        .map_err(|error| Refusal::Invalid(error.to_string()))?
+        .into_iter()
         .map(str::trim)
-        .filter(|item| !item.is_empty())
     {
         let (name, value) = item.split_once('=').ok_or_else(|| {
             Refusal::Unsupported(format!(
@@ -751,13 +771,13 @@ fn simulate_request(bound: &Bound) -> Result<SimulateRequest, Refusal> {
     // Dymola uses outputInterval when it is positive, else numberOfIntervals; 0 for both
     // keeps the default grid (500 intervals in both tools).
     let number_of_intervals = if output_interval > 0.0 {
-        let count = ((stop_time - start_time) / output_interval).round();
-        if count < 1.0 || count > f64::from(u32::MAX) {
-            return Err(Refusal::Invalid(format!(
-                "outputInterval {output_interval} does not fit between {start_time} and {stop_time}"
-            )));
-        }
-        Some(count as u32)
+        Some(
+            crate::uniform_interval_count(start_time, stop_time, output_interval).map_err(
+                |reason| {
+                    Refusal::Unsupported(format!("outputInterval {output_interval}: {reason}"))
+                },
+            )?,
+        )
     } else if intervals > 0.0 {
         Some(intervals as u32)
     } else {
@@ -879,6 +899,15 @@ impl Session {
         }
     }
 
+    /// Detach only this script's remembered sources and views. The working
+    /// directory and all user files remain intact. OMC is invoked afresh for
+    /// model commands, and standard libraries are still inferred lazily.
+    fn clear(&mut self) {
+        self.opened.clear();
+        self.last_result = None;
+        self.plot = None;
+    }
+
     fn resolve(&self, path: &str) -> PathBuf {
         let path = Path::new(path);
         if path.is_absolute() {
@@ -929,6 +958,12 @@ fn execute(
     let invalid = Refusal::Invalid;
     match function {
         "exit" => Ok(Outcome::Exit),
+        "clear" => {
+            session.clear();
+            Ok(Outcome::Done(true, vec![
+                "cleared opened models, result and plot references; files and working directory unchanged".into()
+            ]))
+        }
         "cd" => match bound.string("dir").map_err(invalid)? {
             None => Ok(Outcome::Done(
                 true,
@@ -1157,23 +1192,18 @@ fn simulate(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let prefix = session.cwd.join(&request.result_file);
+    // Stage the replacement in a sibling directory, so a compilation,
+    // simulation or override-validation failure cannot erase the last result.
+    let stage = match omola_core::TempDir::new_in(&session.cwd, "script-result") {
+        Ok(stage) => stage,
+        Err(error) => {
+            return Outcome::Done(false, vec![format!("could not stage result: {error}")])
+        }
+    };
+    let prefix = stage.path().join(&request.result_file);
     let result_path = session.cwd.join(format!("{}.mat", request.result_file));
     let sidecar = result_path.with_extension("json");
     let mut messages = Vec::new();
-    // Dymola overwrites its result file on every run; Omola's simulate refuses to, so the
-    // script removes the previous result and its run sidecar first.
-    for stale in [&result_path, &sidecar] {
-        if stale.is_file() {
-            if let Err(error) = std::fs::remove_file(stale) {
-                return Outcome::Done(
-                    false,
-                    vec![format!("could not replace {}: {error}", stale.display())],
-                );
-            }
-            messages.push(format!("replaced {}", stale.display()));
-        }
-    }
     let libraries = session.libraries(&request.class);
     let result = omc().and_then(|omc| {
         omc.simulate_class_with_sources(
@@ -1196,7 +1226,30 @@ fn simulate(
         )
     });
     match result {
-        Ok(command) => {
+        Ok(mut command) => {
+            let Some(staged_result) = command.result_file.as_ref() else {
+                return Outcome::Done(false, vec!["simulation produced no result file".into()]);
+            };
+            // Rename on the same filesystem only after the new file is ready.
+            if let Err(error) = std::fs::rename(staged_result, &result_path) {
+                return Outcome::Done(
+                    false,
+                    vec![format!(
+                        "could not publish {}: {error}",
+                        result_path.display()
+                    )],
+                );
+            }
+            command.result_file = Some(result_path.clone());
+            // Invalidate the old result's metadata only after replacement.
+            if sidecar.is_file() {
+                if let Err(error) = std::fs::remove_file(&sidecar) {
+                    messages.push(format!(
+                        "could not replace old metadata {}: {error}",
+                        sidecar.display()
+                    ));
+                }
+            }
             let model = session
                 .opened
                 .last()
@@ -1446,6 +1499,64 @@ exit()
     }
 
     #[test]
+    fn clear_only_accepts_a_bare_line_or_no_arguments() {
+        let statements = parse(
+            "s.mos",
+            "clear\n// comment\nopenModel(\"a.mo\"); Dymola.clear(); clear;",
+        )
+        .unwrap();
+        assert_eq!(statements.len(), 4);
+        assert_eq!(statements[0].line, 1);
+        assert_eq!(call(&statements[0]), ("clear", &[][..]));
+        assert_eq!(call(&statements[2]), ("Dymola.clear", &[][..]));
+        assert!(parse("s.mos", "clear openModel(\"a.mo\");").is_err());
+        assert!(parse("s.mos", "clear \"a.mo\";").is_err());
+        assert!(parse("s.mos", "unknown\nopenModel(\"a.mo\");").is_err());
+    }
+
+    #[test]
+    fn clear_discards_only_own_session_references_without_touching_disk() {
+        let dir = temp_dir("clear");
+        let source = dir.join("models/Ball.mo");
+        let csv = dir.join("result.csv");
+        let result_bytes = b"time,x\n0,1\n1,2\n";
+        std::fs::write(&csv, result_bytes).unwrap();
+        let mut first = Session::new(dir.clone());
+        let mut second = Session::new(dir.clone());
+        for session in [&mut first, &mut second] {
+            session.opened.push(source.clone());
+            session.last_result = Some(csv.clone());
+            assert!(run_text("plot({\"x\"});", session).0.unwrap());
+        }
+        let (result, _, _) = run_text("clear(true);", &mut first);
+        assert!(result.is_err());
+        assert_eq!(first.opened.as_slice(), std::slice::from_ref(&source));
+        assert_eq!(first.last_result.as_ref(), Some(&csv));
+        assert!(first.plot.is_some());
+        let (result, out, _) = run_text("clear(); clear;", &mut first);
+        assert!(result.unwrap());
+        assert_eq!(out, "true\ntrue\n");
+        assert_eq!(first.cwd, dir);
+        assert!(first.opened.is_empty() && first.last_result.is_none() && first.plot.is_none());
+        assert_eq!(second.opened.as_slice(), std::slice::from_ref(&source));
+        assert_eq!(second.last_result.as_ref(), Some(&csv));
+        assert!(second.plot.is_some());
+        let (result, _, err) = run_text("exportPlotAsImage(\"stale.svg\");", &mut first);
+        assert!(!result.unwrap());
+        assert!(err.contains("there is no plot to export"));
+        assert!(!dir.join("stale.svg").exists());
+        let (result, _, err) = run_text("plot({\"x\"});", &mut first);
+        assert!(!result.unwrap());
+        assert!(err.contains("no simulation result"));
+        assert_eq!(std::fs::read(&csv).unwrap(), result_bytes);
+        assert_eq!(
+            std::fs::read_to_string(&source).unwrap(),
+            "model Ball end Ball;"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_false_result_stops_the_script_and_keeps_earlier_output() {
         let dir = temp_dir("false");
         let mut session = Session::new(dir.clone());
@@ -1488,6 +1599,12 @@ exit()
                 1,
                 "unsupported argument `logLevel` of Dymola command `simulateModel`",
             ),
+            (
+                "simulateModel(\"Ball\", stopTime=1, outputInterval=0.3)",
+                1,
+                "partial final interval",
+            ),
+            ("simulateModel(\"Ball\", method=\"Heun\")", 1, "Heun"),
             (
                 "simulateModel(\"Ball\", fixedstepsize=0.1)",
                 1,
@@ -1565,7 +1682,7 @@ exit()
             }
         );
         let request = simulate_request(&bound(
-            "\"Pkg.Ball(e=0.5, g=9.81)\", 1, 3, 0, 0.5, \"Radau\", 1e-6, 0, \"run1\", initialNames={\"h\"}, initialValues={2}",
+            "\"Pkg.Ball(e=0.5, g=9.81)\", 1, 3, 0, 0.5, \"Dassl\", 1e-6, 0, \"run1\", initialNames={\"h\"}, initialValues={2}",
         ))
         .unwrap();
         assert_eq!(request.class, "Pkg.Ball");
@@ -1584,6 +1701,42 @@ exit()
                 .number_of_intervals,
             Some(250)
         );
+        assert_eq!(
+            simulate_request(&bound(
+                "\"Ball\", startTime=100, stopTime=100.3, outputInterval=0.1"
+            ))
+            .unwrap()
+            .number_of_intervals,
+            Some(3)
+        );
+        assert!(simulate_request(&bound(
+            "\"Ball\", startTime=100, stopTime=100.30000000000002, outputInterval=0.1"
+        ))
+        .is_err());
+        assert!(simulate_request(&bound(
+            "\"Ball\", startTime=10000000000000000, stopTime=10000000000000002, outputInterval=0.1"
+        ))
+        .is_err());
+        assert!(simulate_request(&bound(
+            "\"Ball\", startTime=10000000000000000, stopTime=10000000000000006, outputInterval=2.9"
+        ))
+        .is_err());
+        assert_eq!(
+            simulate_request(&bound(
+                "\"Ball\", startTime=100.1, stopTime=100.4, outputInterval=0.1"
+            ))
+            .unwrap()
+            .number_of_intervals,
+            Some(3)
+        );
+        assert!(simulate_request(&bound(
+            "\"Ball\", startTime=100.1, stopTime=100.40000000000002, outputInterval=0.1"
+        ))
+        .is_err());
+        assert!(simulate_request(&bound(
+            "\"Ball\", startTime=100.1, stopTime=100.39999999999999, outputInterval=0.1"
+        ))
+        .is_err());
         for (arguments, text) in [
             ("\"\"", "without a `problem`"),
             ("\"Ball\", stopTime=-1", "earlier than startTime"),
@@ -1614,6 +1767,7 @@ exit()
             [
                 "cd",
                 "openModel",
+                "clear",
                 "checkModel",
                 "translateModel",
                 "simulateModel",

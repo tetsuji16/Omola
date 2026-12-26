@@ -18,11 +18,13 @@ fn translate_job_reports_success_through_fake_omc() {
     let root = std::env::temp_dir().join(format!("omola-gui-translate-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let fake = root.join("fake-omc");
+    let build = root.join("work/run-1/build");
+    let artifact = root.join("fixture-executable");
+    std::fs::copy(std::env::current_exe().unwrap(), &artifact).unwrap();
     std::fs::write(
-            &fake,
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'OpenModelica 1.27.1 (fake)'; exit 0; fi\nprintf 'OMOLA_BEGIN build\\nM\\nOMOLA_END build\\nOMOLA_BEGIN errors\\n\\nOMOLA_END errors\\n'\n",
-        )
-        .unwrap();
+        &fake,
+        format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'OpenModelica 1.27.1 (fake)'; exit 0; fi\nif grep -q 'buildModel(Broken)' \"$1\"; then printf 'OMOLA_TRANSLATE_ERRORS\\r\\nError: dependent translation failure sentinel\\r\\n'; exit 0; fi\nbuild=$(find '{}' -mindepth 1 -maxdepth 1 -type d)\ncp '{}' \"$build/M\"\nprintf '<fmiModelDescription modelName=\"M\"><ModelVariables/></fmiModelDescription>' > \"$build/M_init.xml\"\nprintf 'OMOLA_TRANSLATE_EXECUTABLE:M\\nOMOLA_TRANSLATE_INIT:M_init.xml\\nOMOLA_TRANSLATE_ERRORS\\r\\nWarning: dependent translation diagnostic sentinel\\r\\n'\n", build.display(), artifact.display()),
+    ).unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::env::set_var("OMOLA_OMC", &fake);
 
@@ -52,9 +54,55 @@ fn translate_job_reports_success_through_fake_omc() {
         }
         thread::sleep(Duration::from_millis(20));
     }
-    assert_eq!(
-        finished.expect("translation finished"),
-        "Translation of M finished (M)."
+    let message = finished.expect("translation finished");
+    assert!(message.contains("Translation of M finished"), "{message}");
+    assert!(message.contains("M_init.xml"), "{message}");
+    assert!(
+        message.ends_with("Warning: dependent translation diagnostic sentinel"),
+        "{message}"
+    );
+    for prefix in ["Executable: ", "Init file: "] {
+        let path = PathBuf::from(
+            message
+                .lines()
+                .find_map(|line| line.strip_prefix(prefix))
+                .unwrap(),
+        );
+        assert!(path.is_file());
+        assert_eq!(
+            path.parent().unwrap().parent().unwrap(),
+            build.canonicalize().unwrap()
+        );
+    }
+    worker.submit(Job::Translate {
+        class: "Broken".into(),
+        context: ClassContext {
+            other_sources: Vec::new(),
+            libraries: vec![],
+            user_source: Some("model Broken Real x = 1; end Broken;".into()),
+        },
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut failed = None;
+    while failed.is_none() && Instant::now() < deadline {
+        for event in worker.poll() {
+            match event {
+                Event::Log(LogTab::Translation, LogLevel::Error, message) => failed = Some(message),
+                Event::Log(LogTab::Translation, LogLevel::Info, message)
+                    if message.contains("finished") =>
+                {
+                    panic!("failed translation reported success: {message}")
+                }
+                Event::SimulationFinished(_) => panic!("Translate must not simulate"),
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let failed = failed.expect("translation should report failure");
+    assert!(
+        failed.contains("Error: dependent translation failure sentinel"),
+        "{failed}"
     );
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -114,6 +162,79 @@ fn translate_bouncing_ball_with_real_omc() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The same dependent build as the CLI test, through the GUI worker rather than a physical GUI.
+#[test]
+#[ignore = "requires real OpenModelica and MSL 4.1.0"]
+fn translate_dependent_model_with_real_omc() {
+    std::env::var_os("OMOLA_OMC").expect("OMOLA_OMC required for real test");
+    let root = std::env::temp_dir().join(format!("omola-gui-dependent-{}", std::process::id()));
+    let worker = Worker::spawn(root.join("work"), || {});
+    worker.submit(Job::Translate {
+        class: "TranslationStudy.DependentBuild".into(),
+        context: ClassContext {
+            libraries: vec![LibrarySpec::new("Modelica", Some("4.1.0"))],
+            other_sources: vec![
+                include_str!("../../../../tests/compat/fixtures/TranslationDependency.mo").into(),
+                include_str!("../../../../tests/compat/fixtures/TranslationConstants.mo").into(),
+            ],
+            user_source: Some(
+                include_str!("../../../../tests/compat/fixtures/DependentBuild.mo").into(),
+            ),
+        },
+    });
+    let message = wait_for(&worker, 180, |event| match event {
+        Event::Log(LogTab::Translation, LogLevel::Info, message)
+            if message.contains("finished") =>
+        {
+            Some(message)
+        }
+        Event::SimulationFinished(_) => panic!("Translate must not simulate"),
+        _ => None,
+    });
+    assert!(
+        message.contains("TranslationStudy.DependentBuild_init.xml"),
+        "{message}"
+    );
+    let reported = |prefix: &str| {
+        PathBuf::from(
+            message
+                .lines()
+                .find_map(|line| line.strip_prefix(prefix))
+                .unwrap(),
+        )
+    };
+    let exe = reported("Executable: ");
+    let init = reported("Init file: ");
+    let build = exe.parent().unwrap().to_path_buf();
+    assert_eq!(
+        build.parent().unwrap().canonicalize().unwrap(),
+        root.join("work/run-1/build").canonicalize().unwrap()
+    );
+    assert!(exe.is_file() && init.is_file());
+    assert!(std::fs::read_to_string(init)
+        .unwrap()
+        .contains("fmiModelDescription"));
+    assert!(std::fs::read_dir(&build).unwrap().all(|entry| !entry
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with("_res.mat")));
+    let output = std::process::Command::new(exe)
+        .current_dir(&build)
+        .arg("-r=explicit-run.mat")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let trajectory =
+        omola_core::mat::read_trajectory_file(&build.join("explicit-run.mat")).unwrap();
+    assert_eq!(trajectory.time.first(), Some(&0.0));
+    assert_eq!(trajectory.time.last(), Some(&1.0));
+    for (t, x) in trajectory.time.iter().zip(trajectory.series("x").unwrap()) {
+        assert!((x - (1.0 + 2.0 * t)).abs() < 1e-8, "x={x} at t={t}");
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// Two runs of a sweep over `restitution` give different trajectories (G49).
 #[test]
 #[ignore = "needs OpenModelica; run with --ignored and OMOLA_OMC set"]
@@ -162,6 +283,7 @@ fn set_experiment_keeps_other_annotations_with_real_omc() {
         std::env::temp_dir().join(format!("omola-gui-real-experiment-{}", std::process::id()));
     let worker = Worker::spawn(root.join("work"), || {});
     worker.submit(Job::EditModel {
+        request_id: crate::backend::RequestId(1),
             doc_text: "model M\n  Real x;\nequation\n  x = 1;\n  annotation(Icon(graphics = {Rectangle(extent = {{-100, -100}, {100, 100}})}), experiment(StopTime = 1));\nend M;\n".into(),
             file_name: "M.mo".into(),
             class: "M".into(),
@@ -207,7 +329,7 @@ fn simulate_job_reads_result_through_fake_omc() {
     std::fs::write(
             &fake,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'OpenModelica 1.27.1 (fake)'; exit 0; fi\ncp '{}' ./fake_res.mat\necho 'OMOLA_RESULT_FILE:fake_res.mat'\n",
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'OpenModelica 1.27.1 (fake)'; exit 0; fi\nprefix=$(sed -n 's/.*fileNamePrefix=\"\\([^\"]*\\)\".*/\\1/p' \"$1\")\ntest -n \"$prefix\" || exit 1\nresult=\"$prefix\"_res.mat\ncp '{}' \"$result\"\nprintf 'record SimulationResult\\n    resultFile = \"%s\"\\nend SimulationResult;\\n' \"$result\"\n",
                 mat_path.display()
             ),
         )
@@ -332,6 +454,55 @@ fn simulate_bouncing_ball_with_real_omc() {
 
     let gravity = result.index_of("gravity").expect("gravity variable");
     assert!(result.variables[gravity].is_parameter);
+
+    // Independently derive exact event boundaries from this real OMC result.
+    let velocity = result.series("velocity").unwrap();
+    let event = result
+        .time
+        .windows(2)
+        .zip(velocity.windows(2))
+        .position(|(t, v)| t[0] == t[1] && v[0] < 0. && v[1] > 0.)
+        .unwrap();
+    let t = result.time[event];
+    let first = result.time.iter().position(|&x| x == t).unwrap();
+    let last = result.time.iter().rposition(|&x| x == t).unwrap();
+    let before = velocity[first].to_bits();
+    let after = velocity[last].to_bits();
+    let mut app = crate::app::OmolaApp::with_worker(worker);
+    app.add_run_tagged(*outcome, None);
+    let id = app.runs[0].id;
+    *app.active_signals_mut() = vec![crate::app::PlotSignal {
+        run_id: id,
+        variable: "velocity".into(),
+    }];
+    app.request_query_csv();
+    let mut settings = app.query_dialog.take().unwrap();
+    // First export all stored rows as CSV, then query both MAT and CSV via the
+    // same GUI backend and compare to the independently located event states.
+    let csv_path = root.join("query-source.csv");
+    std::fs::write(&csv_path, app.query_csv(&settings).unwrap()).unwrap();
+    app.add_run_tagged(
+        SimulationOutcome {
+            class: "BouncingBallCsv".into(),
+            result_file: csv_path.clone(),
+            result: read_result_file(&csv_path).unwrap(),
+            elapsed_seconds: 0.,
+        },
+        None,
+    );
+    let csv_id = app.runs.last().unwrap().id;
+    settings.interpolate = true;
+    settings.times = t.to_string();
+    for run in [id, csv_id] {
+        settings.run_id = run;
+        for (side, expected) in [(true, before), (false, after)] {
+            settings.before = side;
+            let output = app.query_csv(&settings).unwrap();
+            let actual = mat::read_csv_trajectory(&output).unwrap();
+            assert_eq!(actual.time, [t]);
+            assert_eq!(actual.series("velocity").unwrap()[0].to_bits(), expected);
+        }
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -422,6 +593,7 @@ fn edit_model_adds_component_with_real_omc() {
     let root = std::env::temp_dir().join(format!("omola-gui-edit-{}", std::process::id()));
     let worker = Worker::spawn(root.join("work"), || {});
     worker.submit(Job::EditModel {
+        request_id: crate::backend::RequestId(2),
         doc_text: "model A Real x; equation der(x)=-x; end A;".into(),
         file_name: "A.mo".into(),
         class: "A".into(),
@@ -603,6 +775,7 @@ fn diagram_edit_flow_with_real_omc() {
     let mut source = "model A end A;".to_owned();
 
     worker.submit(Job::EditModel {
+        request_id: crate::backend::RequestId(3),
         doc_text: source.clone(),
         file_name: "A.mo".into(),
         class: "A".into(),
@@ -634,6 +807,7 @@ fn diagram_edit_flow_with_real_omc() {
     );
 
     worker.submit(Job::EditModel {
+        request_id: crate::backend::RequestId(4),
         doc_text: source.clone(),
         file_name: "A.mo".into(),
         class: "A".into(),
@@ -654,6 +828,7 @@ fn diagram_edit_flow_with_real_omc() {
     assert!(source.contains("rotation = 90"), "{source}");
 
     worker.submit(Job::EditModel {
+        request_id: crate::backend::RequestId(5),
         doc_text: source.clone(),
         file_name: "A.mo".into(),
         class: "A".into(),
@@ -699,6 +874,7 @@ fn diagram_edit_flow_with_real_omc() {
     assert!(outcome.result.series("firstOrder.y").is_some());
 
     worker.submit(Job::EditModel {
+        request_id: crate::backend::RequestId(6),
         doc_text: source.clone(),
         file_name: "A.mo".into(),
         class: "A".into(),
@@ -715,6 +891,7 @@ fn diagram_edit_flow_with_real_omc() {
     assert!(source.contains("connect(sine.y, filter.u)"), "{source}");
 
     worker.submit(Job::EditModel {
+        request_id: crate::backend::RequestId(7),
         doc_text: source.clone(),
         file_name: "A.mo".into(),
         class: "A".into(),
@@ -870,4 +1047,129 @@ fn msl_browse_document_and_simulate_with_real_omc() {
         "drive never spun up"
     );
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn failed_model_edit_preserves_the_request_id() {
+    let id = RequestId(654);
+    let events = std::cell::RefCell::new(Vec::new());
+    fail_job(
+        Job::EditModel {
+            request_id: id,
+            doc_text: "model A end A;".into(),
+            file_name: "A.mo".into(),
+            class: "A".into(),
+            ops: vec![],
+            libraries: vec![],
+        },
+        "OMC missing".into(),
+        &|event| events.borrow_mut().push(event),
+    );
+    assert!(events.borrow().iter().any(|event| matches!(event,Event::ModelEdited{request_id,class,result:Err(message)} if *request_id==id && class=="A" && message=="OMC missing")));
+}
+
+#[test]
+#[cfg(unix)]
+fn successful_model_edit_worker_echoes_request_id() {
+    let _env = FAKE_OMC.lock().unwrap_or_else(|e| e.into_inner());
+    let root = std::env::temp_dir().join(format!("omola-gui-edit-token-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let fake = root.join("fake-omc");
+    std::fs::write(&fake,"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'OpenModelica 1.27.1 (fake)'; exit 0; fi\nprintf 'OMOLA_EDIT_BEGIN\\nmodel A Real y; end A;\\nOMOLA_EDIT_END\\n'\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let previous = std::env::var_os("OMOLA_OMC");
+    std::env::set_var("OMOLA_OMC", &fake);
+    let worker = Worker::spawn(root.join("work"), || {});
+    let id = RequestId(789);
+    worker.submit(Job::EditModel {
+        request_id: id,
+        doc_text: "model A Real x; end A;".into(),
+        file_name: "A.mo".into(),
+        class: "A".into(),
+        ops: vec![],
+        libraries: vec![],
+    });
+    let (returned, class, result) = wait_for(&worker, 20, |event| match event {
+        Event::ModelEdited {
+            request_id,
+            class,
+            result,
+        } => Some((request_id, class, result)),
+        _ => None,
+    });
+    match previous {
+        Some(value) => std::env::set_var("OMOLA_OMC", value),
+        None => std::env::remove_var("OMOLA_OMC"),
+    }
+    assert_eq!(returned, id);
+    assert_eq!(class, "A");
+    assert_eq!(result.unwrap(), "model A Real y; end A;");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn failed_parameter_request_echoes_request_id_and_class() {
+    let id = RequestId(991);
+    let events = std::cell::RefCell::new(Vec::new());
+    fail_job(
+        Job::LoadParameters {
+            request_id: id,
+            component_type: "Real".into(),
+            class: "A".into(),
+            component: "x".into(),
+            context: ClassContext {
+                libraries: vec![],
+                user_source: None,
+                other_sources: vec![],
+            },
+        },
+        "OMC missing".into(),
+        &|event| events.borrow_mut().push(event),
+    );
+    assert!(events.borrow().iter().any(|event| matches!(event,Event::Parameters{request_id,class,component,result:Err(message)} if *request_id==id && class=="A" && component=="x" && message=="OMC missing")));
+}
+
+#[test]
+#[cfg(unix)]
+fn parameter_worker_success_echoes_request_id_and_class() {
+    let _env = FAKE_OMC.lock().unwrap_or_else(|e| e.into_inner());
+    let root =
+        std::env::temp_dir().join(format!("omola-gui-parameter-token-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let fake = root.join("fake-omc");
+    std::fs::write(&fake,"#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'OpenModelica 1.27.1 (fake)'; exit 0; fi\nprintf 'OMOLA_BEGIN instance\\n{\"name\":\"A\",\"elements\":[]}\\nOMOLA_END instance\\n'\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let previous = std::env::var_os("OMOLA_OMC");
+    std::env::set_var("OMOLA_OMC", &fake);
+    let worker = Worker::spawn(root.join("work"), || {});
+    let id = RequestId(992);
+    worker.submit(Job::LoadParameters {
+        request_id: id,
+        component_type: "Real".into(),
+        class: "A".into(),
+        component: "x".into(),
+        context: ClassContext {
+            libraries: vec![],
+            user_source: None,
+            other_sources: vec![],
+        },
+    });
+    let (returned, class, component, result) = wait_for(&worker, 20, |event| match event {
+        Event::Parameters {
+            request_id,
+            class,
+            component,
+            result,
+        } => Some((request_id, class, component, result)),
+        _ => None,
+    });
+    match previous {
+        Some(value) => std::env::set_var("OMOLA_OMC", value),
+        None => std::env::remove_var("OMOLA_OMC"),
+    }
+    assert_eq!(returned, id);
+    assert_eq!(class, "A");
+    assert_eq!(component, "x");
+    assert!(result.unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(root);
 }

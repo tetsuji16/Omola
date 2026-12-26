@@ -20,9 +20,24 @@ use crate::library::{self, LibrarySpec};
 pub struct ResidentSlot {
     omc: Option<ResidentOmc>,
     /// Sessions that broke or could not start. After [`MAX_FAILURES`] the worker stops
-    /// trying for the rest of the run, so a setup without ZeroMQ support does not pay
+    /// trying for this context, so a setup without ZeroMQ support does not pay
     /// for a failed start on every query.
     failures: u32,
+    context: Option<SessionContext>,
+}
+
+/// OMC resolves relative paths in its process directory and retains loaded libraries.
+#[derive(Debug, PartialEq, Eq)]
+struct SessionContext {
+    executable: PathBuf,
+    work: PathBuf,
+    libraries: Vec<LibrarySpec>,
+}
+
+impl SessionContext {
+    fn matches(&self, executable: &Path, work: &Path, libraries: &[LibrarySpec]) -> bool {
+        self.executable == executable && self.work == work && self.libraries == libraries
+    }
 }
 
 const MAX_FAILURES: u32 = 3;
@@ -40,21 +55,32 @@ impl ResidentSlot {
         libraries: &[LibrarySpec],
         files: &[PathBuf],
     ) -> Option<Result<String, String>> {
-        if self.failures >= MAX_FAILURES || std::env::var_os("OMOLA_NO_RESIDENT_OMC").is_some() {
+        if std::env::var_os("OMOLA_NO_RESIDENT_OMC").is_some() {
             return None;
         }
-        if !self
-            .omc
-            .as_mut()
-            .is_some_and(|r| r.matches(executable, libraries))
-        {
+        self.query(executable, work, class, libraries, files)
+    }
+
+    fn query(
+        &mut self,
+        executable: &Path,
+        work: &Path,
+        class: &str,
+        libraries: &[LibrarySpec],
+        files: &[PathBuf],
+    ) -> Option<Result<String, String>> {
+        self.select_context(executable, work, libraries);
+        if self.failures >= MAX_FAILURES {
+            return None;
+        }
+        if !self.omc.as_mut().is_some_and(|r| r.session.is_alive()) {
             // Stop the old process before starting another one.
             self.omc = None;
             match ResidentOmc::start(executable, work, libraries) {
                 Ok(omc) => self.omc = Some(omc),
                 Err(_) => {
                     // A start that fails (no ZeroMQ, library not installed) will fail the
-                    // same way next time: do not try again in this run.
+                    // same way next time: do not try again in this context.
                     self.failures = MAX_FAILURES;
                     return None;
                 }
@@ -69,11 +95,27 @@ impl ResidentSlot {
             }
         }
     }
+
+    /// Keep at most one context. A missing library or unavailable compiler in A must not
+    /// disable B. Changing any input discards both the process and its retry budget.
+    fn select_context(&mut self, executable: &Path, work: &Path, libraries: &[LibrarySpec]) {
+        if !self
+            .context
+            .as_ref()
+            .is_some_and(|c| c.matches(executable, work, libraries))
+        {
+            self.omc = None;
+            self.failures = 0;
+            self.context = Some(SessionContext {
+                executable: executable.to_owned(),
+                work: work.to_owned(),
+                libraries: libraries.to_vec(),
+            });
+        }
+    }
 }
 
 pub struct ResidentOmc {
-    executable: PathBuf,
-    libraries: Vec<LibrarySpec>,
     /// Top-level classes right after the libraries were loaded. Anything else was loaded
     /// from user files by an earlier query and is deleted before the next one, so a class
     /// the user renamed or removed cannot linger.
@@ -94,17 +136,7 @@ impl ResidentOmc {
             }
         }
         let baseline = class_names(&mut session)?;
-        Ok(Self {
-            executable: executable.to_path_buf(),
-            libraries: libraries.to_vec(),
-            baseline,
-            session,
-        })
-    }
-
-    /// Whether this session serves queries for `executable` with `libraries`.
-    pub fn matches(&mut self, executable: &Path, libraries: &[LibrarySpec]) -> bool {
-        self.executable == executable && self.libraries == libraries && self.session.is_alive()
+        Ok(Self { baseline, session })
     }
 
     /// The `getModelInstance` JSON of `class` with `user_files` loaded.
@@ -212,7 +244,7 @@ mod tests {
         let mut resident =
             ResidentOmc::start(Path::new(&omc), &root.join("work"), &libraries).expect("start");
         eprintln!("start + loadModel(Modelica): {:?}", started.elapsed());
-        assert!(resident.matches(Path::new(&omc), &libraries));
+        assert!(resident.session.is_alive());
 
         let file = root.join("User.mo");
         let write = |text: &str| std::fs::write(&file, text).unwrap();
@@ -274,6 +306,84 @@ mod tests {
             .is_ok());
         drop(resident);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[ignore = "needs OpenModelica; run with --ignored and OMOLA_OMC set"]
+    fn resident_failure_and_relative_model_files_are_context_local_with_real_omc() {
+        let omc = std::env::var_os("OMOLA_OMC").expect("OMOLA_OMC required for real-OMC test");
+        let root =
+            std::env::temp_dir().join(format!("omola-resident-context-{}", std::process::id()));
+        // Exercise the worker's actual reuse/fallback path, not direct starts: a missing
+        // library must not poison the next document, and relative user files must resolve
+        // against the selected working directory, never the preceding one.
+        let mut slot = ResidentSlot::default();
+        let backend = Path::new(&omc);
+        let cwd_a = root.join("a");
+        let cwd_b = root.join("b");
+        let files = [PathBuf::from("Local.mo")];
+        for (dir, class) in [(&cwd_a, "OnlyInA"), (&cwd_b, "OnlyInB")] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(&files[0]), format!("model {class} end {class};")).unwrap();
+        }
+        let missing = [LibrarySpec::new("OmolaMissingD14Library", None)];
+        assert!(slot
+            .instance_json(backend, &cwd_a, "OnlyInA", &missing, &files)
+            .is_none());
+        for (dir, class) in [(&cwd_a, "OnlyInA"), (&cwd_b, "OnlyInB")] {
+            let json = slot
+                .instance_json(backend, dir, class, &[], &files)
+                .expect("resident available")
+                .expect("local model loads");
+            let instance: serde_json::Value = serde_json::from_str(&json).expect("instance JSON");
+            assert_eq!(instance["name"].as_str(), Some(class));
+            assert_eq!(instance["restriction"].as_str(), Some("model"));
+        }
+        drop(slot);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invalid_work_directory_does_not_disable_the_next_start() {
+        let root = std::env::temp_dir().join(format!("omola-invalid-work-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let invalid_work = root.join("regular-file");
+        let next_work = root.join("next");
+        assert!(!next_work.exists(), "the test requires a fresh destination");
+        std::fs::write(&invalid_work, b"not a directory").unwrap();
+        let absent_compiler = root.join("no-such-omc");
+        let mut slot = ResidentSlot::default();
+        // An invalid work directory prevents launch. Both requests fall back, but the
+        // second must actually attempt startup by creating the new work directory.
+        assert!(slot
+            .query(&absent_compiler, &invalid_work, "A", &[], &[])
+            .is_none());
+        assert!(slot
+            .query(&absent_compiler, &next_work, "B", &[], &[])
+            .is_none());
+        assert!(next_work.is_dir(), "new context never attempted startup");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failures_do_not_cross_compiler_directory_or_library_boundaries() {
+        let mut slot = ResidentSlot::default();
+        let omc = Path::new("omc");
+        let a = Path::new("work-a");
+        let b = Path::new("work-b");
+        let libs = [LibrarySpec::new("Modelica", Some("4.1.0"))];
+        slot.select_context(omc, a, &libs);
+        slot.failures = MAX_FAILURES;
+        slot.select_context(omc, a, &libs);
+        assert_eq!(slot.failures, MAX_FAILURES);
+        slot.select_context(omc, b, &libs);
+        assert_eq!(slot.failures, 0);
+        slot.failures = MAX_FAILURES;
+        slot.select_context(omc, b, &[]);
+        assert_eq!(slot.failures, 0);
+        slot.failures = MAX_FAILURES;
+        slot.select_context(Path::new("another-omc"), b, &[]);
+        assert_eq!(slot.failures, 0);
     }
 
     #[test]

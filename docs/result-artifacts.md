@@ -6,11 +6,11 @@ Numeric overrides are passed using OpenModelica's documented [`simulate` scripti
 
 `omola simulate --result-format csv` asks OMC for the text result (`<prefix>_res.csv`, `outputFormat="csv"`) instead of the binary `.mat`, and the GUI's Simulation Setup exposes the same choice as "Result file format". The text result is decoded by Omola itself (`omola_core::mat::read_csv_trajectory`) with the same rules as `results inspect`: a `time` first column, at least one variable, finite numbers on every row, and RFC 4180 quoting so a name such as `"plant, output"` stays one column. Rows at solver events repeat the previous timestamp and are kept, because dropping them would hide a discontinuity. `--variable-filter` is passed to OMC as its regular-expression `variableFilter`.
 
-`omola results inspect FILE.csv` accepts UTF-8 CSV with a `time` first column and at least one variable. It rejects duplicate/empty headers, blank cells, non-finite/non-numeric data, uneven rows, and decreasing time. Equal adjacent times are allowed for solver event points. `omola results inspect FILE.mat` delegates header and variable discovery to OMC. Other extensions, including `.dsres`, are rejected with an explicit unsupported-format diagnostic.
+`omola results inspect FILE.csv` accepts UTF-8 CSV with a `time` first column and at least one variable. It rejects duplicate/empty headers, blank cells, non-finite/non-numeric data, uneven rows, and decreasing time. Equal adjacent times are allowed for solver event points. `omola results inspect FILE.mat` delegates header and variable discovery to OMC. Inspection, plotting and CSV export also accept the `.dsres` suffix when the content is a supported binary MAT Atrajectory 1.1 result. Unsupported or damaged content is rejected; the suffix alone is not evidence of compatibility.
 
-`omola results export-csv FILE.mat --variables x,y --output FILE.csv` reads selected scalar result variables through the OMC scripting API and writes `time` plus those variables. OMC 1.27.1's scripting `String` formatter can truncate 16+ significant digits for event values (fixed internal buffer); the adapter requests 13 significant digits to avoid emitting empty/corrupted values. CSV parsing and formatting preserve full Rust `f64` round-trip precision for CSV values already available to the adapter. Units are not inferred or synthesized.
+`omola results export-csv FILE.mat --variables x,y --output FILE.csv` writes `time` plus the selected scalar variables in the requested order. For MAT trajectories its native reader supports, export preserves the stored sample precision and row order, including repeated event times. If the native reader cannot decode the layout, export still tries the OpenModelica scripting adapter. That fallback uses 13 significant digits to avoid OpenModelica 1.27.1's formatter truncation and may round values. CSV does not carry the descriptions or units.
 
-The commands above use OpenModelica for `.mat` files. Omola's own reader, `omola_core::mat` (used by the GUI plot window and `omola results plot`), decodes the published MATLAB v4 `Atrajectory` version 1.1 layout: `Aclass`, `name`, `description`, `dataInfo`, `data_1`, `data_2`. Dymola's default result file `dsres.mat` is documented to use the same layout, so the reader covers it in this scope:
+MAT inspection uses OpenModelica. Omola's own reader, `omola_core::mat` (used by the GUI plot window, `omola results plot` and MAT-to-CSV export), decodes the published MATLAB v4 `Atrajectory` version 1.1 layout: `Aclass`, `name`, `description`, `dataInfo`, `data_1`, `data_2`. Dymola's default result file `dsres.mat` is documented to use the same layout, so the reader covers it in this scope:
 
 - `binTrans` and `binNormal` storage, little- and big-endian;
 - double- or single-precision `data_1`/`data_2` (Dymola stores single precision by default);
@@ -18,4 +18,43 @@ The commands above use OpenModelica for `.mat` files. Omola's own reader, `omola
 - parameters in `data_1`, expanded over the time grid;
 - negative `dataInfo` indices, which mark sign-inverted aliases, in either data set.
 
-This is tested with files generated from the format description only (`crates/omola-core/src/mat.rs` tests); no file written by Dymola has been measured, and none is committed. The version 1.0 layout and the interpolation/extrapolation columns of `dataInfo` are not used. The `.dsres` extension is still rejected because Dymola writes `dsres.mat`, not `.dsres`.
+This is tested with files generated from the format description only (`crates/omola-core/src/mat.rs` tests); no file written by Dymola has been measured, and none is committed. The version 1.0 layout and the interpolation/extrapolation columns of `dataInfo` are not used. Native Dymola file compatibility has not been measured.
+
+### Time extraction and interpolation (D11)
+
+`omola results query FILE --variables k,v --output subset.csv --range 1,2`
+selects variables in the requested order and retains **all** stored rows within the
+inclusive interval. No new samples are invented. Empty selections are rejected.
+
+`omola results query FILE --variables v --output values.csv --at 0,0.5,1 --event-side after`
+linearly interpolates between distinct time groups. At an exact repeated timestamp,
+`before` returns its first stored row and `after` its last stored row. Off-event
+interpolation uses the last row at the left time and first at the right time,
+never interpolating across a jump. Finite, strictly increasing query times are
+required, and extrapolation is rejected. With `--interpolation hold`, an off-event query returns the last stored value before the query, suitable for discrete signals; exact-event side still applies. The command does not infer continuity from the file or reinterpret solver-specific metadata. Select discrete and continuous signals separately when different methods are needed. These are Omola semantics, not measured
+Dymola readTrajectory compatibility or solver-specific interpolation rules. The
+native Rust API is `TrajectoryResult::window` / `sample_at`; it retains selected
+variable descriptions and parameter flags, and includes an explicit time column compatible with the existing MAT writer. CSV output includes the time column only once and does not preserve metadata.
+
+Both commands accept MAT, MAT-backed DSRES, and CSV; they refuse to overwrite
+existing files. The targeted CLI fixture checks explicit event sides, interpolation
+on both sides, inclusive event-row extraction, constants, and invalid queries.
+Dymola's native runtime and GUI/API parity have not been measured by this fixture.
+
+In the GUI, select curves in a single plot diagram, then choose **Simulation →
+Plot → Query CSV**. The dialog lists the captured result and curves, offers stored
+samples in an inclusive range or evaluation at explicit times, and exposes
+hold/linear interpolation and event-side selection. The CSV bytes are computed
+before choosing the save location, so subsequent result/diagram changes cannot
+retarget a pending export. Mixed-run curves must be separated into diagrams.
+**Export CSV** preserves the existing trajectory format (`time` followed by
+variables) for a single-run diagram. For a diagram comparing multiple runs, it
+instead exports a long-form comparison table with columns
+`run_id,run_label,variable,sample_index,time,value`. Each selected curve is
+exported in curve order, with its own stored samples in original order and a
+zero-based sample index (including repeated event times). No interpolation or
+alignment across runs is performed. The run ID distinguishes identical labels. A missing run, missing curve, or
+empty/incomplete sample set is an export error detected before writing.
+This comparison table is intended for spreadsheets/data analysis, not the
+single-trajectory `omola results inspect` parser. These are Omola export behaviors; native
+Dymola UI compatibility is not established.

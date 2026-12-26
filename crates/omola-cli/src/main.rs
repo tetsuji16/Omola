@@ -196,13 +196,8 @@ pub(crate) fn check(args: &[String]) -> Result<String, BackendError> {
     Ok(format!("{}\n{}", result.omc_version, result.output))
 }
 
-pub(crate) fn simulate(args: &[String]) -> Result<String, BackendError> {
-    let (model, class, values) = required_with_values(args, true)?;
-    let started_at_unix_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let stop_time = match values.get("--stop-time") {
+fn simulation_stop_time(value: Option<&str>) -> Result<f64, BackendError> {
+    let stop_time = match value {
         Some(value) => value.parse::<f64>().map_err(|_| {
             BackendError::InvalidInput("--stop-time must be a finite non-negative number".into())
         })?,
@@ -213,13 +208,81 @@ pub(crate) fn simulate(args: &[String]) -> Result<String, BackendError> {
             "--stop-time must be finite and non-negative".into(),
         ));
     }
-    let start_time = parse_finite_option(&values, "--start-time")?;
-    let tolerance = parse_finite_option(&values, "--tolerance")?;
+    Ok(stop_time)
+}
+
+struct SimulationSettings<'a> {
+    stop_time: f64,
+    start_time: Option<f64>,
+    tolerance: Option<f64>,
+    method: Option<&'static str>,
+    number_of_intervals: Option<u32>,
+    csv_output: Option<omola_core::CsvOutput<'a>>,
+}
+
+/// Validate common CLI simulation options before output reservation or OMC execution.
+fn simulation_settings(
+    values: &std::collections::HashMap<String, String>,
+) -> Result<SimulationSettings<'_>, BackendError> {
+    let stop_time = simulation_stop_time(values.get("--stop-time").map(String::as_str))?;
+    let start_time = parse_finite_option(values, "--start-time")?;
+    let tolerance = parse_finite_option(values, "--tolerance")?;
+    if start_time.is_some_and(|start| start > stop_time) {
+        return Err(BackendError::InvalidInput(
+            "start time must not be later than stop time".into(),
+        ));
+    }
+    if tolerance.is_some_and(|tolerance| tolerance <= 0.0 || tolerance >= 1.0) {
+        return Err(BackendError::InvalidInput(
+            "tolerance must be greater than 0 and smaller than 1".into(),
+        ));
+    }
     let method = match values.get("--method") {
         Some(name) => omola_core::dymola_method_alias(name)?,
         None => None,
     };
-    let (number_of_intervals, csv_output) = output_sampling(&values, start_time, stop_time)?;
+    let (number_of_intervals, csv_output) = output_sampling(values, start_time, stop_time)?;
+    Ok(SimulationSettings {
+        stop_time,
+        start_time,
+        tolerance,
+        method,
+        number_of_intervals,
+        csv_output,
+    })
+}
+
+pub(crate) fn simulate(args: &[String]) -> Result<String, BackendError> {
+    let (result, metadata) = simulate_result(args)?;
+    Ok(format!(
+        "{}\nResult: {}\nRun metadata: {}\n{}",
+        result.omc_version,
+        result
+            .result_file
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "<missing>".into()),
+        metadata.display(),
+        result.output
+    ))
+}
+
+// Return the backend-owned paths directly to internal callers. Never recover
+// them by parsing a human-facing report containing arbitrary compiler text.
+fn simulate_result(args: &[String]) -> Result<(omola_core::CommandResult, PathBuf), BackendError> {
+    let (model, class, values) = required_with_values(args, true)?;
+    let started_at_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let SimulationSettings {
+        stop_time,
+        start_time,
+        tolerance,
+        method,
+        number_of_intervals,
+        csv_output,
+    } = simulation_settings(&values)?;
     let parameters = parse_parameter_overrides(values.get("--parameters"))?;
     omola_core::validate_parameter_overrides(&parameters)?;
     let initial = parse_named_overrides(values.get("--initial"), "--initial")?;
@@ -256,17 +319,42 @@ pub(crate) fn simulate(args: &[String]) -> Result<String, BackendError> {
         &parameters,
         &initial,
     )?;
-    Ok(format!(
-        "{}\nResult: {}\nRun metadata: {}\n{}",
-        result.omc_version,
-        result
-            .result_file
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "<missing>".into()),
-        metadata.display(),
-        result.output
-    ))
+    Ok((result, metadata))
+}
+
+// Explicit output paths retain their existing caller-owned lifecycle. Automatic
+// output starts as an exclusive reservation; early errors leave no empty folder.
+// Keep nonempty failure artifacts (e.g. generated compiler logs) for diagnosis.
+fn with_output_directory<T>(
+    requested: Option<&String>,
+    kind: &str,
+    run: impl FnOnce(&std::path::Path) -> Result<T, BackendError>,
+) -> Result<T, BackendError> {
+    if let Some(path) = requested {
+        return run(&std::path::absolute(PathBuf::from(path))?);
+    }
+    with_automatic_output_directory(&std::env::current_dir()?, kind, run)
+}
+
+fn with_automatic_output_directory<T>(
+    parent: &std::path::Path,
+    kind: &str,
+    run: impl FnOnce(&std::path::Path) -> Result<T, BackendError>,
+) -> Result<T, BackendError> {
+    // Automatic persistent outputs are not scratch trees. Relinquish recursive
+    // cleanup before the compiler can write anything into the reservation.
+    let path = omola_core::TempDir::new_in(parent, kind)?.persist();
+    let result = run(&path);
+    if result.is_err() {
+        remove_empty_output_directory(&path);
+    }
+    result
+}
+
+fn remove_empty_output_directory(path: &std::path::Path) {
+    // Atomically remove only an empty directory. A compiler subprocess may
+    // still publish diagnostics after an error; never recursively delete them.
+    let _ = std::fs::remove_dir(path);
 }
 
 /// Translate a model with `buildModel` without running it (the CLI side of the GUI
@@ -276,10 +364,15 @@ pub(crate) fn simulate(args: &[String]) -> Result<String, BackendError> {
 /// the translation or the C compilation failed, which is reported as an error.
 pub(crate) fn translate(args: &[String]) -> Result<String, BackendError> {
     let mut values = std::collections::HashMap::new();
+    let mut dependencies = Vec::new();
+    let mut libraries = Vec::new();
     let mut index = 0;
     while index < args.len() {
         let key = &args[index];
-        if !matches!(key.as_str(), "--model" | "--class" | "--output") {
+        if !matches!(
+            key.as_str(),
+            "--model" | "--class" | "--output" | "--dependency" | "--library"
+        ) {
             return Err(BackendError::InvalidInput(format!(
                 "unknown or unsupported option: {key}"
             )));
@@ -288,10 +381,26 @@ pub(crate) fn translate(args: &[String]) -> Result<String, BackendError> {
             .get(index + 1)
             .filter(|value| !value.starts_with("--"))
             .ok_or_else(|| BackendError::InvalidInput(format!("missing value for {key}")))?;
-        if values.insert(key.clone(), value.clone()).is_some() {
-            return Err(BackendError::InvalidInput(format!(
-                "option repeated: {key}"
-            )));
+        match key.as_str() {
+            "--dependency" => dependencies.push(PathBuf::from(value)),
+            "--library" => {
+                let (name, version) = value.split_once('=').ok_or_else(|| {
+                    BackendError::InvalidInput("--library requires NAME=VERSION".into())
+                })?;
+                if libraries.iter().any(|(seen, _)| seen == name) {
+                    return Err(BackendError::InvalidInput(format!(
+                        "library repeated: {name}"
+                    )));
+                }
+                libraries.push((name.to_owned(), version.to_owned()));
+            }
+            _ => {
+                if values.insert(key.clone(), value.clone()).is_some() {
+                    return Err(BackendError::InvalidInput(format!(
+                        "option repeated: {key}"
+                    )));
+                }
+            }
         }
         index += 2;
     }
@@ -309,19 +418,39 @@ pub(crate) fn translate(args: &[String]) -> Result<String, BackendError> {
             model.display()
         )));
     }
-    let directory = match values.get("--output") {
-        Some(path) => std::path::absolute(PathBuf::from(path))?,
-        None => std::env::current_dir()?.join(omola_core::unique_name("build")),
-    };
-    std::fs::create_dir_all(&directory)?;
-    let built = Omc::discover()?.translate(&model, &class, &directory)?;
-    Ok(format!(
-        "{}\nTranslation: succeeded\nExecutable: {}\nInit file: {}\nDirectory: {}\n",
-        built.omc_version,
-        built.executable.display(),
-        built.init_file.display(),
-        directory.display()
-    ))
+    omola_core::validate_class_name(&class)?;
+    omola_core::validate_library_pins(&libraries)?;
+    for dependency in &dependencies {
+        if !dependency.is_file() {
+            return Err(BackendError::InvalidInput(format!(
+                "dependency file is not readable: {}",
+                dependency.display()
+            )));
+        }
+    }
+    dependencies.push(model);
+    with_output_directory(values.get("--output"), "build", |directory| {
+        std::fs::create_dir_all(directory)?;
+        let built = Omc::discover()?.translate_with_sources(
+            &dependencies,
+            &libraries,
+            &class,
+            directory,
+        )?;
+        let mut report = format!(
+            "{}\nTranslation: succeeded\nExecutable: {}\nInit file: {}\nDirectory: {}\n",
+            built.omc_version,
+            built.executable.display(),
+            built.init_file.display(),
+            built.executable.parent().unwrap_or(directory).display()
+        );
+        let diagnostics = built.diagnostics();
+        if !diagnostics.is_empty() {
+            report.push_str(diagnostics);
+            report.push('\n');
+        }
+        Ok(report)
+    })
 }
 
 /// `omola linearize --model FILE.mo --class C [--time T] [--output DIR]`.
@@ -360,10 +489,6 @@ pub(crate) fn linearize(args: &[String]) -> Result<String, BackendError> {
             model.display()
         )));
     }
-    let directory = match values.get("--output") {
-        Some(path) => std::path::absolute(PathBuf::from(path))?,
-        None => std::env::current_dir()?.join(omola_core::unique_name("linearize")),
-    };
     let libraries = if std::fs::read_to_string(&model).is_ok_and(|text| text.contains("Modelica."))
         || class.starts_with("Modelica.")
     {
@@ -371,9 +496,16 @@ pub(crate) fn linearize(args: &[String]) -> Result<String, BackendError> {
     } else {
         Vec::new()
     };
-    let linear =
-        Omc::discover()?.linearize_with_sources(&[model], &libraries, &class, time, &directory)?;
-    Ok(linearization_report(&linear, time))
+    with_output_directory(values.get("--output"), "linearize", |directory| {
+        let linear = Omc::discover()?.linearize_with_sources(
+            &[model],
+            &libraries,
+            &class,
+            time,
+            directory,
+        )?;
+        Ok(linearization_report(&linear, time))
+    })
 }
 
 /// Dimensions, matrices and file of a linearization, one fact per line.
@@ -387,8 +519,19 @@ pub(crate) fn linearization_report(linear: &omola_core::Linearization, time: f64
             names.join(", ")
         }
     };
+    let vector = |values: &Option<Vec<f64>>| match values {
+        Some(values) => format!(
+            "[{}]",
+            values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        None => "(unavailable)".to_owned(),
+    };
     format!(
-        "{}\nLinearization: succeeded at time {time}\nStates (n={}): {}\nInputs (m={}): {}\nOutputs (p={}): {}\nA ({}x{}) = {}\nB ({}x{}) = {}\nC ({}x{}) = {}\nD ({}x{}) = {}\nLinear model: {}\n",
+        "{}\nLinearization: succeeded at time {time}\nStates (n={}): {}\nInputs (m={}): {}\nOutputs (p={}): {}\nx0 (n={}) = {}\nu0 (m={}) = {}\nA ({}x{}) = {}\nB ({}x{}) = {}\nC ({}x{}) = {}\nD ({}x{}) = {}\nLinear model: {}\n",
         linear.omc_version,
         model.n,
         names(&model.states),
@@ -396,6 +539,10 @@ pub(crate) fn linearization_report(linear: &omola_core::Linearization, time: f64
         names(&model.inputs),
         model.p,
         names(&model.outputs),
+        model.n,
+        vector(&model.x0),
+        model.m,
+        vector(&model.u0),
         model.n,
         model.n,
         format_matrix(&model.a),
@@ -435,9 +582,80 @@ fn parse_finite_option(
 
 /// Resolve the two ways Dymola describes the output grid.
 ///
+/// Check the shortest round-tripping decimal values without a subtraction.
+/// This is only a secondary proof for translated intervals where binary
+/// subtraction loses precision. Checked arithmetic rejects unrepresentable
+/// cases instead of accepting an endpoint merely because it rounds the same.
+fn decimal_grid_matches(start: f64, stop: f64, interval: f64, count: u32) -> Option<bool> {
+    fn parts(value: f64) -> Option<(i128, i32)> {
+        let scientific = format!("{value:e}");
+        let (mantissa, exponent) = scientific.split_once('e')?;
+        let fraction_digits = mantissa.split_once('.').map_or(0, |(_, frac)| frac.len());
+        let exponent = exponent.parse::<i32>().ok()? - i32::try_from(fraction_digits).ok()?;
+        let significand = mantissa.replace('.', "").parse::<i128>().ok()?;
+        Some((significand, exponent))
+    }
+    let start = parts(start)?;
+    let stop = parts(stop)?;
+    let interval = parts(interval)?;
+    let exponent = start.1.min(stop.1).min(interval.1);
+    let align = |(significand, power): (i128, i32)| {
+        significand.checked_mul(10_i128.checked_pow(u32::try_from(power - exponent).ok()?)?)
+    };
+    Some(
+        align(start)?.checked_add(align(interval)?.checked_mul(i128::from(count))?)?
+            == align(stop)?,
+    )
+}
+
+/// OMC's numberOfIntervals describes a uniform grid. Do not round a genuinely
+/// non-integral ratio: that would silently move every requested sample.
+fn uniform_interval_count(start: f64, stop: f64, interval: f64) -> Result<u32, &'static str> {
+    let span = stop - start;
+    let ratio = span / interval;
+    let count = ratio.round();
+    if !start.is_finite()
+        || !stop.is_finite()
+        || !interval.is_finite()
+        || span <= 0.0
+        || interval <= 0.0
+        || !ratio.is_finite()
+        || count < 1.0
+        || count > f64::from(u32::MAX)
+    {
+        return Err("does not fit within the simulation time span");
+    }
+    // Reject grids whose step is smaller than the spacing of representable
+    // times on this interval; otherwise distinct requested samples may collide.
+    let resolution = (start.next_up() - start).max(stop - stop.next_down());
+    if interval < resolution {
+        return Err("output interval is smaller than the representable time resolution");
+    }
+    let reconstructed = interval.mul_add(count, start);
+    // Subtracting translated endpoints can lose precision (100 -> 100.3
+    // with a .1 interval). The shortest round-tripping decimals must agree
+    // exactly, and the fused binary endpoint can differ by at most one adjacent
+    // float (e.g. 100.1 + 3 * 0.1 is rounded one ULP below 100.4).
+    if (ratio - count).abs() > 4.0 * f64::EPSILON * count {
+        if !(stop.next_down()..=stop.next_up()).contains(&reconstructed)
+            || decimal_grid_matches(start, stop, interval, count as u32) != Some(true)
+        {
+            return Err("requires a partial final interval; this backend cannot preserve the requested output grid");
+        }
+        // When cancellation prevents using the interval count itself as evidence,
+        // the reconstructed endpoint must identify one unique count.
+        if interval.mul_add(count - 1.0, start) == stop
+            || interval.mul_add(count + 1.0, start) == stop
+        {
+            return Err("output interval count is ambiguous at the representable time resolution");
+        }
+    }
+    Ok(count as u32)
+}
+
 /// `--number-of-intervals` is OMC's own control. `--output-interval` is the Dymola
 /// `OutputInterval`, the spacing between result rows, which OMC expresses as a count:
-/// `round((stop - start) / outputInterval)`. Both may be given; they must agree,
+/// an integral `(stop - start) / outputInterval`. Both may be given; they must agree,
 /// because OMC can only follow one of them.
 fn output_sampling<'a>(
     values: &'a std::collections::HashMap<String, String>,
@@ -471,14 +689,13 @@ fn output_sampling<'a>(
                     "--output-interval needs a stop time later than the start time".into(),
                 ));
             }
-            let count = (span / length).round();
-            if count < 1.0 || count > f64::from(u32::MAX) {
-                return Err(BackendError::InvalidInput(format!(
-                    "--output-interval {length} does not fit between {} s and {stop_time} s",
-                    start_time.unwrap_or(0.0)
-                )));
-            }
-            Some(count as u32)
+            Some(
+                uniform_interval_count(start_time.unwrap_or(0.0), stop_time, length).map_err(
+                    |reason| {
+                        BackendError::InvalidInput(format!("--output-interval {length}: {reason}"))
+                    },
+                )?,
+            )
         }
         None => None,
     };
@@ -577,7 +794,7 @@ fn required_with_values(
 }
 
 fn usage() {
-    eprintln!("Omola 0.1 — OpenModelica-backed Modelica workflow\n\nUsage:\n  omola doctor\n  omola check --model FILE.mo --class Modelica.Class\n  omola simulate --model FILE.mo --class Modelica.Class [--stop-time SECONDS] [--start-time SECONDS] [--number-of-intervals N | --output-interval SECONDS] [--tolerance T] [--method ALGORITHM] [--parameters name=value,name=value] [--initial name=value,name=value] [--result-format mat|csv [--variable-filter REGEX]] [--result-file NAME] [--output PREFIX]\n  omola translate --model FILE.mo --class Modelica.Class [--output DIR]\n  omola sweep --model FILE.mo --class Modelica.Class --parameter NAME=1,2,3|NAME=from:to:points [--parameter ...] --output DIR [--max-runs N] [simulate options]\n  omola linearize --model FILE.mo --class Modelica.Class [--time SECONDS] [--output DIR]\n  omola project inspect MANIFEST.toml --format json\n  omola project validate MANIFEST.toml\n  omola project simulate MANIFEST.toml [--output PREFIX]\n  omola project open MANIFEST.toml [--omedit PATH]\n  omola gui status [--format json|markdown]\n  omola omedit evidence verify --evidence FILE.json --manifest FILE.toml [--require-verified]\n  omola licenses check [--output REPORT.md]\n  omola results inspect FILE.csv|FILE.mat\n  omola results export-csv FILE.mat --variables x,y --output FILE.csv\n  omola results plot FILE.mat|FILE.csv --variables x,y --output FILE.svg [--width PX] [--height PX]\n  omola compat run --manifest FILE.toml --format json|markdown\n  omola compat modelica-compliance [--library DIR] [--category Connections.Declarations] [--format json|markdown] [--output-dir DIR]\n  omola compat msl-examples [--filter REGEX] [--format json|markdown] [--timeout SECONDS] [--jobs N] [--limit N] [--budget-minutes N] [--output-dir DIR]\n  omola release verify --scorecard FILE.json --manifest FILE.toml --gates FILE.toml\n  omola run-script FILE.mos [--work-dir DIR]   (Dymola script subset; see docs/dymola-scripting-bridge.md)\n  omola bridge inventory [--format json|markdown]\n  omola bridge call --function Dymola.function [--model FILE.mo --class Modelica.Class --stop-time SECONDS]\n  omola mcp                                (Model Context Protocol server on stdin/stdout)\n\nRequires OpenModelica `omc` on PATH or OMOLA_OMC set to its executable path.");
+    eprintln!("Omola 0.1 — OpenModelica-backed Modelica workflow\n\nUsage:\n  omola doctor\n  omola check --model FILE.mo --class Modelica.Class\n  omola simulate --model FILE.mo --class Modelica.Class [--stop-time SECONDS] [--start-time SECONDS] [--number-of-intervals N | --output-interval SECONDS] [--tolerance T] [--method ALGORITHM] [--parameters name=value,name=value] [--initial name=value,name=value] [--result-format mat|csv [--variable-filter REGEX]] [--result-file NAME] [--output PREFIX]\n  omola translate --model FILE.mo --class Modelica.Class [--dependency FILE.mo ...] [--library NAME=VERSION ...] [--output DIR]\n  omola sweep --model FILE.mo --class Modelica.Class --parameter NAME=1,2,3|NAME=from:to:points [--parameter ...] --output DIR [--max-runs N] [--objective-final NAME --direction min|max] [simulate options]\n  omola linearize --model FILE.mo --class Modelica.Class [--time SECONDS] [--output DIR]\n  omola project inspect MANIFEST.toml --format json\n  omola project validate MANIFEST.toml\n  omola project simulate MANIFEST.toml [--output PREFIX]\n  omola project open MANIFEST.toml [--omedit PATH]\n  omola gui status [--format json|markdown]\n  omola omedit evidence verify --evidence FILE.json --manifest FILE.toml [--require-verified]\n  omola licenses check [--output REPORT.md]\n  omola results scalar-start FILE --variables x,y\n  omola results inspect FILE.csv|FILE.mat\n  omola results export-csv FILE.mat --variables x,y --output FILE.csv\n  omola results query FILE --variables x,y --output FILE.csv --range START,END\n  omola results query FILE --variables x,y --output FILE.csv --at T,T --event-side before|after [--interpolation linear|hold]\n  omola results plot FILE.mat|FILE.csv --variables x,y --output FILE.svg [--width PX] [--height PX]\n  omola compat run --manifest FILE.toml --format json|markdown\n  omola compat modelica-compliance [--library DIR] [--category Connections.Declarations] [--format json|markdown] [--output-dir DIR]\n  omola compat msl-examples [--filter REGEX] [--format json|markdown] [--timeout SECONDS] [--jobs N] [--limit N] [--budget-minutes N] [--output-dir DIR]\n  omola release verify --scorecard FILE.json --manifest FILE.toml --gates FILE.toml\n  omola run-script FILE.mos [--work-dir DIR]   (Dymola script subset; see docs/dymola-scripting-bridge.md)\n  omola bridge inventory [--format json|markdown]\n  omola bridge call --function Dymola.function [--model FILE.mo --class Modelica.Class --stop-time SECONDS]\n  omola mcp                                (Model Context Protocol server on stdin/stdout)\n\nRequires OpenModelica `omc` on PATH or OMOLA_OMC set to its executable path.");
 }
 
 fn parse_parameter_overrides(
@@ -592,7 +809,7 @@ fn parse_parameter_overrides(
         ));
     }
     let mut result = Vec::new();
-    for item in value.split(',') {
+    for item in omola_core::split_override_list(value, "parameter override")? {
         let (name, number) = item.split_once('=').ok_or_else(|| {
             BackendError::InvalidInput(format!(
                 "invalid parameter override `{item}`; expected name=value"
@@ -621,7 +838,7 @@ fn parse_named_overrides(
         )));
     }
     let mut result = Vec::new();
-    for item in value.split(',') {
+    for item in omola_core::split_override_list(value, flag)? {
         let (name, number) = item.split_once('=').ok_or_else(|| {
             BackendError::InvalidInput(format!(
                 "invalid {flag} entry `{item}`; expected name=value"
@@ -634,6 +851,59 @@ fn parse_named_overrides(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn automatic_output_empty_cleanup_preserves_entries_written_after_observation() {
+        let root = omola_core::TempDir::new_in(&std::env::temp_dir(), "cli-output-race").unwrap();
+        let path = omola_core::TempDir::new_in(root.path(), "linearize")
+            .unwrap()
+            .persist();
+        // Reproduce the exact former check-then-recursive-delete window:
+        // a writer creates a diagnostic after the directory looked empty.
+        assert!(std::fs::read_dir(&path).unwrap().next().is_none());
+        std::fs::write(path.join("late.log"), "late diagnostic").unwrap();
+        super::remove_empty_output_directory(&path);
+        assert_eq!(
+            std::fs::read_to_string(path.join("late.log")).unwrap(),
+            "late diagnostic"
+        );
+        let empty = omola_core::TempDir::new_in(root.path(), "build")
+            .unwrap()
+            .persist();
+        super::remove_empty_output_directory(&empty);
+        assert!(!empty.exists());
+    }
+
+    #[test]
+    fn automatic_output_lifetime_distinguishes_success_empty_failure_and_diagnostics() {
+        let root = omola_core::TempDir::new_in(&std::env::temp_dir(), "cli-output-test").unwrap();
+        let failed =
+            super::with_automatic_output_directory(root.path(), "linearize", |_directory| {
+                Err::<(), _>(super::BackendError::InvalidInput("early failure".into()))
+            });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+
+        let successful =
+            super::with_automatic_output_directory(root.path(), "linearize", |directory| {
+                Ok(directory.to_path_buf())
+            })
+            .unwrap();
+        assert!(successful.is_dir());
+
+        let mut diagnostic_path = None;
+        let failed =
+            super::with_automatic_output_directory(root.path(), "linearize", |directory| {
+                std::fs::write(directory.join("compiler.log"), "diagnostic")?;
+                diagnostic_path = Some(directory.to_path_buf());
+                Err::<(), _>(super::BackendError::InvalidInput("compiler failure".into()))
+            });
+        assert!(failed.is_err());
+        assert_eq!(
+            std::fs::read_to_string(diagnostic_path.unwrap().join("compiler.log")).unwrap(),
+            "diagnostic"
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -680,6 +950,60 @@ mod tests {
     #[test]
     fn output_interval_and_interval_count_must_agree() {
         // Dymola spells the grid as a spacing; OMC wants a count. 10 s / 0.1 s = 100.
+        assert_eq!(
+            output_sampling(&options(&[("--output-interval", "0.1")]), None, 0.3)
+                .unwrap()
+                .0,
+            Some(3)
+        );
+        assert!(
+            output_sampling(&options(&[("--output-interval", "0.3")]), None, 1.0)
+                .unwrap_err()
+                .to_string()
+                .contains("partial final interval")
+        );
+        let translated = options(&[("--output-interval", "0.1")]);
+        assert_eq!(
+            output_sampling(&translated, Some(100.0), 100.3).unwrap().0,
+            Some(3)
+        );
+        assert!(output_sampling(&translated, Some(100.0), 100.30000000000002).is_err());
+        let too_fine = options(&[("--output-interval", "0.1")]);
+        assert!(output_sampling(&too_fine, Some(1e16), 1e16 + 2.0)
+            .unwrap_err()
+            .to_string()
+            .contains("time resolution"));
+        assert_eq!(
+            output_sampling(
+                &options(&[("--output-interval", "1")]),
+                Some(9007199254740991.0),
+                9007199254740992.0
+            )
+            .unwrap()
+            .0,
+            Some(1)
+        );
+        assert_eq!(
+            output_sampling(&translated, Some(100.1), 100.4).unwrap().0,
+            Some(3)
+        );
+        assert!(output_sampling(&translated, Some(100.1), 100.4_f64.next_up()).is_err());
+        assert!(output_sampling(&translated, Some(100.1), 100.4_f64.next_down()).is_err());
+        let near_resolution = options(&[("--output-interval", "2.9")]);
+        assert!(output_sampling(&near_resolution, Some(1e16), 1e16 + 6.0)
+            .unwrap_err()
+            .to_string()
+            .contains("partial final interval"));
+        assert_eq!(
+            output_sampling(
+                &options(&[("--output-interval", "3")]),
+                Some(1e16),
+                1e16 + 6.0
+            )
+            .unwrap()
+            .0,
+            Some(2)
+        );
         let spacing = options(&[("--output-interval", "0.1")]);
         let (intervals, _) = output_sampling(&spacing, None, 10.0).unwrap();
         assert_eq!(intervals, Some(100));

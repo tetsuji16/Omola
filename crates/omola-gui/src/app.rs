@@ -6,7 +6,8 @@
 //! centre, the command/log window at the bottom, and a browser bar with the layer toolbar.
 
 use crate::backend::{
-    ClassContext, Event, Job, LogLevel, LogTab, SimulationOutcome, SimulationSetup, Worker,
+    ClassContext, Event, Job, LogLevel, LogTab, RequestId, SimulationOutcome, SimulationSetup,
+    Worker,
 };
 use crate::diagram::Placement;
 use crate::edit::EditOp;
@@ -183,6 +184,21 @@ pub struct PlotSignal {
 /// Time axis plus named value columns of a diagram, shaped for `plot::plotted_csv`.
 pub type DiagramColumns = (Vec<f64>, Vec<(String, Vec<f64>)>);
 
+/// Query settings capture the selected run/curves at entry, not at file-dialog return.
+#[derive(Clone)]
+pub struct QueryDialog {
+    pub run_id: u64,
+    pub names: Vec<String>,
+    pub label: String,
+    pub start: String,
+    pub end: String,
+    pub times: String,
+    pub interpolate: bool,
+    pub hold: bool,
+    pub before: bool,
+    pub error: Option<String>,
+}
+
 /// Small text-input dialogs (fallback when `OMOLA_GUI_TEXT_DIALOGS=1` or no native portal).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathDialog {
@@ -190,6 +206,7 @@ pub enum PathDialog {
     SaveAs(String),
     RunScript(String),
     ExportCsv(String),
+    ExportQuery(String, std::sync::Arc<str>),
     LoadResult(String),
     /// Store a copy of the result file of this run (G14).
     SaveResult(u64, String),
@@ -201,13 +218,17 @@ pub enum PathDialog {
 pub enum PendingWrite {
     SaveAs(PathBuf),
     ExportCsv(PathBuf),
+    ExportQuery(PathBuf, std::sync::Arc<str>),
     SaveResult(u64, PathBuf),
 }
 
 impl PendingWrite {
     pub fn path(&self) -> &std::path::Path {
         match self {
-            Self::SaveAs(path) | Self::ExportCsv(path) | Self::SaveResult(_, path) => path,
+            Self::SaveAs(path)
+            | Self::ExportCsv(path)
+            | Self::ExportQuery(path, _)
+            | Self::SaveResult(_, path) => path,
         }
     }
 }
@@ -309,6 +330,7 @@ pub enum DialogResult {
     Open(Option<PathBuf>),
     SaveAs(Option<PathBuf>),
     ExportCsv(Option<PathBuf>),
+    ExportQuery(Option<PathBuf>, std::sync::Arc<str>),
     RunScript(Option<PathBuf>),
     LoadResult(Option<PathBuf>),
     SaveResult(u64, Option<PathBuf>),
@@ -353,8 +375,16 @@ pub struct PersistedState {
 /// Storage key for [`PersistedState`] in eframe's `Storage`.
 const STATE_KEY: &str = "omola_gui_state";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParameterOwner {
+    pub document_id: crate::model::DocumentId,
+    pub revision: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParameterDialog {
+    pub request_id: RequestId,
+    pub owner: Option<ParameterOwner>,
     pub class: String,
     pub component: String,
     pub component_type: String,
@@ -370,6 +400,15 @@ pub enum EditorCommand {
     Cut,
     Copy,
     Paste,
+}
+
+pub struct PendingModelEdit {
+    pub request_id: RequestId,
+    pub document_id: crate::model::DocumentId,
+    pub revision: u64,
+    pub class: String,
+    pub source: String,
+    pub rename_selection: Option<(String, String)>,
 }
 
 pub struct OmolaApp {
@@ -435,6 +474,7 @@ pub struct OmolaApp {
     pub setup_edited_by_user: bool,
     pub show_setup: bool,
     pub path_dialog: Option<PathDialog>,
+    pub query_dialog: Option<QueryDialog>,
     /// Channel for async results from native file dialogs.
     pub dialog_rx: Option<std::sync::mpsc::Receiver<DialogResult>>,
     /// Recently opened/saved files (max [`MAX_RECENT_FILES`]).
@@ -480,6 +520,10 @@ pub struct OmolaApp {
     /// Height of the command/log window (drag its top edge to change).
     pub bottom_height: f32,
     pub busy: bool,
+    /// Includes a queued Doctor before its Busy event arrives.
+    doctor_pending: bool,
+    /// Follow only the latest explicit Locate view, never automatic startup.
+    follow_doctor_view: bool,
     pub omc_version: Option<String>,
     /// Root of the on-disk library index cache (see [`crate::cache`]).
     pub cache_root: PathBuf,
@@ -494,13 +538,11 @@ pub struct OmolaApp {
     /// The user chose to discard unsaved changes: the next close request goes through.
     pub exit_confirmed: bool,
     pub frame_stats: crate::perf::FrameStats,
-    pub pending_edit: Option<String>,
+    pub pending_edit: Option<PendingModelEdit>,
+    next_request_id: u64,
     /// Result copies still queued or running on the worker.
     pub pending_result_copies: usize,
     pub result_copy_close_warned: bool,
-    /// Text of the document when the running edit was submitted: a result for an
-    /// older text is not applied (G53).
-    pub pending_edit_text: Option<String>,
     /// The native "Save as" dialog that is still open belongs to a document whose
     /// index is no longer valid; its answer is ignored (G53).
     pub stale_save_as: bool,
@@ -564,7 +606,7 @@ impl OmolaApp {
         });
         let mut app = Self::with_worker(worker);
         app.frame_stats = crate::perf::FrameStats::from_env();
-        app.worker.submit(Job::Doctor);
+        app.doctor_pending = app.worker.try_submit(Job::Doctor);
         // Serve the library tree from the on-disk index cache when it is still valid, so
         // start-up does not re-run `getClassNames(recursive=true)` over the whole MSL.
         for spec in library::default_libraries() {
@@ -623,6 +665,7 @@ impl OmolaApp {
             setup_edited_by_user: false,
             show_setup: false,
             path_dialog: None,
+            query_dialog: None,
             dialog_rx: None,
             recent_files: Vec::new(),
             runs: Vec::new(),
@@ -651,6 +694,8 @@ impl OmolaApp {
             docks: Docks::default(),
             bottom_height: 135.0,
             busy: false,
+            doctor_pending: false,
+            follow_doctor_view: false,
             omc_version: None,
             cache_root: crate::cache::cache_root(),
             worker,
@@ -661,9 +706,9 @@ impl OmolaApp {
             exit_confirmed: false,
             frame_stats: crate::perf::FrameStats::disabled(),
             pending_edit: None,
+            next_request_id: 1,
             pending_result_copies: 0,
             result_copy_close_warned: false,
-            pending_edit_text: None,
             stale_save_as: false,
             edit_close_warned: false,
             rename_dialog: None,
@@ -690,9 +735,90 @@ impl OmolaApp {
 
     // ---------------------------------------------------------------- check & simulate
 
+    pub(super) fn allocate_request_id(&mut self) -> RequestId {
+        let id = RequestId(self.next_request_id);
+        self.next_request_id = self
+            .next_request_id
+            .checked_add(1)
+            .expect("request ID exhausted");
+        id
+    }
+
+    /// A queued check is unavailable even before the worker's Busy event.
+    pub fn can_locate_omc(&self) -> bool {
+        !self.busy && !self.doctor_pending
+    }
+
+    pub fn locate_omc(&mut self) {
+        if !self.can_locate_omc() {
+            return;
+        }
+        self.show_doctor_view();
+        if self.worker.try_submit(Job::Doctor) {
+            self.doctor_pending = true;
+            self.follow_doctor_view = true;
+        } else {
+            self.error(LogTab::Version, "Backend worker is unavailable.".into());
+        }
+    }
+
+    fn show_doctor_view(&mut self) {
+        self.log_tab = LogTab::Version;
+        self.bottom_pane = BottomPane::Logs;
+        self.docks.bottom = true;
+    }
+
+    fn update_omc_version(&mut self, version: Option<String>, select_hint: bool) {
+        if version.is_none() && self.omc_version.is_none() && !self.omc_hint_shown {
+            self.omc_hint_shown = true;
+            if select_hint {
+                self.log_tab = LogTab::Version;
+            }
+            self.push_log(LogEntry {
+                tab: LogTab::Version,
+                level: LogLevel::Warning,
+                text: OMC_SETUP_HINT.into(),
+            });
+        }
+        self.omc_version = version;
+    }
+
+    fn doctor_finished(&mut self, result: Result<(String, PathBuf), String>) {
+        self.doctor_pending = false;
+        self.follow_doctor_view = false;
+        match result {
+            Ok((version, executable)) => {
+                self.info(
+                    LogTab::Version,
+                    format!("Backend: {version}\nCompiler: {}", executable.display()),
+                );
+                self.update_omc_version(Some(version), false);
+            }
+            Err(message) => {
+                self.update_omc_version(None, false);
+                // This belongs to Doctor, not an unrelated failing job. Keep
+                // the diagnostic in Version even if the user left that view.
+                self.push_log(LogEntry {
+                    tab: LogTab::Version,
+                    level: LogLevel::Error,
+                    text: message,
+                });
+            }
+        }
+    }
+
     /// Apply worker events. Called once per frame.
     pub fn handle_events(&mut self) {
+        // Explicit navigation in the preceding UI frame supersedes Locate.
+        if self.follow_doctor_view
+            && (!self.docks.bottom
+                || self.bottom_pane != BottomPane::Logs
+                || self.log_tab != LogTab::Version)
+        {
+            self.follow_doctor_view = false;
+        }
         for event in self.worker.poll() {
+            let follow = self.follow_doctor_view;
             match event {
                 Event::Log(tab, level, text) => {
                     if level == LogLevel::Error {
@@ -704,18 +830,8 @@ impl OmolaApp {
                     self.push_log(LogEntry { tab, level, text });
                 }
                 Event::Command(text) => self.command_history.push(text),
-                Event::OmcVersion(version) => {
-                    if version.is_none() && self.omc_version.is_none() && !self.omc_hint_shown {
-                        self.omc_hint_shown = true;
-                        self.log_tab = LogTab::Version;
-                        self.push_log(LogEntry {
-                            tab: LogTab::Version,
-                            level: LogLevel::Warning,
-                            text: OMC_SETUP_HINT.into(),
-                        });
-                    }
-                    self.omc_version = version;
-                }
+                Event::OmcVersion(version) => self.update_omc_version(version, true),
+                Event::DoctorFinished(result) => self.doctor_finished(result),
                 Event::Busy(busy) => self.busy = busy,
                 Event::LibraryLoaded(spec, result) => {
                     self.package_search_cache = None;
@@ -754,23 +870,13 @@ impl OmolaApp {
                 Event::Instance(class, generation, result) => {
                     self.accept_instance(class, generation, result)
                 }
-                Event::Parameters { component, result } => {
-                    if let Some(dialog) = self
-                        .parameter_dialog
-                        .as_mut()
-                        .filter(|d| d.component == component)
-                    {
-                        match result {
-                            Ok(rows) => {
-                                dialog.values = rows
-                                    .iter()
-                                    .map(|r| r.current_value.clone().unwrap_or_default())
-                                    .collect();
-                                dialog.rows = Some(rows);
-                            }
-                            Err(message) => dialog.error = Some(message),
-                        }
-                    }
+                Event::Parameters {
+                    request_id,
+                    class,
+                    component,
+                    result,
+                } => {
+                    self.accept_parameter_response(request_id, &class, &component, result);
                 }
                 Event::Icon(class, result) => {
                     self.icons.insert(
@@ -811,11 +917,13 @@ impl OmolaApp {
                         }
                     }
                 }
-                Event::ModelEdited { class, result } => {
-                    self.pending_placement = None;
-                    self.selected_connection = None;
-                    self.handle_model_edited_event(Event::ModelEdited { class, result });
-                }
+                event @ Event::ModelEdited { .. } => self.handle_model_edited_event(event),
+            }
+            // Earlier queued operations may emit auto-selecting logs. Retain
+            // the explicit Locate view through its terminal result (including
+            // failure), but never reopen a pane the user has since left.
+            if follow {
+                self.show_doctor_view();
             }
         }
     }

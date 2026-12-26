@@ -128,6 +128,15 @@ impl OmolaApp {
     }
 
     fn follow_link(&mut self, class: &str, href: &str) {
+        // Explicit file URIs are already serialized for the OS. The historical
+        // resolver's File path retains their literal spelling for image lookup;
+        // serializing that spelling again would double-escape '%' and turn a
+        // UNC authority into a relative local path.
+        let href = href.trim();
+        if href.starts_with("file://") {
+            self.open_url(href);
+            return;
+        }
         let roots = match self.docs.get(class) {
             Some(Loadable::Ready(p)) => p.doc.roots.clone(),
             _ => BTreeMap::new(),
@@ -135,7 +144,13 @@ impl OmolaApp {
         match resolve_link(href, class, &roots) {
             LinkTarget::Class(target) => self.open_class(&target),
             LinkTarget::External(url) => self.open_url(&url),
-            LinkTarget::File(path) => self.open_url(&format!("file://{}", path.display())),
+            LinkTarget::File(path) => match file_uri(&path) {
+                Ok(uri) => self.open_url(&uri),
+                Err(error) => self.error(
+                    crate::backend::LogTab::Syntax,
+                    format!("Cannot open documentation file: {error}"),
+                ),
+            },
             LinkTarget::Unsupported(link) => self.error(
                 crate::backend::LogTab::Syntax,
                 format!("Unsupported documentation link: {link}"),
@@ -371,7 +386,23 @@ pub fn split_find<'t>(text: &'t str, query: &str) -> Vec<(&'t str, bool)> {
 fn image(ui: &mut egui::Ui, img: &ImageRef, ctx: &mut Ctx<'_>) {
     match resolve_link(&img.src, ctx.class, ctx.roots) {
         LinkTarget::File(path) if path.is_file() => {
-            let uri = file_uri(&path);
+            let uri = match image_source_uri(ui.ctx(), &path) {
+                Ok(uri) => uri,
+                Err(error) => {
+                    let label = if img.alt.is_empty() {
+                        &img.src
+                    } else {
+                        &img.alt
+                    };
+                    ui.label(
+                        RichText::new(format!("[image: {label}]"))
+                            .color(theme::TEXT_WEAK)
+                            .size(11.0),
+                    )
+                    .on_hover_text(error.to_string());
+                    return;
+                }
+            };
             let mut image = egui::Image::new(&uri).fit_to_original_size(1.0);
             let max_w = ui.available_width().max(40.0);
             image = match (img.width, img.height) {
@@ -417,20 +448,120 @@ fn image(ui: &mut egui::Ui, img: &ImageRef, ctx: &mut Ctx<'_>) {
     }
 }
 
-/// egui_extras 0.37 strips `file://` and on Windows strips one leading slash, so
-/// absolute drive paths must use the standard `file:///C:/...` form.
-fn file_uri(path: &Path) -> String {
-    let path = path.to_string_lossy().replace('\\', "/");
-    let absolute = if path.starts_with('/') {
-        path
-    } else {
-        format!("/{path}")
+/// Serialize an absolute local path as a file URI. Keep the authority in UNC
+/// paths, retain the drive letter, and encode UTF-8 path bytes exactly once.
+fn file_uri(path: &Path) -> std::io::Result<String> {
+    let invalid = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "documentation file path is not a representable absolute file URI",
+        )
     };
-    let escaped = absolute
-        .replace('%', "%25")
-        .replace(' ', "%20")
-        .replace('#', "%23");
-    format!("file://{escaped}")
+    let raw = path.to_str().ok_or_else(invalid)?;
+    if let Some(uri) = absolute_file_uri(raw) {
+        return Ok(uri);
+    }
+    let absolute = std::path::absolute(path)?;
+    absolute_file_uri(absolute.to_str().ok_or_else(invalid)?).ok_or_else(invalid)
+}
+
+fn absolute_file_uri(raw: &str) -> Option<String> {
+    let windows_drive = |s: &str| {
+        let bytes = s.as_bytes();
+        bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'/' | b'\\')
+    };
+    let normalized = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{}", unc.replace('\\', "/"))
+    } else if let Some(drive) = raw.strip_prefix(r"\\?\") {
+        if !windows_drive(drive) {
+            return None;
+        }
+        drive.replace('\\', "/")
+    } else if windows_drive(raw) || raw.starts_with(r"\\") {
+        raw.replace('\\', "/")
+    } else {
+        raw.to_owned()
+    };
+    if let Some(unc) = normalized.strip_prefix("//") {
+        let (host, path) = unc.split_once('/')?;
+        if host.is_empty() || path.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "file://{}/{}",
+            escape_uri(host, false),
+            escape_uri(path, true)
+        ))
+    } else if windows_drive(&normalized) {
+        Some(format!("file:///{}", escape_uri(&normalized, true)))
+    } else if normalized.starts_with('/') {
+        Some(format!("file://{}", escape_uri(&normalized, true)))
+    } else {
+        None
+    }
+}
+
+fn escape_uri(value: &str, path: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut result = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'.' | b'_' | b'~')
+            || (path && matches!(byte, b'/' | b':'))
+        {
+            result.push(byte as char);
+        } else {
+            result.push('%');
+            result.push(HEX[(byte >> 4) as usize] as char);
+            result.push(HEX[(byte & 15) as usize] as char);
+        }
+    }
+    result
+}
+
+/// egui_extras' file loader tries the literal URI spelling before its
+/// percent-decoded form. That can display a different file when both spellings
+/// exist. For escaped paths cache bytes read from the resolved filesystem path
+/// under a distinct URI; unescaped paths still use the ordinary async loader.
+fn image_source_uri(ctx: &egui::Context, path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let uri = file_uri(path)?;
+    let requires_exact_read = uri.contains('%')
+        || (!cfg!(windows) && !uri.starts_with("file:///"))
+        || path.to_string_lossy().starts_with(r"\\?\");
+    if !requires_exact_read {
+        return Ok(uri);
+    }
+    let key = format!("bytes://omola-documentation/{uri}");
+    if ctx.try_load_bytes(&key).is_ok() {
+        return Ok(key);
+    }
+    // Bound each compressed file's synchronous read for the exact-path fallback.
+    // This is not a global cache/decoded-pixel limit or a refresh guarantee;
+    // egui still owns the image cache. Ordinary async images are unchanged.
+    const MAX_EXACT_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+    let too_large = || {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "documentation image exceeds the 32 MiB exact-path loading limit",
+        )
+    };
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > MAX_EXACT_IMAGE_BYTES {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take(MAX_EXACT_IMAGE_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_EXACT_IMAGE_BYTES {
+        return Err(too_large());
+    }
+    ctx.include_bytes(key.clone(), bytes);
+    Ok(key)
 }
 
 fn package_content(ui: &mut egui::Ui, children: &[(String, String, String)], ctx: &mut Ctx<'_>) {
@@ -482,19 +613,180 @@ fn package_content(ui: &mut egui::Ui, children: &[(String, String, String)], ctx
 
 #[cfg(test)]
 mod tests {
-    use super::{file_uri, split_find};
+    use super::{absolute_file_uri, file_uri, image_source_uri, split_find};
     use std::path::Path;
 
     #[test]
     fn file_uri_formats_unix_and_windows_paths() {
         assert_eq!(
-            file_uri(Path::new("/tmp/a b/x.png")),
+            file_uri(Path::new("/tmp/a b/x.png")).unwrap(),
             "file:///tmp/a%20b/x.png"
         );
         assert_eq!(
-            file_uri(Path::new(r"C:\Users\a b\x.png")),
+            file_uri(Path::new(r"C:\Users\a b\x.png")).unwrap(),
             "file:///C:/Users/a%20b/x.png"
         );
+    }
+
+    #[test]
+    fn file_uri_encodes_reserved_and_unicode_names_and_windows_authority() {
+        for (path, expected) in [
+            (
+                "/tmp/測定 データ%20#?.png",
+                "file:///tmp/%E6%B8%AC%E5%AE%9A%20%E3%83%87%E3%83%BC%E3%82%BF%2520%23%3F.png",
+            ),
+            (
+                r"C:\Users\測定 データ%20#name.png",
+                "file:///C:/Users/%E6%B8%AC%E5%AE%9A%20%E3%83%87%E3%83%BC%E3%82%BF%2520%23name.png",
+            ),
+            (
+                r"\\server\Share Name\x#y.png",
+                "file://server/Share%20Name/x%23y.png",
+            ),
+            (
+                r"\\?\UNC\server\Share Name\x#y.png",
+                "file://server/Share%20Name/x%23y.png",
+            ),
+            (r"\\?\C:\folder\x%20.png", "file:///C:/folder/x%2520.png"),
+        ] {
+            assert_eq!(absolute_file_uri(path).as_deref(), Some(expected), "{path}");
+        }
+        assert!(file_uri(Path::new("relative.png"))
+            .unwrap()
+            .starts_with("file:///"));
+    }
+
+    #[test]
+    fn explicit_file_and_external_links_keep_original_uri_at_open_boundary() {
+        let fixture = crate::library::modelica_uri_regression::Fixture::new();
+        let mut app = crate::app::OmolaApp::with_worker(crate::backend::Worker::spawn(
+            fixture.0.join("worker"),
+            || {},
+        ));
+        for href in [
+            "file:///tmp/a%20b.png",
+            "file://server/share/a%20b.png",
+            "https://example.test/a%20b#section",
+            "mailto:a@example.test",
+        ] {
+            app.follow_link("Demo.Example", href);
+            assert_eq!(app.pending_url.take().as_deref(), Some(href), "{href}");
+        }
+    }
+
+    #[test]
+    fn resolved_resource_link_and_image_bytes_are_not_reinterpreted() {
+        use crate::app::{DocPage, Loadable, OmolaApp};
+        use crate::backend::Worker;
+        use crate::library::{resolve_link, ClassDoc, LinkTarget};
+        use std::{collections::BTreeMap, fs};
+
+        let fixture = crate::library::modelica_uri_regression::Fixture::new();
+        let root = fixture.0.join("Demo");
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("literal%20#name.png");
+        let rival = root.join("literal%2520%23name.png");
+        image::RgbaImage::from_pixel(1, 2, image::Rgba([255, 0, 0, 255]))
+            .save(&target)
+            .unwrap();
+        image::RgbaImage::from_pixel(3, 4, image::Rgba([0, 255, 0, 255]))
+            .save(&rival)
+            .unwrap();
+        let roots = BTreeMap::from([("Demo".into(), root.clone())]);
+        let href = "modelica:/Demo/literal%2520%23name.png";
+        assert_eq!(
+            resolve_link(href, "Demo.Example", &roots),
+            LinkTarget::File(target.clone())
+        );
+        let mut app = OmolaApp::with_worker(Worker::spawn(fixture.0.join("worker"), || {}));
+        app.docs.insert(
+            "Demo.Example".into(),
+            Loadable::Ready(DocPage {
+                doc: ClassDoc {
+                    class: "Demo.Example".into(),
+                    roots: roots.clone(),
+                    ..Default::default()
+                },
+                info: vec![],
+            }),
+        );
+        app.follow_link("Demo.Example", href);
+        let link = app.pending_url.take().unwrap();
+        assert!(link.ends_with("/literal%2520%23name.png"), "{link}");
+        assert_eq!(link, file_uri(&target).unwrap());
+
+        let ctx = egui::Context::default();
+        egui_extras::install_image_loaders(&ctx);
+        let key = image_source_uri(&ctx, &target).unwrap();
+        assert!(key.starts_with("bytes://omola-documentation/"));
+        let egui::load::BytesPoll::Ready { bytes, .. } = ctx.try_load_bytes(&key).unwrap() else {
+            panic!("exact resource bytes must already be available")
+        };
+        assert_eq!(&*bytes, fs::read(&target).unwrap().as_slice());
+        let rival_key = image_source_uri(&ctx, &rival).unwrap();
+        assert_ne!(key, rival_key);
+        let egui::load::BytesPoll::Ready { bytes, .. } = ctx.try_load_bytes(&rival_key).unwrap()
+        else {
+            panic!("rival resource bytes must already be available")
+        };
+        assert_eq!(&*bytes, fs::read(&rival).unwrap().as_slice());
+        assert_eq!(image_source_uri(&ctx, &target).unwrap(), key);
+        // Verify the actual egui image loader decodes both distinct files,
+        // not merely that a URI string was produced or that a path exists.
+        for (uri, expected_size) in [(&key, [1, 2]), (&rival_key, [3, 4])] {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match ctx
+                    .try_load_image(uri, egui::load::SizeHint::Width(1024))
+                    .unwrap()
+                {
+                    egui::load::ImagePoll::Ready { image } => {
+                        assert_eq!(image.size, expected_size);
+                        break;
+                    }
+                    egui::load::ImagePoll::Pending { .. } => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "image decode timed out"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+        let explicit = format!("file://{}", target.display());
+        let LinkTarget::File(explicit_path) = resolve_link(&explicit, "Demo.Example", &roots)
+        else {
+            panic!("existing explicit file image lookup must remain available")
+        };
+        assert_eq!(explicit_path, target);
+        assert_eq!(image_source_uri(&ctx, &explicit_path).unwrap(), key);
+
+        #[cfg(unix)]
+        {
+            let query = root.join("a?b.png");
+            fs::write(&query, b"query name").unwrap();
+            let href = "modelica:/Demo/a%3Fb.png";
+            app.follow_link("Demo.Example", href);
+            assert!(app.pending_url.take().unwrap().ends_with("/a%3Fb.png"));
+            assert_eq!(
+                resolve_link(href, "Demo.Example", &roots),
+                LinkTarget::File(query.clone())
+            );
+            let key = image_source_uri(&ctx, &query).unwrap();
+            let egui::load::BytesPoll::Ready { bytes, .. } = ctx.try_load_bytes(&key).unwrap()
+            else {
+                panic!("query resource bytes")
+            };
+            assert_eq!(&*bytes, b"query name");
+        }
+        let oversized = root.join("oversized image.png");
+        let file = fs::File::create(&oversized).unwrap();
+        file.set_len(32 * 1024 * 1024 + 1).unwrap();
+        assert!(image_source_uri(&ctx, &oversized)
+            .unwrap_err()
+            .to_string()
+            .contains("32 MiB"));
     }
 
     #[test]

@@ -37,7 +37,7 @@ const MAPPINGS: &[Mapping] = &[
         dymola_function: "RunScript",
         status: "partial",
         omola_equivalent: Some("omola run-script FILE.mos [--work-dir DIR]"),
-        limitation: "Runs a Dymola .mos script with Omola's own parser (the script is never passed to OMC). Supported commands: cd, openModel, checkModel, translateModel, simulateModel and exit, with literal arguments (strings, numbers, true/false, {...} arrays), positional and named arguments, // and /* */ comments. Each command prints true or false; the script stops at the first false. Any other command, assignment (such as Advanced.* settings) or argument stops the script with FILE:LINE: unsupported Dymola command. simulateModel overwrites its result file as Dymola does.",
+        limitation: "Runs a Dymola .mos script with Omola's own parser (the script is never passed to OMC). Supported commands: cd, openModel, clear, checkModel, translateModel, simulateModel, plot, exportPlotAsImage and exit, with literal arguments (strings, numbers, true/false, {...} arrays), positional and named arguments, // and /* */ comments. Each command prints true or false; the script stops at the first false. Any other command, assignment (such as Advanced.* settings) or argument stops the script with FILE:LINE: unsupported Dymola command. simulateModel overwrites its result file as Dymola does.",
         evidence_fixtures: &["bouncing-ball-run-script"],
     },
     Mapping {
@@ -46,6 +46,13 @@ const MAPPINGS: &[Mapping] = &[
         omola_equivalent: Some("openModel(path, mustRead, changeDirectory) inside omola run-script"),
         limitation: "Records the file for the commands that follow and, with changeDirectory=true (the default), changes the script's working directory to the file's folder. The file is parsed by OMC only when a later check, translate or simulate command loads it, so a syntax error is reported there. mustRead is accepted and has no effect, because every command reloads the opened files.",
         evidence_fixtures: &["bouncing-ball-run-script"],
+    },
+    Mapping {
+        dymola_function: "clear",
+        status: "partial",
+        omola_equivalent: Some("clear, clear(); or clear; inside omola run-script"),
+        limitation: "Detaches this script's opened-model, last-result and plot references. Leaves working directory and all files unchanged; standard library loading stays lazy. There is no persistent native Dymola model, flag or variable workspace to reset.",
+        evidence_fixtures: &[],
     },
     Mapping {
         dymola_function: "cd",
@@ -83,10 +90,17 @@ const MAPPINGS: &[Mapping] = &[
         evidence_fixtures: &["bouncing-ball-run-script"],
     },
     Mapping {
+        dymola_function: "simulateExtendedModel",
+        status: "partial",
+        omola_equivalent: Some("omola bridge call --function Dymola.simulateExtendedModel --model FILE.mo --class Modelica.Class --output NEW_DIR [--initial-names a,b --initial-values 1,2] [--final-names y,x]"),
+        limitation: "One simulation with optional numeric start-value overrides. Optional finalNames records an ordered last stored sample in the one-row sweep.json, with failed simulation or missing final data explicitly marked. No native status/vector interface, session or other unlisted arguments. Output directory must be new.",
+        evidence_fixtures: &[],
+    },
+    Mapping {
         dymola_function: "simulateMultiExtendedModel",
         status: "partial",
         omola_equivalent: Some("omola sweep runs: one omola simulate per row of initialValues, each in its own folder, listed in sweep.json"),
-        limitation: "Maps the model file, class, startTime, stopTime, numberOfIntervals/outputInterval, tolerance, method and initialNames with one row of initialValues per run (applied as start values, as for simulateModel). finalNames and Dymola's returned final-value matrix are not mapped; each run's values are in its result file. At most 100 runs.",
+        limitation: "Maps the model file, class, startTime, stopTime, numberOfIntervals/outputInterval, tolerance, method and initialNames with one row of initialValues per run (applied as start values, as for simulateModel). Omitted startTime and tolerance and the zero numberOfIntervals sentinel match simulateModel. Optional finalNames returns ordered last stored samples per successful run in sweep.json, with failed rows explicitly marked. A native Dymola matrix is not returned. At most 100 runs.",
         evidence_fixtures: &["first-order-sweep"],
     },
     Mapping {
@@ -198,10 +212,7 @@ fn multi_runs(names: &str, rows: &str) -> Result<Vec<Vec<(String, f64)>>, Backen
             "initialNames must not be empty".into(),
         ));
     }
-    let rows = rows
-        .trim()
-        .trim_start_matches(['{', '['])
-        .trim_end_matches(['}', ']']);
+    let rows = strip_outer_wrapper(rows)?;
     let runs = rows
         .split(';')
         .enumerate()
@@ -244,29 +255,100 @@ fn multi_runs(names: &str, rows: &str) -> Result<Vec<Vec<(String, f64)>>, Backen
     Ok(runs)
 }
 
-/// Split a Dymola list argument, accepting `{a,b}`, `(a,b)`, or a bare `a,b`.
-///
-/// An empty item such as `{a,,b}` is rejected: dropping it would shift the values
-/// onto the wrong names instead of reporting the bad list.
+fn matching_close(ch: char) -> Option<char> {
+    match ch {
+        '{' => Some('}'),
+        '(' => Some(')'),
+        '[' => Some(']'),
+        _ => None,
+    }
+}
+
+fn invalid_list(value: &str) -> BackendError {
+    BackendError::InvalidInput(format!(
+        "malformed Dymola list {value:?}: mismatched delimiters or unsupported comma inside an item"
+    ))
+}
+
+/// Remove only one matching outer group that spans the entire list. An
+/// adjacent group (e.g. [1,2];[3,4]) belongs to separate matrix rows.
+fn strip_outer_wrapper(value: &str) -> Result<&str, BackendError> {
+    let value = value.trim();
+    if value.chars().next().and_then(matching_close).is_none() {
+        return Ok(value);
+    }
+    let mut expected = Vec::new();
+    let mut quote = None;
+    for (index, ch) in value.char_indices() {
+        if let Some(delimiter) = quote {
+            if ch == delimiter {
+                quote = None;
+            }
+            continue;
+        }
+        if matches!(ch, '"' | '\'') {
+            quote = Some(ch);
+        } else if let Some(close) = matching_close(ch) {
+            expected.push(close);
+        } else if matches!(ch, '}' | ')' | ']') {
+            if expected.pop() != Some(ch) {
+                return Err(invalid_list(value));
+            }
+            if expected.is_empty() {
+                return if index + ch.len_utf8() == value.len() {
+                    Ok(value[1..index].trim())
+                } else {
+                    Ok(value)
+                };
+            }
+        }
+    }
+    Err(invalid_list(value))
+}
+
+/// Split a comma-separated list with an optional matching outer wrapper.
+/// Single-index references and balanced derivative names are preserved.
+/// Commas within names/indices, nested lists and quoted identifier escapes
+/// are outside this bridge's scalar subset and are rejected, not truncated.
 fn comma_list(value: &str) -> Result<Vec<String>, BackendError> {
-    let trimmed = value
-        .trim()
-        .trim_start_matches(['{', '(', '['])
-        .trim_end_matches(['}', ')', ']']);
+    let trimmed = strip_outer_wrapper(value)?;
     if trimmed.trim().is_empty() {
         return Ok(Vec::new());
     }
     trimmed
         .split(',')
         .map(|item| {
-            let item = item.trim().trim_matches('"').trim_matches('\'').trim();
+            let item = item.trim();
+            let item = match item.chars().next() {
+                Some(quote @ ('"' | '\'')) => item
+                    .strip_prefix(quote)
+                    .and_then(|item| item.strip_suffix(quote))
+                    .ok_or_else(|| invalid_list(value))?
+                    .trim(),
+                _ => item,
+            };
             if item.is_empty() {
-                Err(BackendError::InvalidInput(format!(
+                return Err(BackendError::InvalidInput(format!(
                     "Dymola list argument {value:?} has an empty item"
-                )))
-            } else {
-                Ok(item.to_owned())
+                )));
             }
+            let mut expected = Vec::new();
+            for ch in item.chars() {
+                match ch {
+                    '[' | '(' => expected.push(matching_close(ch).expect("matching delimiter")),
+                    ']' | ')' => {
+                        if expected.pop() != Some(ch) {
+                            return Err(invalid_list(value));
+                        }
+                    }
+                    '{' | '}' | '"' | '\'' | ';' => return Err(invalid_list(value)),
+                    _ => {}
+                }
+            }
+            if !expected.is_empty() || item.starts_with(['[', '(']) {
+                return Err(invalid_list(value));
+            }
+            Ok(item.to_owned())
         })
         .collect()
 }
@@ -335,6 +417,19 @@ fn call(args: &[String]) -> Result<String, BackendError> {
     let function = values.get("--function").ok_or_else(|| {
         BackendError::InvalidInput("missing --function Dymola.functionName".into())
     })?;
+    if values.contains_key("--final-names")
+        && !matches!(
+            function.as_str(),
+            "simulateMultiExtendedModel"
+                | "Dymola.simulateMultiExtendedModel"
+                | "simulateExtendedModel"
+                | "Dymola.simulateExtendedModel"
+        )
+    {
+        return Err(BackendError::InvalidInput(
+            "--final-names is supported only for simulateExtendedModel or simulateMultiExtendedModel".into(),
+        ));
+    }
     match function.as_str() {
         "simulateModel" | "Dymola.simulateModel" => {
             for (option, parameter, capability) in UNMAPPED_SIMULATE_OPTIONS {
@@ -403,15 +498,49 @@ fn call(args: &[String]) -> Result<String, BackendError> {
                 "Partial mapping of Dymola.plot/exportPlotAsImage through Omola results plot. The y variables are drawn against time into an SVG; plot styling arguments and PNG export are not mapped. This is not a Dymola implementation.\n{output}"
             ))
         }
+        "simulateExtendedModel" | "Dymola.simulateExtendedModel" => {
+            const SINGLE_ONLY: &[&str] = &["--initial-names", "--initial-values", "--output", "--final-names"];
+            for option in values.keys() {
+                if option != "--function"
+                    && !crate::sweep::SIMULATE_OPTIONS.contains(&option.as_str())
+                    && !SINGLE_ONLY.contains(&option.as_str())
+                {
+                    return Err(BackendError::InvalidInput(format!(
+                        "unsupported Dymola.simulateExtendedModel option `{option}`: Omola maps the model, class, simulation interval and tolerance, method, optional initialNames/initialValues, finalNames and new output directory"
+                    )));
+                }
+            }
+            let output = values.get("--output").filter(|value| !value.is_empty()).ok_or_else(||
+                BackendError::InvalidInput("Dymola.simulateExtendedModel needs --output NEW_DIR".into()))?;
+            let initial = initial_overrides(&values)?;
+            let initial = super::parse_named_overrides(initial.as_ref(), "--initial")?;
+            omola_core::validate_numeric_overrides(&initial, "start value")?;
+            let final_names = extended_final_names(&values)?;
+            let effective = effective_dymola_simulate_options(&values);
+            let args = forwarded(&effective, crate::sweep::SIMULATE_OPTIONS);
+            let (_, class, simulation_values) = super::required_with_values(&args, true)?;
+            omola_core::validate_class_name(&class)?;
+            super::simulation_settings(&simulation_values)?;
+            let passthrough: Vec<(String, String)> = crate::sweep::SIMULATE_OPTIONS.iter()
+                .filter_map(|option| effective.get(*option).map(|value| ((*option).to_owned(), value.clone())))
+                .collect();
+            // Reserve a new output directory, never reuse an old run or summary.
+            let directory = std::path::Path::new(output);
+            std::fs::create_dir(directory).map_err(|error| BackendError::Io(std::io::Error::new(
+                error.kind(), format!("could not reserve new single extended-model output directory {}: {error}", directory.display())
+            )))?;
+            let output = crate::sweep::run_single_with_final_values(&passthrough, initial, directory, &final_names)?;
+            Ok(format!("Partial mapping of Dymola.simulateExtendedModel through one Omola simulation. Optional finalNames records an ordered terminal vector in a one-row sweep.json; not a native Dymola status/vector interface.\n{output}"))
+        }
         "simulateMultiExtendedModel" | "Dymola.simulateMultiExtendedModel" => {
-            const MULTI_ONLY: &[&str] = &["--initial-names", "--initial-values", "--output"];
+            const MULTI_ONLY: &[&str] = &["--initial-names", "--initial-values", "--output", "--final-names"];
             for option in values.keys() {
                 if option != "--function"
                     && !crate::sweep::SIMULATE_OPTIONS.contains(&option.as_str())
                     && !MULTI_ONLY.contains(&option.as_str())
                 {
                     return Err(BackendError::InvalidInput(format!(
-                        "unsupported Dymola.simulateMultiExtendedModel option `{option}`: Omola maps the model, class, simulation interval and tolerance, method, initialNames/initialValues and the output directory only"
+                        "unsupported Dymola.simulateMultiExtendedModel option `{option}`: Omola maps the model, class, simulation interval and tolerance, method, initialNames/initialValues, finalNames and the output directory"
                     )));
                 }
             }
@@ -425,22 +554,25 @@ fn call(args: &[String]) -> Result<String, BackendError> {
                 ));
             };
             let runs = multi_runs(names, rows)?;
+            let effective = effective_dymola_simulate_options(&values);
             let passthrough: Vec<(String, String)> = crate::sweep::SIMULATE_OPTIONS
                 .iter()
                 .filter_map(|option| {
-                    values
+                    effective
                         .get(*option)
                         .map(|value| ((*option).to_owned(), value.clone()))
                 })
                 .collect();
-            let output = crate::sweep::run_all(
+            let final_names = extended_final_names(&values)?;
+            let output = crate::sweep::run_all_with_final_values(
                 &passthrough,
                 &runs,
                 crate::sweep::OverrideKind::Initial,
                 std::path::Path::new(output),
+                &final_names,
             )?;
             Ok(format!(
-                "Partial mapping of Dymola.simulateMultiExtendedModel through Omola sweep: one simulation per row of initialValues. finalNames and the returned final-value matrix are not mapped. This is not a Dymola implementation.\n{output}"
+                "Partial mapping of Dymola.simulateMultiExtendedModel through Omola sweep: one simulation per row of initialValues. Optional finalNames records ordered final samples in sweep.json; this is not a native Dymola matrix. This is not a Dymola implementation.\n{output}"
             ))
         }
         "linearizeModel" | "Dymola.linearizeModel" => {
@@ -466,10 +598,35 @@ fn call(args: &[String]) -> Result<String, BackendError> {
     }
 }
 
+fn extended_final_names(values: &HashMap<String, String>) -> Result<Vec<String>, BackendError> {
+    let names = values
+        .get("--final-names")
+        .map(|names| comma_list(names))
+        .transpose()?
+        .unwrap_or_default();
+    let mut seen = std::collections::BTreeSet::new();
+    if (values.contains_key("--final-names") && names.is_empty())
+        || names
+            .iter()
+            .any(|name| name == "time" || !seen.insert(name))
+    {
+        return Err(BackendError::InvalidInput(
+            "finalNames must be distinct data variables (time is recorded separately)".into(),
+        ));
+    }
+    Ok(names)
+}
+
 /// Use the same Dymola defaults as the .mos entry point. A zero interval
 /// count leaves the regular grid unspecified; unlike the native CLI, zero
 /// in this argument is a sentinel, not an explicit grid with zero intervals.
 fn simulate_model_arguments(values: &HashMap<String, String>) -> Vec<String> {
+    forwarded(&effective_dymola_simulate_options(values), SIMULATE_OPTIONS)
+}
+
+/// Single and multi bridge calls share the same defaults and zero-interval
+/// sentinel, without changing the ordinary native simulate/sweep options.
+fn effective_dymola_simulate_options(values: &HashMap<String, String>) -> HashMap<String, String> {
     let mut effective = values.clone();
     effective
         .entry("--start-time".to_owned())
@@ -483,7 +640,7 @@ fn simulate_model_arguments(values: &HashMap<String, String>) -> Vec<String> {
     {
         effective.remove("--number-of-intervals");
     }
-    forwarded(&effective, SIMULATE_OPTIONS)
+    effective
 }
 
 /// Re-emit the options a function maps, in a fixed order, as CLI arguments.
@@ -505,7 +662,7 @@ fn unsupported<T>(function: &str, capability: &str) -> Result<T, BackendError> {
 }
 
 fn known_options() -> Vec<&'static str> {
-    let mut options = vec!["--function"];
+    let mut options = vec!["--function", "--final-names"];
     for option in SIMULATE_OPTIONS {
         options.push(option);
     }
@@ -554,7 +711,7 @@ fn parse_options(args: &[String]) -> Result<HashMap<String, String>, BackendErro
 
 fn usage() -> BackendError {
     BackendError::InvalidInput(
-        "usage: bridge inventory [--format json|markdown] | bridge call --function Dymola.function [--model FILE.mo --class Modelica.Class] [--start-time S] [--stop-time S] [--number-of-intervals N | --output-interval S] [--tolerance T] [--method ALGORITHM] [--parameters name=value,...] [--result-format mat|csv] [--variable-filter REGEX] [--result-file NAME] [--initial-names a,b --initial-values 1,2] [--output PREFIX|DIRECTORY] | bridge call --function Dymola.simulateMultiExtendedModel --model FILE.mo --class Modelica.Class --initial-names a,b --initial-values \"1,2;3,4\" --output DIR [simulate options] | bridge call --function Dymola.linearizeModel --model FILE.mo --class Modelica.Class [--time SECONDS] [--output DIR] | bridge call --function Dymola.plot|Dymola.exportPlotAsImage --result FILE.mat|FILE.csv --y x,y --output FILE.svg [--width PX] [--height PX]".into(),
+        "usage: bridge inventory [--format json|markdown] | bridge call --function Dymola.function [--model FILE.mo --class Modelica.Class] [--start-time S] [--stop-time S] [--number-of-intervals N | --output-interval S] [--tolerance T] [--method ALGORITHM] [--parameters name=value,...] [--result-format mat|csv] [--variable-filter REGEX] [--result-file NAME] [--initial-names a,b --initial-values 1,2] [--output PREFIX|DIRECTORY] | bridge call --function Dymola.simulateExtendedModel --model FILE.mo --class Modelica.Class --output NEW_DIR [--initial-names a,b --initial-values 1,2] [--final-names y,x] [simulate options] | bridge call --function Dymola.simulateMultiExtendedModel --model FILE.mo --class Modelica.Class --initial-names a,b --initial-values \"1,2;3,4\" --output DIR [simulate options] | bridge call --function Dymola.linearizeModel --model FILE.mo --class Modelica.Class [--time SECONDS] [--output DIR] | bridge call --function Dymola.plot|Dymola.exportPlotAsImage --result FILE.mat|FILE.csv --y x,y --output FILE.svg [--width PX] [--height PX]".into(),
     )
 }
 
@@ -590,7 +747,7 @@ mod tests {
     #[test]
     fn inventory_counts_and_limits_are_explicit() {
         let report = inventory(&["--format".into(), "json".into()]).unwrap();
-        assert!(report.contains("\"partial\": 11"));
+        assert!(report.contains("\"partial\": 13"));
         assert!(report.contains("\"unsupported\": 1"));
         assert!(report.contains("Dymola parity"));
     }
@@ -601,6 +758,19 @@ mod tests {
         assert!(error
             .to_string()
             .contains("Dymola scripting capability `getLastError`"));
+    }
+
+    #[test]
+    fn list_wrappers_are_paired_and_do_not_consume_index_syntax() {
+        assert_eq!(comma_list("x[1]").unwrap(), ["x[1]"]);
+        assert_eq!(comma_list("{\"x[1]\",der(y)}").unwrap(), ["x[1]", "der(y)"]);
+        assert_eq!(comma_list("(a,b)").unwrap(), ["a", "b"]);
+        assert_eq!(multi_runs("n", "[2];[3]").unwrap().len(), 2);
+        for malformed in [
+            "{n]", "2]", "x[1", "x[1,2]", "n}", "{n", "\"n'", "'n", "{n}{x}", "[[n]]",
+        ] {
+            assert!(comma_list(malformed).is_err(), "{malformed}");
+        }
     }
 
     #[test]

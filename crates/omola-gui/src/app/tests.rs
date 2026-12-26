@@ -65,6 +65,16 @@ fn history_app() -> OmolaApp {
     app
 }
 
+fn queue_test_edit(app: &mut OmolaApp, class: &str) {
+    if !app.is_user_class(class) {
+        app.documents.push(Document::new_untitled(format!(
+            "model {class}\nend {class};"
+        )));
+        app.refresh_outline();
+    }
+    assert!(app.apply_edit(class, vec![]));
+}
+
 fn apply_snapshot_edit(app: &mut OmolaApp, text: &str) {
     let doc = app.active_doc().unwrap();
     let before = app.documents[doc].text.clone();
@@ -92,7 +102,9 @@ fn graphical_edit_snapshots_undo_twice_and_redo_once() {
     let after_add = "model A\n  Modelica.Blocks.Sources.Constant c;\nend A;";
     let after_move = "model A\n  Modelica.Blocks.Sources.Constant c annotation(Placement(transformation(origin={1, 2})));\nend A;";
     for source in [after_add, after_move] {
+        queue_test_edit(&mut app, "A");
         app.handle_model_edited_event(Event::ModelEdited {
+            request_id: app.pending_edit.as_ref().unwrap().request_id,
             class: "A".into(),
             result: Ok(source.into()),
         });
@@ -336,8 +348,9 @@ fn package_search_cache_reuses_matches_and_caps_at_500() {
 #[test]
 fn failed_graphical_edit_does_not_add_an_undo_snapshot() {
     let mut app = history_app();
-    app.pending_edit = Some("A".into());
+    queue_test_edit(&mut app, "A");
     app.handle_model_edited_event(Event::ModelEdited {
+        request_id: app.pending_edit.as_ref().unwrap().request_id,
         class: "A".into(),
         result: Err("OMC rejected the edit".into()),
     });
@@ -508,29 +521,116 @@ fn a_plain_run_does_not_autoplot_next_to_other_curves() {
 }
 
 #[test]
-fn the_csv_carries_the_curves_of_the_newest_result_only() {
+fn plot_csv_keeps_every_mixed_run_sample_in_curve_order() {
     let mut app = app();
-    app.add_run(outcome("BouncingBall"));
-    app.new_diagram();
+    let mut a = outcome("A");
+    a.result.time = vec![0.0, 0.5, 0.5];
+    a.result.values = vec![vec![0.0, 0.5, 0.5], vec![9.81; 3], vec![1.0, 0.5, 0.8]];
+    app.add_run(a);
+    app.add_run(outcome("B"));
+    let label = "Run, \"same\"\nlabel";
+    let parameter = "g, \"parameter\"\nname";
+    app.runs[0].label = label.into();
+    app.runs[1].label = label.into();
+    app.runs[0].outcome.result.variables[1].name = parameter.into();
+    app.active_signals_mut().clear();
+    app.active_signals_mut().extend([
+        PlotSignal {
+            run_id: 1,
+            variable: "height".into(),
+        },
+        PlotSignal {
+            run_id: 2,
+            variable: "height".into(),
+        },
+        PlotSignal {
+            run_id: 1,
+            variable: parameter.into(),
+        },
+    ]);
+    let dir = test_dir("mixed-plot-export");
+    let path = dir.join("comparison.csv");
+    app.export_csv(&path);
+    let actual = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        actual,
+        concat!(
+            "run_id,run_label,variable,sample_index,time,value\n",
+            "1,\"Run, \"\"same\"\"\nlabel\",height,0,0,1\n",
+            "1,\"Run, \"\"same\"\"\nlabel\",height,1,0.5,0.5\n",
+            "1,\"Run, \"\"same\"\"\nlabel\",height,2,0.5,0.8\n",
+            "2,\"Run, \"\"same\"\"\nlabel\",height,0,0,1\n",
+            "2,\"Run, \"\"same\"\"\nlabel\",height,1,1,0.5\n",
+            "1,\"Run, \"\"same\"\"\nlabel\",\"g, \"\"parameter\"\"\nname\",0,0,9.81\n",
+            "1,\"Run, \"\"same\"\"\nlabel\",\"g, \"\"parameter\"\"\nname\",1,0.5,9.81\n",
+            "1,\"Run, \"\"same\"\"\nlabel\",\"g, \"\"parameter\"\"\nname\",2,0.5,9.81\n",
+        )
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn single_run_plot_csv_keeps_trajectory_format() {
+    let mut app = app();
+    app.add_run(outcome("A"));
     app.active_signals_mut().push(PlotSignal {
         run_id: 1,
         variable: "g".into(),
     });
-    // A stale curve of an older run in the same diagram.
-    app.active_signals_mut().push(PlotSignal {
-        run_id: 0,
-        variable: "height".into(),
-    });
-    let (time, columns) = app.diagram_columns().expect("columns");
-    assert_eq!(time, vec![0.0, 1.0]);
-    assert_eq!(columns.len(), 1, "only the newest run is exported");
-    assert_eq!(columns[0].0, "g");
-    assert!(
-        app.logs
-            .iter()
-            .any(|e| e.level == crate::backend::LogLevel::Warning),
-        "mixing results warns"
+    let dir = test_dir("single-plot-export");
+    let path = dir.join("result.csv");
+    app.export_csv(&path);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "time,height,g\n0,1,9.81\n1,0.5,9.81\n"
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn mixed_plot_csv_refuses_incomplete_or_unavailable_curves_without_writing() {
+    let dir = test_dir("mixed-incomplete-export");
+    let path = dir.join("comparison.csv");
+    for fault in ["missing run", "missing variable", "empty", "short"] {
+        let mut app = app();
+        app.add_run(outcome("A"));
+        app.add_run(outcome("B"));
+        let mut second = PlotSignal {
+            run_id: 2,
+            variable: "height".into(),
+        };
+        match fault {
+            "missing run" => second.run_id = 3,
+            "missing variable" => second.variable = "absent".into(),
+            "empty" => {
+                app.runs[1].outcome.result.time.clear();
+                for values in &mut app.runs[1].outcome.result.values {
+                    values.clear();
+                }
+            }
+            "short" => {
+                app.runs[1].outcome.result.values[2].pop();
+            }
+            _ => unreachable!(),
+        }
+        app.active_signals_mut().push(second);
+        std::fs::write(&path, "keep existing file").unwrap();
+        app.export_csv(&path);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "keep existing file",
+            "{fault}"
+        );
+        assert!(
+            app.logs.iter().any(|log| log.level == LogLevel::Error
+                && log.text.contains("Could not export mixed-run plot")),
+            "{fault}"
+        );
+        std::fs::remove_file(&path).unwrap();
+        app.export_csv(&path);
+        assert!(!path.exists(), "{fault}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 fn experiment() -> library::Experiment {
@@ -652,7 +752,7 @@ fn stale_documentation_does_not_replace_a_new_request() {
 fn pending_result_copy_holds_window_close() {
     let mut app = app();
     app.pending_result_copies = 1;
-    app.pending_edit = Some("M".into());
+    queue_test_edit(&mut app, "M");
     assert!(app.hold_close_for_edit());
     assert!(!app.hold_close_for_edit());
     app.pending_result_copies = 0;
@@ -1201,7 +1301,7 @@ fn save_in_the_close_question_writes_the_file_and_closes() {
 #[test]
 fn a_document_with_a_running_edit_is_not_closed() {
     let mut app = history_app();
-    app.pending_edit = Some("A".into());
+    queue_test_edit(&mut app, "A");
     app.close_document(0);
     assert_eq!(app.documents.len(), 1);
     assert!(has_log(&app, LogLevel::Error, "still running"));
@@ -1453,15 +1553,25 @@ fn save_in_model_needs_a_user_model_and_queues_one_edit() {
     app.setup.start_time = 0.0;
     app.setup.stop_time = 4.0;
     app.save_setup_in_model();
-    assert_eq!(app.pending_edit.as_deref(), Some("A"));
+    assert_eq!(
+        app.pending_edit
+            .as_ref()
+            .map(|pending| pending.class.as_str()),
+        Some("A")
+    );
     assert!(!app.can_store_setup(), "one edit at a time");
 }
 
 #[test]
 fn sweep_value_text_is_short() {
     assert_eq!(sweep_value_text(0.0), "0");
+    assert_eq!(sweep_value_text(-0.0), "-0");
+    assert_eq!(
+        sweep_value_text(-0.0).parse::<f64>().unwrap().to_bits(),
+        (-0.0f64).to_bits()
+    );
     assert_eq!(sweep_value_text(0.5), "0.5");
-    assert_eq!(sweep_value_text(0.1 + 0.2), "0.3");
+    assert_eq!(sweep_value_text(0.1 + 0.2), "0.30000000000000004");
     assert_eq!(sweep_value_text(-2.0), "-2");
     assert_eq!(sweep_value_text(10.0), "10");
 }
@@ -1735,7 +1845,7 @@ fn save_all_and_exit_waits_for_a_running_model_edit() {
     let on_disk = std::fs::read_to_string(&file).unwrap();
     app.documents[doc].text.push_str("// edited\n");
     app.documents[doc].dirty = true;
-    app.pending_edit = Some("A".to_owned());
+    queue_test_edit(&mut app, "A");
 
     assert!(!app.save_all_and_exit());
     assert!(!app.exit_confirmed);
@@ -1756,24 +1866,24 @@ fn an_edit_result_for_an_older_text_is_not_applied() {
     let dir = test_dir("g53-edit-race");
     let (mut app, _file, doc) = app_with_file(&dir, "A");
     let submitted = app.documents[doc].text.clone();
-    app.pending_edit = Some("A".to_owned());
-    app.pending_edit_text = Some(submitted.clone());
+    queue_test_edit(&mut app, "A");
 
     // The user types in the Text layer before OMC answers.
     app.documents[doc].text = submitted.replace("Real x;", "Real x;\n  Real typed;");
     let typed = app.documents[doc].text.clone();
     app.handle_model_edited_event(Event::ModelEdited {
+        request_id: app.pending_edit.as_ref().unwrap().request_id,
         class: "A".to_owned(),
         result: Ok("model A\n  Real fromOmc;\nend A;".to_owned()),
     });
     assert_eq!(app.documents[doc].text, typed);
-    assert!(app.pending_edit.is_none() && app.pending_edit_text.is_none());
+    assert!(app.pending_edit.is_none());
     assert!(has_log(&app, LogLevel::Warning, "the edit was not applied"));
 
     // An unchanged text takes the result as before.
-    app.pending_edit = Some("A".to_owned());
-    app.pending_edit_text = Some(typed);
+    queue_test_edit(&mut app, "A");
     app.handle_model_edited_event(Event::ModelEdited {
+        request_id: app.pending_edit.as_ref().unwrap().request_id,
         class: "A".to_owned(),
         result: Ok("model A\n  Real fromOmc;\nend A;".to_owned()),
     });
@@ -1820,7 +1930,7 @@ fn save_as_onto_the_own_file_is_recognised_by_another_spelling() {
 fn the_first_close_request_waits_for_a_running_model_edit() {
     let mut app = app();
     assert!(!app.hold_close_for_edit(), "nothing is running");
-    app.pending_edit = Some("A".to_owned());
+    queue_test_edit(&mut app, "A");
     app.docks.bottom = false;
     app.bottom_pane = BottomPane::Commands;
     assert!(app.hold_close_for_edit());
@@ -1832,10 +1942,11 @@ fn the_first_close_request_waits_for_a_running_model_edit() {
 
     // The next edit is protected again.
     app.handle_model_edited_event(Event::ModelEdited {
+        request_id: app.pending_edit.as_ref().unwrap().request_id,
         class: "A".to_owned(),
         result: Err("failed".to_owned()),
     });
-    app.pending_edit = Some("A".to_owned());
+    queue_test_edit(&mut app, "A");
     assert!(app.hold_close_for_edit());
 }
 
@@ -1921,4 +2032,907 @@ fn editing_a_document_refetches_its_classes_when_they_are_opened_again() {
     app.request_components("A");
     assert_eq!(app.components_pending.as_deref(), Some("A"));
     assert!(!app.stale_instances.contains("A"));
+}
+
+#[test]
+fn query_csv_captures_result_selection_and_preserves_events_across_file_formats() {
+    use omola_core::mat::{read_csv_trajectory_file, write_trajectory};
+    let dir = std::env::temp_dir().join(format!(
+        "omola-gui-query-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&dir).unwrap();
+    let csv_path = dir.join("input.csv");
+    let mat_path = dir.join("input.mat");
+    let dsres_path = dir.join("input.dsres");
+    let csv = "time,height,g\n0,2,9\n1,4,9\n1,99,9\n1,-2,9\n2,0,9\n";
+    std::fs::write(&csv_path, csv).unwrap();
+    let mut data = read_csv_trajectory_file(&csv_path).unwrap();
+    data.variables.insert(
+        0,
+        ResultVariable {
+            name: "time".into(),
+            description: "".into(),
+            is_parameter: false,
+        },
+    );
+    data.values.insert(0, data.time.clone());
+    data.variables[2].is_parameter = true;
+    std::fs::write(&mat_path, write_trajectory(&data).unwrap()).unwrap();
+    std::fs::copy(&mat_path, &dsres_path).unwrap();
+    for source in [&csv_path, &mat_path, &dsres_path] {
+        let mut app = app();
+        let result = crate::backend::read_result_file(source).unwrap();
+        app.add_run(SimulationOutcome {
+            class: "Test".into(),
+            result_file: source.clone(),
+            result,
+            elapsed_seconds: 0.,
+        });
+        let run_id = app.runs[0].id;
+        *app.active_signals_mut() = vec![
+            PlotSignal {
+                run_id,
+                variable: "g".into(),
+            },
+            PlotSignal {
+                run_id,
+                variable: "height".into(),
+            },
+        ];
+        app.request_query_csv();
+        let mut settings = app.query_dialog.take().unwrap();
+        assert_eq!(settings.run_id, run_id);
+        assert_eq!(settings.names, ["g", "height"]);
+        settings.start = "1".into();
+        settings.end = "1".into();
+        let stored = app.query_csv(&settings).unwrap();
+        assert_eq!(stored, "time,g,height\n1,9,4\n1,9,99\n1,9,-2\n");
+        settings.interpolate = true;
+        settings.times = "0,0.5,1,1.5,2".into();
+        let after = app.query_csv(&settings).unwrap();
+        assert_eq!(
+            after,
+            "time,g,height\n0,9,2\n0.5,9,3\n1,9,-2\n1.5,9,-1\n2,9,0\n"
+        );
+        settings.before = true;
+        assert_eq!(
+            app.query_csv(&settings).unwrap(),
+            "time,g,height\n0,9,2\n0.5,9,3\n1,9,4\n1.5,9,-1\n2,9,0\n"
+        );
+        settings.hold = true;
+        assert_eq!(
+            app.query_csv(&settings).unwrap(),
+            "time,g,height\n0,9,2\n0.5,9,2\n1,9,4\n1.5,9,-2\n2,9,0\n"
+        );
+        settings.times = "3".into();
+        app.submit_query_csv_with_dialog(settings.clone(), true);
+        assert!(app.path_dialog.is_none());
+        assert!(app.query_dialog.as_ref().unwrap().error.is_some());
+        settings.times = "0,0.5,1,1.5,2".into();
+        settings.before = false;
+        settings.hold = false;
+        app.submit_query_csv_with_dialog(settings.clone(), true);
+        assert!(app.query_dialog.is_none());
+        let Some(PathDialog::ExportQuery(_, cancelled)) = app.path_dialog.take() else {
+            panic!("query must open the text chooser")
+        };
+        assert_eq!(cancelled.as_ref(), after);
+        app.apply_dialog_result(DialogResult::ExportQuery(None, cancelled), true);
+        assert!(app.overwrite_confirm.is_none());
+        let cancellation_path = dir.join("cancelled.csv");
+        assert!(!cancellation_path.exists());
+
+        app.submit_query_csv_with_dialog(settings.clone(), true);
+        let Some(PathDialog::ExportQuery(_, bytes)) = app.path_dialog.take() else {
+            panic!("query must freeze CSV in the chooser")
+        };
+        assert_eq!(bytes.as_ref(), after);
+        app.close_result(run_id);
+        assert!(app.query_csv(&settings).is_err());
+        let invalid = dir.join("bad.txt");
+        app.apply_dialog_result(
+            DialogResult::ExportQuery(Some(invalid.clone()), bytes.clone()),
+            true,
+        );
+        assert!(!invalid.exists());
+        let unwritable = dir.join("missing-parent").join("query.csv");
+        app.apply_dialog_result(
+            DialogResult::ExportQuery(Some(unwritable.clone()), bytes.clone()),
+            true,
+        );
+        assert!(!unwritable.exists());
+        let path = source.with_extension("query.csv");
+        app.apply_dialog_result(
+            DialogResult::ExportQuery(Some(path.clone()), bytes.clone()),
+            true,
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes.as_ref());
+        let replacement: std::sync::Arc<str> = "replacement".into();
+        app.apply_dialog_result(
+            DialogResult::ExportQuery(Some(path.clone()), replacement),
+            true,
+        );
+        assert!(app.overwrite_confirm.is_some());
+        app.resolve_overwrite(false);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes.as_ref());
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&csv_path).unwrap(), csv);
+        app.add_run(outcome("first"));
+        app.add_run(outcome("second"));
+        let first = app.runs[0].id;
+        let second = app.runs[1].id;
+        *app.active_signals_mut() = vec![
+            PlotSignal {
+                run_id: first,
+                variable: "height".into(),
+            },
+            PlotSignal {
+                run_id: second,
+                variable: "height".into(),
+            },
+        ];
+        app.request_query_csv();
+        assert!(app.query_dialog.is_none());
+        assert!(app.path_dialog.is_none());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn deleting_unconnected_component_queues_an_edit_and_preserves_history() {
+    use crate::diagram::{Diagram, PlacedComponent};
+    let dir = test_dir("delete-unconnected");
+    let (mut app, file, doc) = app_with_file(&dir, "A");
+    let before = "model A\n  Real x;\n  Real y;\nend A;\n";
+    let after = "model A\n  Real y;\nend A;\n";
+    app.documents[doc].text = before.into();
+    assert!(app.save_document(doc, false));
+    app.model_diagrams.insert(
+        "A".into(),
+        Loadable::Ready(Diagram {
+            components: vec![PlacedComponent {
+                name: "x".into(),
+                type_name: "Real".into(),
+                placement: Default::default(),
+                icon: None,
+                connectors: vec![],
+                parameters: Default::default(),
+            }],
+            ..Diagram::default()
+        }),
+    );
+    app.selected_component = Some("x".into());
+    app.delete_selected_component();
+    assert_eq!(
+        app.pending_edit
+            .as_ref()
+            .map(|pending| pending.class.as_str()),
+        Some("A")
+    );
+    assert!(app.selected_component.is_none());
+    assert_eq!(
+        app.pending_edit
+            .as_ref()
+            .map(|pending| pending.source.as_str()),
+        Some(before)
+    );
+    // Controlled backend response: verify history and persistence at the actual app event boundary.
+    app.handle_model_edited_event(Event::ModelEdited {
+        request_id: app.pending_edit.as_ref().unwrap().request_id,
+        class: "A".into(),
+        result: Ok(after.into()),
+    });
+    assert!(app.documents[doc].text.contains("Real y;"));
+    assert!(!app.documents[doc].text.contains("Real x;"));
+    app.undo();
+    assert_eq!(app.documents[doc].text, before);
+    app.redo();
+    assert!(!app.documents[doc].text.contains("Real x;"));
+    assert!(app.save_document(doc, false));
+    let saved = std::fs::read_to_string(&file).unwrap();
+    assert!(!saved.contains("Real x;"));
+    assert!(saved.contains("Real y;"));
+    let reopened = Document::open(file).unwrap();
+    assert_eq!(reopened.text, saved);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn switching_models_does_not_carry_component_selection_into_the_next_model() {
+    use crate::diagram::{Connection, Diagram, PlacedComponent};
+    let mut app = history_app();
+    app.documents
+        .push(Document::new_untitled("model B\n  Modelica.Blocks.Sources.Constant x;\n  Modelica.Blocks.Math.Gain g;\nequation\n  connect(x.y,g.u);\nend B;"));
+    app.refresh_outline();
+    app.selected_component = Some("x".into());
+    app.selected_connection = Some(0);
+    app.open_in_new_tab("B");
+    app.model_diagrams.insert(
+        "B".into(),
+        Loadable::Ready(Diagram {
+            components: vec![PlacedComponent {
+                name: "x".into(),
+                type_name: "Modelica.Blocks.Sources.Constant".into(),
+                placement: Default::default(),
+                icon: None,
+                connectors: vec![],
+                parameters: Default::default(),
+            }],
+            connections: vec![Connection {
+                from: "x.y".into(),
+                to: "g.u".into(),
+                points: vec![],
+                color: [0; 3],
+            }],
+            ..Diagram::default()
+        }),
+    );
+    let before = app.documents[1].text.clone();
+    app.delete_selected_component();
+    assert!(
+        app.pending_edit.is_none(),
+        "navigation must not submit a deletion in model B"
+    );
+    assert!(app.selected_component.is_none());
+    assert!(app.selected_connection.is_none());
+    assert_eq!(app.documents[1].text, before);
+    app.selected_component = Some("x".into());
+    app.selected_connection = Some(0);
+    app.close_tab("B");
+    assert!(app.selected_component.is_none());
+    assert!(app.selected_connection.is_none());
+    app.open_in_new_tab("B");
+    assert!(app.selected_component.is_none());
+    assert!(app.selected_connection.is_none());
+}
+
+#[test]
+fn deleting_connected_component_keeps_connection_cleanup_and_rejects_missing_selection() {
+    use crate::diagram::{Connection, Diagram, PlacedComponent};
+    let mut app = history_app();
+    let diagram = Diagram {
+        components: vec![PlacedComponent {
+            name: "x".into(),
+            type_name: "Real".into(),
+            placement: Default::default(),
+            icon: None,
+            connectors: vec![],
+            parameters: Default::default(),
+        }],
+        connections: vec![
+            Connection {
+                from: "x.y".into(),
+                to: "z.u".into(),
+                points: vec![],
+                color: [0; 3],
+            },
+            Connection {
+                from: "x2.y".into(),
+                to: "z2.u".into(),
+                points: vec![],
+                color: [0; 3],
+            },
+        ],
+        ..Diagram::default()
+    };
+    let ops = crate::diagram::delete_component_ops(&diagram, "x");
+    assert_eq!(ops.len(), 2);
+    assert!(matches!(&ops[0], EditOp::DeleteConnection { from, to } if from=="x.y" && to=="z.u"));
+    assert!(matches!(&ops[1], EditOp::DeleteComponent { name } if name=="x"));
+    app.model_diagrams
+        .insert("A".into(), Loadable::Ready(diagram));
+    app.selected_component = Some("x2".into());
+    app.delete_selected_component();
+    assert!(app.pending_edit.is_none());
+    app.selected_component = Some("x".into());
+    app.open_class("A");
+    assert_eq!(app.selected_component.as_deref(), Some("x"));
+    app.delete_selected_component();
+    assert_eq!(
+        app.pending_edit
+            .as_ref()
+            .map(|pending| pending.class.as_str()),
+        Some("A")
+    );
+}
+
+#[test]
+fn rename_dialog_from_another_model_cannot_reassign_the_current_selection() {
+    let mut app = history_app();
+    app.documents[0].text = "model A\n  Real old;\nend A;\n".into();
+    app.documents.push(Document::new_untitled(
+        "model B\n  Real renamed;\n  Real keep;\nend B;",
+    ));
+    app.refresh_outline();
+    app.selected_component = Some("old".into());
+    let dialog = RenameDialog {
+        class: "A".into(),
+        old: "old".into(),
+        new_text: "renamed".into(),
+    };
+    app.open_in_new_tab("B");
+    app.selected_component = Some("keep".into());
+    app.submit_component_rename(dialog);
+    assert_eq!(
+        app.pending_edit
+            .as_ref()
+            .map(|pending| pending.class.as_str()),
+        Some("A")
+    );
+    assert_eq!(app.selected_component.as_deref(), Some("keep"));
+    app.selected_connection = Some(3);
+    app.pending_placement = Some(("keep".into(), crate::diagram::Placement::default()));
+    let before = app.documents[1].text.clone();
+    app.handle_model_edited_event(Event::ModelEdited {
+        request_id: app.pending_edit.as_ref().unwrap().request_id,
+        class: "A".into(),
+        result: Ok("model A\n  Real renamed;\nend A;".into()),
+    });
+    assert!(app.documents[0].text.contains("Real renamed;"));
+    assert_eq!(app.active.as_deref(), Some("B"));
+    assert_eq!(app.selected_component.as_deref(), Some("keep"));
+    assert_eq!(app.selected_connection, Some(3));
+    assert_eq!(
+        app.pending_placement
+            .as_ref()
+            .map(|(name, _)| name.as_str()),
+        Some("keep")
+    );
+    assert_eq!(app.documents[1].text, before);
+}
+
+#[test]
+fn rename_selection_is_remapped_only_on_accepted_success_and_if_still_selected() {
+    let mut app = history_app();
+    app.documents[0].text = "model A\n  Real old;\n  Real keep;\nend A;\n".into();
+    app.selected_component = Some("old".into());
+    let dialog = || RenameDialog {
+        class: "A".into(),
+        old: "old".into(),
+        new_text: "renamed".into(),
+    };
+    let outcome = |request_id| Event::ModelEdited {
+        request_id,
+        class: "A".into(),
+        result: Ok("model A\n  Real renamed;\n  Real keep;\nend A;".into()),
+    };
+    app.submit_component_rename(dialog());
+    assert_eq!(app.selected_component.as_deref(), Some("old"));
+    app.submit_component_rename(RenameDialog {
+        new_text: "rejected_busy".into(),
+        ..dialog()
+    });
+    assert_eq!(app.selected_component.as_deref(), Some("old"));
+    app.handle_model_edited_event(Event::ModelEdited {
+        request_id: app.pending_edit.as_ref().unwrap().request_id,
+        class: "A".into(),
+        result: Err("rename failed".into()),
+    });
+    assert_eq!(app.selected_component.as_deref(), Some("old"));
+    assert!(app.documents[0].text.contains("Real old;"));
+
+    app.submit_component_rename(dialog());
+    app.handle_model_edited_event(outcome(app.pending_edit.as_ref().unwrap().request_id));
+    assert_eq!(app.selected_component.as_deref(), Some("renamed"));
+    assert!(app.documents[0].text.contains("Real renamed;"));
+    app.undo();
+
+    app.selected_component = Some("old".into());
+    app.submit_component_rename(dialog());
+    app.selected_component = Some("keep".into());
+    app.handle_model_edited_event(outcome(app.pending_edit.as_ref().unwrap().request_id));
+    assert_eq!(app.selected_component.as_deref(), Some("keep"));
+
+    app.undo();
+    app.selected_component = Some("old".into());
+    app.submit_component_rename(dialog());
+    app.documents[0].text.push_str("// changed meanwhile");
+    app.handle_model_edited_event(outcome(app.pending_edit.as_ref().unwrap().request_id));
+    assert_eq!(app.selected_component.as_deref(), Some("old"));
+    assert!(app.documents[0].text.contains("changed meanwhile"));
+}
+
+#[test]
+fn modeless_edit_dialogs_are_invalidated_on_owner_close_or_source_change() {
+    let mut app = history_app();
+    app.documents[0].text = "model A\n  Real x;\nend A;\n".into();
+    app.rename_dialog = Some(RenameDialog {
+        class: "A".into(),
+        old: "x".into(),
+        new_text: "stale".into(),
+    });
+    app.open_parameter_dialog("A", "x", "Real");
+    app.documents
+        .push(Document::new_untitled("model B\nend B;"));
+    app.refresh_outline();
+    app.open_in_new_tab("B");
+    assert!(app.rename_dialog.is_some());
+    assert!(app.parameter_dialog.is_some());
+    app.close_document(0);
+    assert!(app.rename_dialog.is_none());
+    assert!(app.parameter_dialog.is_none());
+    app.documents
+        .push(Document::new_untitled("model A\n  Real x=2;\nend A;"));
+    app.refresh_outline();
+    app.open_in_new_tab("A");
+    assert!(app.rename_dialog.is_none());
+    assert!(app.parameter_dialog.is_none());
+    assert!(app.pending_edit.is_none());
+
+    app.rename_dialog = Some(RenameDialog {
+        class: "A".into(),
+        old: "x".into(),
+        new_text: "stale".into(),
+    });
+    app.open_parameter_dialog("A", "x", "Real");
+    let doc = app.active_doc().unwrap();
+    app.documents[doc].text = "model C\n  Real x=3;\nend C;".into();
+    app.user_text_changed(doc);
+    assert!(app.rename_dialog.is_none());
+    assert!(app.parameter_dialog.is_none());
+    assert!(app.documents[doc].text.contains("Real x=3;"));
+}
+
+#[test]
+fn history_source_replacement_invalidates_component_and_connection_selection() {
+    let mut app = history_app();
+    apply_snapshot_edit(&mut app, "model A\n  Real x;\nend A;");
+    app.selected_component = Some("x".into());
+    app.selected_connection = Some(0);
+    app.undo();
+    assert!(app.selected_component.is_none());
+    assert!(app.selected_connection.is_none());
+    app.selected_component = Some("old".into());
+    app.selected_connection = Some(1);
+    app.redo();
+    assert!(app.selected_component.is_none());
+    assert!(app.selected_connection.is_none());
+}
+
+fn take_edit_request(jobs: &std::sync::mpsc::Receiver<Job>) -> RequestId {
+    jobs.try_iter()
+        .filter_map(|job| match job {
+            Job::EditModel { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .last()
+        .expect("worker received edit")
+}
+
+#[test]
+fn queued_edit_cannot_mutate_a_reopened_same_named_document_or_consume_new_request() {
+    let (worker, events, jobs) = Worker::replay_events();
+    let mut app = OmolaApp::with_worker(worker);
+    let original = "model A\n  Real x;\nend A;\n";
+    app.documents.push(Document::new_untitled(original));
+    let old_doc_id = app.documents[0].id;
+    app.refresh_outline();
+    app.open_in_new_tab("A");
+    assert!(app.apply_edit(
+        "A",
+        vec![EditOp::RenameComponent {
+            old: "x".into(),
+            new: "wrong".into()
+        }]
+    ));
+    let first = take_edit_request(&jobs);
+    app.documents[0].text = "model B\nend B;\n".into();
+    app.user_text_changed(0);
+    app.close_document(0);
+    assert_eq!(
+        app.documents[0].id, old_doc_id,
+        "owner cannot close after class was removed"
+    );
+    events
+        .send(Event::ModelEdited {
+            request_id: first,
+            class: "A".into(),
+            result: Ok("model A\n  Real wrong;\nend A;".into()),
+        })
+        .unwrap();
+    app.handle_events();
+    assert_eq!(app.documents[0].text, "model B\nend B;\n");
+    assert!(app.pending_edit.is_none());
+    app.close_document(0);
+    assert!(app.documents.is_empty());
+    app.documents.push(Document::new_untitled(original));
+    assert_ne!(app.documents[0].id, old_doc_id);
+    app.refresh_outline();
+    app.open_in_new_tab("A");
+    assert!(app.apply_edit(
+        "A",
+        vec![EditOp::RenameComponent {
+            old: "x".into(),
+            new: "right".into()
+        }]
+    ));
+    let second = take_edit_request(&jobs);
+    assert_ne!(first, second);
+    for result in [
+        Ok("model A\n  Real wrong;\nend A;".into()),
+        Err("old failure".into()),
+    ] {
+        events
+            .send(Event::ModelEdited {
+                request_id: first,
+                class: "A".into(),
+                result,
+            })
+            .unwrap();
+        app.handle_events();
+        assert_eq!(app.documents[0].text, original);
+        assert_eq!(app.pending_edit.as_ref().unwrap().request_id, second);
+    }
+    events
+        .send(Event::ModelEdited {
+            request_id: second,
+            class: "B".into(),
+            result: Err("wrong owner".into()),
+        })
+        .unwrap();
+    app.handle_events();
+    assert_eq!(app.pending_edit.as_ref().unwrap().request_id, second);
+    events
+        .send(Event::ModelEdited {
+            request_id: second,
+            class: "A".into(),
+            result: Ok("model A\n  Real right;\nend A;".into()),
+        })
+        .unwrap();
+    app.handle_events();
+    assert!(app.pending_edit.is_none());
+    assert!(app.documents[0].text.contains("Real right;"));
+}
+
+#[test]
+fn pending_edit_follows_document_identity_across_unrelated_close_and_save_as() {
+    let (worker, events, jobs) = Worker::replay_events();
+    let mut app = OmolaApp::with_worker(worker);
+    app.documents
+        .push(Document::new_untitled("model Earlier\nend Earlier;"));
+    app.documents
+        .push(Document::new_untitled("model A\n  Real x;\nend A;\n"));
+    let id = app.documents[1].id;
+    app.refresh_outline();
+    app.open_in_new_tab("A");
+    assert!(app.apply_edit("A", vec![]));
+    let request_id = take_edit_request(&jobs);
+    app.close_document(0);
+    assert_eq!(app.documents[0].id, id);
+    let dir = test_dir("edit-owner-save-as");
+    let path = dir.join("A-renamed.mo");
+    app.request_write(PendingWrite::SaveAs(path.clone()), false);
+    assert_eq!(app.documents[0].id, id);
+    assert_eq!(app.documents[0].path.as_ref(), Some(&path));
+    events
+        .send(Event::ModelEdited {
+            request_id,
+            class: "A".into(),
+            result: Ok("model A\n  Real y;\nend A;".into()),
+        })
+        .unwrap();
+    app.handle_events();
+    assert!(app.documents[0].text.contains("Real y;"));
+    assert!(app.documents[0].dirty);
+    assert!(app.save_document(0, false));
+    let reopened = Document::open(path).unwrap();
+    assert_ne!(reopened.id, id);
+    assert!(reopened.text.contains("Real y;"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn source_revision_rejects_edit_even_if_source_is_restored_byte_for_byte() {
+    let (worker, events, jobs) = Worker::replay_events();
+    let mut app = OmolaApp::with_worker(worker);
+    let original = "model A\n  Real x;\nend A;\n";
+    app.documents.push(Document::new_untitled(original));
+    app.refresh_outline();
+    app.open_in_new_tab("A");
+    assert!(app.apply_edit("A", vec![]));
+    let request_id = take_edit_request(&jobs);
+    app.documents[0].text.push_str("// edited");
+    app.user_text_changed(0);
+    app.documents[0].text = original.into();
+    app.user_text_changed(0);
+    events
+        .send(Event::ModelEdited {
+            request_id,
+            class: "A".into(),
+            result: Ok("model A\n  Real wrong;\nend A;".into()),
+        })
+        .unwrap();
+    app.handle_events();
+    assert!(app.pending_edit.is_none());
+    assert_eq!(app.documents[0].text, original);
+    assert!(app.documents[0].undo.is_empty());
+}
+
+#[test]
+fn matching_edit_event_never_retargets_a_different_document_id() {
+    let (worker, events, jobs) = Worker::replay_events();
+    let mut app = OmolaApp::with_worker(worker);
+    let original = "model A\n  Real x;\nend A;\n";
+    app.documents.push(Document::new_untitled(original));
+    app.refresh_outline();
+    assert!(app.apply_edit("A", vec![]));
+    let request_id = take_edit_request(&jobs);
+    // Simulate owner invalidation independently of the normal close guard.
+    app.documents[0] = Document::new_untitled(original);
+    app.refresh_outline();
+    events
+        .send(Event::ModelEdited {
+            request_id,
+            class: "A".into(),
+            result: Ok("model A\n  Real wrong;\nend A;".into()),
+        })
+        .unwrap();
+    app.handle_events();
+    assert!(app.pending_edit.is_none());
+    assert_eq!(app.documents[0].text, original);
+}
+
+#[test]
+fn startup_doctor_never_steals_navigation_and_terminal_failure_releases_it() {
+    let (worker, events, jobs) = Worker::replay_events();
+    let mut app = OmolaApp::with_worker(worker);
+    // The startup route queues Doctor without the user's follow-view intent.
+    app.doctor_pending = app.worker.try_submit(Job::Doctor);
+    assert!(matches!(jobs.try_recv(), Ok(Job::Doctor)));
+    app.docks.bottom = false;
+    app.bottom_pane = BottomPane::Commands;
+    app.log_tab = LogTab::Syntax;
+    assert!(!app.can_locate_omc());
+    events
+        .send(Event::DoctorFinished(Err("test failure".into())))
+        .unwrap();
+    app.handle_events();
+    assert!(app.can_locate_omc());
+    assert!(!app.docks.bottom);
+    assert_eq!(app.bottom_pane, BottomPane::Commands);
+    assert_eq!(app.log_tab, LogTab::Syntax);
+    assert!(app
+        .logs
+        .iter()
+        .any(|entry| entry.text == "test failure" && entry.tab == LogTab::Version));
+}
+
+fn take_parameter_request(
+    jobs: &std::sync::mpsc::Receiver<Job>,
+    expected_class: &str,
+) -> RequestId {
+    jobs.try_iter()
+        .find_map(|job| match job {
+            Job::LoadParameters {
+                request_id,
+                class,
+                component,
+                ..
+            } => {
+                assert_eq!(class, expected_class);
+                assert_eq!(component, "x");
+                Some(request_id)
+            }
+            _ => None,
+        })
+        .expect("worker received parameter request")
+}
+
+fn parameter_test_rows(value: &str) -> Vec<crate::instance::ParamRow> {
+    vec![crate::instance::ParamRow {
+        name: "k".into(),
+        type_name: "Real".into(),
+        default_value: Some("1".into()),
+        current_value: Some(value.into()),
+        unit: String::new(),
+        comment: String::new(),
+        choices: vec![],
+    }]
+}
+
+#[test]
+fn late_parameter_response_cannot_populate_or_submit_another_models_same_named_component() {
+    let (worker, events, jobs) = Worker::replay_events();
+    let mut app = OmolaApp::with_worker(worker);
+    app.documents.push(Document::new_untitled(
+        "model A\n  Modelica.Blocks.Sources.Constant x;\nend A;",
+    ));
+    app.documents.push(Document::new_untitled(
+        "model B\n  Modelica.Blocks.Math.Gain x;\nend B;",
+    ));
+    app.refresh_outline();
+    app.open_parameter_dialog("A", "x", "Modelica.Blocks.Sources.Constant");
+    let a = take_parameter_request(&jobs, "A");
+    let stale_dialog = app.parameter_dialog.clone().unwrap();
+    app.open_parameter_dialog("B", "x", "Modelica.Blocks.Math.Gain");
+    let b = take_parameter_request(&jobs, "B");
+    assert_ne!(a, b);
+    for result in [Ok(parameter_test_rows("987")), Err("A failed".into())] {
+        events
+            .send(Event::Parameters {
+                request_id: a,
+                class: "A".into(),
+                component: "x".into(),
+                result,
+            })
+            .unwrap();
+        app.handle_events();
+        let current = app.parameter_dialog.as_ref().unwrap();
+        assert_eq!(current.class, "B");
+        assert!(current.rows.is_none());
+        assert!(current.error.is_none());
+    }
+    app.submit_parameter_dialog(stale_dialog);
+    assert!(app.pending_edit.is_none());
+    events
+        .send(Event::Parameters {
+            request_id: b,
+            class: "B".into(),
+            component: "x".into(),
+            result: Ok(parameter_test_rows("2")),
+        })
+        .unwrap();
+    app.handle_events();
+    assert_eq!(app.parameter_dialog.as_ref().unwrap().values, ["2"]);
+    let mut edited = app.parameter_dialog.clone().unwrap();
+    edited.values[0] = "3".into();
+    app.parameter_dialog = Some(edited.clone());
+    // A duplicate reply, even for the same request, must not erase typed values.
+    events
+        .send(Event::Parameters {
+            request_id: b,
+            class: "B".into(),
+            component: "x".into(),
+            result: Ok(parameter_test_rows("999")),
+        })
+        .unwrap();
+    app.handle_events();
+    assert_eq!(app.parameter_dialog.as_ref().unwrap().values, ["3"]);
+    app.submit_parameter_dialog(edited);
+    assert!(app.parameter_dialog.is_none());
+    let edit = jobs
+        .try_iter()
+        .find_map(|job| match job {
+            Job::EditModel {
+                class,
+                doc_text,
+                ops,
+                ..
+            } => Some((class, doc_text, ops)),
+            _ => None,
+        })
+        .expect("actual edit queued");
+    assert_eq!(edit.0, "B");
+    assert!(edit.1.contains("Blocks.Math.Gain"));
+    assert!(
+        matches!(edit.2.as_slice(),[EditOp::SetModifier{path,value:Some(value)}] if path=="x.k" && value=="3")
+    );
+}
+
+#[test]
+fn parameter_rerequest_cancel_and_reopen_reject_old_success_and_failure() {
+    let (worker, events, jobs) = Worker::replay_events();
+    let mut app = OmolaApp::with_worker(worker);
+    let source = "model A\n  Modelica.Blocks.Math.Gain x;\nend A;";
+    app.documents.push(Document::new_untitled(source));
+    app.refresh_outline();
+    app.open_parameter_dialog("A", "x", "Modelica.Blocks.Math.Gain");
+    let first = take_parameter_request(&jobs, "A");
+    app.open_parameter_dialog("A", "x", "Modelica.Blocks.Math.Gain");
+    let second = take_parameter_request(&jobs, "A");
+    assert_ne!(first, second);
+    events
+        .send(Event::Parameters {
+            request_id: first,
+            class: "A".into(),
+            component: "x".into(),
+            result: Err("stale error".into()),
+        })
+        .unwrap();
+    app.handle_events();
+    assert!(app.parameter_dialog.as_ref().unwrap().error.is_none());
+    app.parameter_dialog = None; // Cancel.
+    events
+        .send(Event::Parameters {
+            request_id: second,
+            class: "A".into(),
+            component: "x".into(),
+            result: Ok(parameter_test_rows("987")),
+        })
+        .unwrap();
+    app.handle_events();
+    assert!(app.parameter_dialog.is_none());
+    app.open_parameter_dialog("A", "x", "Modelica.Blocks.Math.Gain");
+    let third = take_parameter_request(&jobs, "A");
+    app.close_document(0);
+    assert!(app.parameter_dialog.is_none());
+    app.documents.push(Document::new_untitled(source));
+    app.refresh_outline();
+    app.open_parameter_dialog("A", "x", "Modelica.Blocks.Math.Gain");
+    let fourth = take_parameter_request(&jobs, "A");
+    assert_ne!(third, fourth);
+    events
+        .send(Event::Parameters {
+            request_id: third,
+            class: "A".into(),
+            component: "x".into(),
+            result: Ok(parameter_test_rows("987")),
+        })
+        .unwrap();
+    app.handle_events();
+    assert!(app.parameter_dialog.as_ref().unwrap().rows.is_none());
+    events
+        .send(Event::Parameters {
+            request_id: fourth,
+            class: "A".into(),
+            component: "x".into(),
+            result: Err("current error".into()),
+        })
+        .unwrap();
+    app.handle_events();
+    assert_eq!(
+        app.parameter_dialog.as_ref().unwrap().error.as_deref(),
+        Some("current error")
+    );
+}
+
+#[test]
+fn parameter_submit_requires_live_source_revision_and_preserves_input_on_busy_worker() {
+    let (worker, events, jobs) = Worker::replay_events();
+    let mut app = OmolaApp::with_worker(worker);
+    let source = "model A\n  Modelica.Blocks.Math.Gain x;\nend A;";
+    app.documents.push(Document::new_untitled(source));
+    app.refresh_outline();
+    app.open_parameter_dialog("A", "x", "Modelica.Blocks.Math.Gain");
+    let id = take_parameter_request(&jobs, "A");
+    events
+        .send(Event::Parameters {
+            request_id: id,
+            class: "A".into(),
+            component: "x".into(),
+            result: Ok(parameter_test_rows("2")),
+        })
+        .unwrap();
+    app.handle_events();
+    let mut edited = app.parameter_dialog.clone().unwrap();
+    edited.values[0] = "3".into();
+    assert!(app.apply_edit("A", vec![]));
+    let busy = take_edit_request(&jobs);
+    app.submit_parameter_dialog(edited.clone());
+    assert_eq!(app.parameter_dialog.as_ref().unwrap().values, ["3"]);
+    assert_eq!(app.pending_edit.as_ref().unwrap().request_id, busy);
+    events
+        .send(Event::ModelEdited {
+            request_id: busy,
+            class: "A".into(),
+            result: Err("cancelled".into()),
+        })
+        .unwrap();
+    app.handle_events();
+    app.documents[0].text.push_str("\n// changed");
+    app.user_text_changed(0);
+    assert!(app.parameter_dialog.is_none());
+    app.submit_parameter_dialog(edited);
+    assert!(app.pending_edit.is_none());
+    assert!(!jobs.try_iter().any(|j| matches!(j, Job::EditModel { .. })));
+}
+
+#[test]
+fn parameter_dialog_worker_stopped_does_not_offer_an_edit() {
+    let (worker, _events, jobs) = Worker::replay_events();
+    drop(jobs);
+    let mut app = OmolaApp::with_worker(worker);
+    app.documents
+        .push(Document::new_untitled("model A\n  Real x;\nend A;"));
+    app.refresh_outline();
+    app.open_parameter_dialog("A", "x", "Real");
+    let dialog = app.parameter_dialog.clone().unwrap();
+    assert!(dialog.rows.is_none());
+    assert!(dialog.error.unwrap().contains("worker stopped"));
+    assert!(app.pending_edit.is_none());
 }

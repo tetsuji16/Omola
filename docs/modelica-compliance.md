@@ -19,7 +19,9 @@ with a 60-second timeout. A test is **as expected** when `checkModel` succeeds f
 `shouldPass = true`, or fails for `shouldPass = false`. A load failure, a timeout or an OMC
 crash never counts as as expected. The report lists every test that is not as expected
 with OMC's first error line. `--library` can be replaced by the `OMOLA_MODELICA_COMPLIANCE`
-environment variable; `--category` may be given more than once.
+environment variable; relative paths in either form are resolved from the calling
+working directory, not the private OMC working directory. `--category` may be given
+more than once.
 
 ## In the corpus and the release gate
 

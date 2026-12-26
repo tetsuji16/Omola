@@ -3,6 +3,7 @@
 
 pub mod linear;
 pub mod mat;
+mod overrides;
 pub mod plot;
 pub mod session;
 pub mod sweep;
@@ -13,6 +14,7 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -105,68 +107,37 @@ pub const SIMULATION_METHODS: &[&str] = &[
     "qss",
 ];
 
-/// Dymola `__Dymola_Algorithm` names and the OMC `method` each one maps to.
-///
-/// The mapping is by solver family, which is what a script ported from Dymola
-/// expects: DASSL is OMC's `dassl`, CVODE its `cvode`, and the fixed-step explicit
-/// Euler, RK4 and Heun methods share OMC's `euler`, `rungekutta` and `rungekutta`.
-/// Every other name is an implicit or adaptive algorithm that OMC's `dassl` (the
-/// DASSL/IDA family) covers; `"auto"` lets OMC pick. A name that is not listed here
-/// is rejected instead of being guessed, because the integrators are not
-/// interchangeable. `none` is accepted only when nothing has to be integrated.
+/// Algorithm names mapped without substituting a different solver family or
+/// order. OMC's `rungekutta` is classical RK4, not Heun or RungeKutta34.
+/// Unmapped algorithms are rejected until their exact configuration is supported.
 pub const DYMOLA_METHOD_ALIASES: &[(&str, &str)] = &[
     ("dassl", "dassl"),
-    ("dassl2", "dassl"),
-    ("dasslrt", "dassl"),
     ("ida", "ida"),
     ("cvode", "cvode"),
     ("euler", "euler"),
-    ("heun", "rungekutta"),
     ("rk4", "rungekutta"),
     ("rungekutta", "rungekutta"),
-    ("rungekutta34", "rungekutta"),
-    ("radau", "dassl"),
-    ("radau2", "dassl"),
-    ("radau5", "dassl"),
-    ("lobatto", "dassl"),
-    ("dopri45", "dassl"),
-    ("dopri853", "dassl"),
-    ("dopri", "dassl"),
-    ("adams", "dassl"),
-    ("bdf", "dassl"),
-    ("implicitadams", "dassl"),
-    ("esdirk23a", "dassl"),
-    ("esdirk34a", "dassl"),
-    ("esdirk45a", "dassl"),
-    ("sdirk34", "dassl"),
-    ("trapezoid", "dassl"),
-    ("impeuler", "dassl"),
-    ("imprungekutta", "dassl"),
-    ("auto", "dassl"),
+    ("gbode", "gbode"),
+    ("symsolverssc", "symSolverSsc"),
+    ("qss", "qss"),
 ];
 
-/// Translate a Dymola `__Dymola_Algorithm` value into an OMC `method`.
-///
-/// Names are matched case-insensitively and `_`/`-` are ignored, so `Dassl`,
-/// `dassl2` and `Radau5` all work. `none` returns `Ok(None)`: the caller then omits
-/// `method=` and OMC still starts the solver it needs, which is the only honest
-/// behaviour for a model with continuous states. Unknown names list the accepted set.
+/// Translate an explicitly requested algorithm to an OMC method.
+/// Names are matched case-insensitively and underscores/hyphens are ignored.
+/// Omitting the method is handled by callers; explicit unsupported methods
+/// must not silently fall back to a default.
 pub fn dymola_method_alias(name: &str) -> Result<Option<&'static str>, BackendError> {
     let key: String = name
         .chars()
         .filter(|c| *c != '_' && *c != '-')
         .flat_map(char::to_lowercase)
         .collect();
-    if key == "none" {
-        return Ok(None);
-    }
     DYMOLA_METHOD_ALIASES
         .iter()
         .find(|(alias, _)| *alias == key)
         .map(|(_, method)| Some(*method))
         .ok_or_else(|| {
-            let mut names: Vec<&str> = DYMOLA_METHOD_ALIASES.iter().map(|(a, _)| *a).collect();
-            names.push("none");
+            let names: Vec<&str> = DYMOLA_METHOD_ALIASES.iter().map(|(a, _)| *a).collect();
             BackendError::InvalidInput(format!(
                 "unknown Dymola integration algorithm {name:?}; accepted names are {}",
                 names.join(", ")
@@ -318,10 +289,14 @@ impl Omc {
         script.push_str("clearMessages();\n");
         script.push_str(&load_libraries_script(libraries)?);
         script.push_str(&format!(
-            "loaded := loadFile(\"{}\");\nif not loaded then print(getErrorString()); end if;\nif loaded then result := checkModel({}); print(result); print(getErrorString()); end if;\n",
-            modelica_string(&source.to_string_lossy()), class
+            "loaded := loadFile(\"{}\");\nif not loaded then print(getErrorString()); end if;\n",
+            modelica_string(&source.to_string_lossy())
         ));
-        let result = self.run_script(&script)?;
+        script.push_str(&verify_loaded_library_versions_script(libraries));
+        script.push_str(&format!(
+            "if loaded then result := checkModel({class}); print(result); print(getErrorString()); end if;\n"
+        ));
+        let result = reject_failed_library_pin(self.run_script(&script)?, libraries)?;
         if contains_false(&result.output) {
             return Err(BackendError::CompilerDiagnostic {
                 version: result.omc_version,
@@ -461,14 +436,16 @@ impl Omc {
         } else {
             "mat"
         };
-        let result_path = prefix.with_file_name(result_file_path(&prefix, result_file, extension));
+        let mut result_path =
+            prefix.with_file_name(result_file_path(&prefix, result_file, extension));
+        let automatic_result = config.result.is_none() && result_file.is_none();
         // With a Dymola `resultFile` the `<prefix>_res` file is never written, so only
         // the result file actually produced (and its run sidecar) counts as existing.
         let taken = match result_file {
             Some(_) => result_path.exists() || result_path.with_extension("json").exists(),
             None => prefix.exists() || result_path.exists(),
         };
-        if taken {
+        if taken && !automatic_result {
             return Err(BackendError::InvalidInput(format!(
                 "simulation output already exists for prefix: {}",
                 prefix.display()
@@ -494,7 +471,7 @@ impl Omc {
         let overrides = parameters
             .iter()
             .chain(initial.iter())
-            .map(|(name, value)| format!("{name}={value}"))
+            .map(|(name, value)| format!("{name}={}", overrides::runtime_value(value)))
             .collect::<Vec<_>>();
         let simflags = if overrides.is_empty() {
             String::new()
@@ -502,38 +479,51 @@ impl Omc {
             format!("-override={}", overrides.join(","))
         };
         script.push_str(&user_sources_script(&sources));
+        script.push_str(&verify_loaded_library_versions_script(libraries));
         script.push_str(&simulate_call(class, &output_prefix, &config, &simflags)?);
-        let (mut result, workspace, _cleanup) = self.run_script_in_temp(&script)?;
-        let generated = match find_result_file(&result.output) {
-            Some(path) if path.is_absolute() => path,
-            Some(path) => workspace.join(path),
-            None => {
-                return Err(BackendError::InvalidCompilerResponse {
-                    version: result.omc_version,
-                    output: result.output,
-                })
-            }
-        };
-        if !generated.is_file() {
-            return Err(BackendError::InvalidCompilerResponse {
-                version: result.omc_version,
-                output: result.output,
-            });
+        let (result, workspace, _cleanup) = self.run_script_in_temp(&script)?;
+        let mut result = reject_failed_library_pin(result, libraries)?;
+        // A simulation can complete after OMC ignores an override. Verify the
+        // generated inventory before publishing the result.
+        if !parameters.is_empty() || !initial.is_empty() {
+            overrides::verify(
+                &workspace.join(format!("{output_prefix}_init.xml")),
+                parameters.iter().chain(initial),
+                &result,
+            )?;
         }
-        let mut source_file = fs::File::open(&generated)?;
-        let mut destination = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&result_path)
-            .map_err(|error| {
-                BackendError::Io(io::Error::new(
-                    error.kind(),
-                    format!(
-                        "could not create simulation result {}: {error}",
-                        result_path.display()
-                    ),
-                ))
+        let expected = workspace.join(format!("{output_prefix}_res.{extension}"));
+        let (generated, quoted_result_field) =
+            resolve_simulation_result(&result.output, &workspace, &expected).map_err(|reason| {
+                BackendError::InvalidCompilerResponse {
+                    version: result.omc_version.clone(),
+                    output: format!("{reason}\n{}", result.output),
+                }
             })?;
+        let mut source_file = fs::File::open(&generated)?;
+        let destination = if automatic_result {
+            let parent = prefix.parent().expect("absolute automatic output prefix");
+            reserve_automatic_result(parent, prefix.clone(), extension).map(
+                |(allocated_path, file)| {
+                    result_path = allocated_path;
+                    file
+                },
+            )
+        } else {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&result_path)
+        };
+        let mut destination = destination.map_err(|error| {
+            BackendError::Io(io::Error::new(
+                error.kind(),
+                format!(
+                    "could not create simulation result {}: {error}",
+                    result_path.display()
+                ),
+            ))
+        })?;
         if let Err(error) = io::copy(&mut source_file, &mut destination) {
             let _ = fs::remove_file(&result_path);
             return Err(BackendError::Io(io::Error::new(
@@ -544,18 +534,12 @@ impl Omc {
                 ),
             )));
         }
-        result.output = result.output.replace(
-            &generated.to_string_lossy().to_string(),
-            &result_path.to_string_lossy(),
-        );
-        result.output = result.output.replace(
-            &generated
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_string(),
-            &result_path.to_string_lossy(),
-        );
+        // We located the exact native resultFile string while validating
+        // ownership. Replace only that token after publication succeeds;
+        // path-like substrings in diagnostic text and options are opaque.
+        result
+            .output
+            .replace_range(quoted_result_field, &quote_result_destination(&result_path));
         result.result_file = Some(result_path);
         Ok(result)
     }
@@ -700,9 +684,7 @@ impl Omc {
         class: &str,
         directory: &Path,
     ) -> Result<Translation, BackendError> {
-        let script = translate_script(source, class, directory)?;
-        let result = self.run_query_script(&script)?;
-        parse_translation(result, directory)
+        self.translate_with_sources(&[source.to_owned()], &[], class, directory)
     }
 
     /// Translate `class` after loading every file in `sources` and the pinned `libraries`.
@@ -713,9 +695,34 @@ impl Omc {
         class: &str,
         directory: &Path,
     ) -> Result<Translation, BackendError> {
-        let script = translate_sources_script(sources, libraries, class, directory)?;
-        let result = self.run_query_script(&script)?;
-        parse_translation(result, directory)
+        self.run_translation_build_with_pins(directory, class, libraries, |build| {
+            translate_sources_script(sources, libraries, class, build)
+        })
+    }
+
+    /// Build in a new atomically-created child directory. Repeating a translation
+    /// into the same parent cannot reuse stale outputs or overwrite an earlier build.
+    pub fn run_translation_build(
+        &self,
+        directory: &Path,
+        class: &str,
+        script: impl FnOnce(&Path) -> Result<String, BackendError>,
+    ) -> Result<Translation, BackendError> {
+        self.run_translation_build_with_pins(directory, class, &[], script)
+    }
+
+    fn run_translation_build_with_pins(
+        &self,
+        directory: &Path,
+        class: &str,
+        libraries: &[(String, String)],
+        script: impl FnOnce(&Path) -> Result<String, BackendError>,
+    ) -> Result<Translation, BackendError> {
+        validate_class(class)?;
+        let build = new_translation_directory(directory)?;
+        let result =
+            reject_failed_library_pin(self.run_query_script(&script(&build)?)?, libraries)?;
+        parse_translation_for_class(result, &build, class)
     }
 
     /// Linearise `class` at `time` with OMC `linearize`, writing into `directory`.
@@ -740,28 +747,51 @@ impl Omc {
             .iter()
             .map(|path| readable_model(path))
             .collect::<Result<Vec<_>, _>>()?;
-        fs::create_dir_all(directory)?;
-        let directory = directory.canonicalize()?;
-        for stale in linear::candidate_files(&directory, class) {
-            if stale.is_file() {
-                fs::remove_file(&stale)?;
-            }
-        }
+        // OMC can generate either candidate name, plus incidental build artifacts.
+        // Never let it write into a user directory containing a model or old result.
+        let stage = TempDir::new("linearize")?;
+        let stage_path = stage.path.canonicalize()?;
         let mut script = format!(
             "clearMessages();\ncd(\"{}\");\n",
-            modelica_string(&directory.to_string_lossy())
+            modelica_string(&stage_path.to_string_lossy())
         );
         script.push_str(&load_libraries_script(libraries)?);
         script.push_str(&user_sources_script(&sources));
+        script.push_str(&verify_loaded_library_versions_script(libraries));
         script.push_str(&format!(
             "omolaLinear := linearize({class}, stopTime={time:?});\nprint(\"OMOLA_LINEARIZE_RESULT:\" + omolaLinear.resultFile + \"\\n\");\nprint(\"OMOLA_LINEARIZE_MESSAGES:\" + omolaLinear.messages + \"\\n\");\nprint(getErrorString());\n"
         ));
-        let result = self.run_query_script(&script)?;
-        let Some(file) = linear::candidate_files(&directory, class)
-            .into_iter()
-            .find(|path| path.is_file())
-        else {
-            let mut written: Vec<String> = fs::read_dir(&directory)?
+        // Even if a backend returns success despite the pin guard, never
+        // parse or publish a linearization from the rejected environment.
+        let result = reject_failed_library_pin(self.run_query_script(&script)?, libraries)?;
+        let mut generated = Vec::new();
+        for candidate in linear::candidate_files(&stage_path, class) {
+            match fs::symlink_metadata(&candidate) {
+                Ok(metadata) if metadata.is_file() => generated.push(candidate),
+                Ok(_) => {
+                    return Err(BackendError::InvalidCompilerResponse {
+                        version: result.omc_version,
+                        output: format!(
+                            "linear model candidate is not a regular file: {}",
+                            candidate.display()
+                        ),
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(BackendError::Io(error)),
+            }
+        }
+        if generated.len() > 1 {
+            return Err(BackendError::InvalidCompilerResponse {
+                version: result.omc_version,
+                output: format!(
+                    "OMC wrote multiple ambiguous linear models in {}",
+                    stage_path.display()
+                ),
+            });
+        }
+        let Some(staged_file) = generated.pop() else {
+            let mut written: Vec<String> = fs::read_dir(&stage_path)?
                 .filter_map(|entry| entry.ok())
                 .map(|entry| entry.file_name().to_string_lossy().into_owned())
                 .filter(|name| {
@@ -774,24 +804,32 @@ impl Omc {
                 output: format!(
                     "{}\nOMC wrote no linear model file ({}) in {}; model, script and result files there: {}",
                     result.output,
-                    linear::candidate_files(&directory, class)
+                    linear::candidate_files(&stage_path, class)
                         .iter()
                         .filter_map(|path| path.file_name())
                         .map(|name| name.to_string_lossy().into_owned())
                         .collect::<Vec<_>>()
                         .join(" or "),
-                    directory.display(),
+                    stage_path.display(),
                     if written.is_empty() { "none".to_owned() } else { written.join(", ") }
                 ),
             });
         };
-        let text = fs::read_to_string(&file)?;
-        let model = linear::parse_linear_model(&text).map_err(|message| {
+        let bytes = fs::read(&staged_file)?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|error| BackendError::Io(io::Error::new(io::ErrorKind::InvalidData, error)))?;
+        let model = linear::parse_linear_model(text).map_err(|message| {
             BackendError::InvalidCompilerResponse {
                 version: result.omc_version.clone(),
-                output: format!("{}: {message}\n{}", file.display(), result.output),
+                output: format!("{}: {message}\n{}", staged_file.display(), result.output),
             }
         })?;
+        let file = publish_linear_model(
+            directory,
+            staged_file.file_name().expect("linear model filename"),
+            &bytes,
+            |path, bytes| fs::write(path, bytes),
+        )?;
         Ok(Linearization {
             omc_version: result.omc_version,
             output: result.output,
@@ -815,12 +853,13 @@ impl Omc {
         let mut script = String::from("clearMessages();\n");
         script.push_str(&load_libraries_script(libraries)?);
         script.push_str(&user_sources_script(&sources));
+        script.push_str(&verify_loaded_library_versions_script(libraries));
         // The source loader echoes `false` for its bookkeeping assignments, so success is
         // read from an explicit marker: checkModel returns an empty string on failure.
         script.push_str(&format!(
             "omolaCheck := checkModel({class});\nprint(omolaCheck + \"\\n\");\nif omolaCheck == \"\" then print(\"OMOLA_CHECK_FAILED\\n\" + getErrorString()); else print(\"OMOLA_CHECK_OK\\n\"); end if;\n"
         ));
-        let result = self.run_script(&script)?;
+        let result = reject_failed_library_pin(self.run_script(&script)?, libraries)?;
         if !result
             .output
             .lines()
@@ -1106,19 +1145,36 @@ fn kill_tree(child: &mut std::process::Child, job: Option<&JobHandle>) {
     }
 }
 
-struct TempDir {
+/// A scratch directory owned exclusively by this operation.
+pub struct TempDir {
     path: PathBuf,
 }
 impl TempDir {
     fn new(kind: &str) -> Result<Self, BackendError> {
-        let path = env::temp_dir().join(unique_name(kind));
-        fs::create_dir(&path)?;
-        Ok(Self { path })
+        Ok(Self::new_in(&env::temp_dir(), kind)?)
+    }
+
+    /// Reserve a unique scratch directory in an existing parent directory.
+    pub fn new_in(parent: &Path, kind: &str) -> io::Result<Self> {
+        Ok(Self {
+            path: create_unique_directory(parent, kind)?,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Relinquish automatic cleanup while preserving the caller-owned directory.
+    pub fn persist(mut self) -> PathBuf {
+        std::mem::take(&mut self.path)
     }
 }
 impl Drop for TempDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        if !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -1206,6 +1262,52 @@ pub struct Translation {
     pub init_file: PathBuf,
 }
 
+/// Resolve a unique artifact marker using the same rules as artifact
+/// validation. The byte offset ends immediately after that line (LF or
+/// CRLF), allowing the diagnostic reader to anchor to the verified envelope.
+fn unique_translation_marker<'a>(output: &'a str, prefix: &str) -> Option<(usize, &'a str)> {
+    let mut found = None;
+    let mut end = 0;
+    for line in output.split_inclusive('\n') {
+        end += line.len();
+        if let Some(value) = line.trim().strip_prefix(prefix) {
+            if found.replace((end, value.trim())).is_some() {
+                return None;
+            }
+        }
+    }
+    found
+}
+
+impl Translation {
+    /// Diagnostics following the artifact pair in generated order. A marker
+    /// in a compiler prelude or between the artifact lines does not own the
+    /// diagnostics. Without a post-artifact marker there is no diagnostic
+    /// section; later marker-like lines are part of its raw text.
+    pub fn diagnostics(&self) -> &str {
+        let Some((executable_end, _)) =
+            unique_translation_marker(&self.output, "OMOLA_TRANSLATE_EXECUTABLE:")
+        else {
+            return "";
+        };
+        let Some((init_end, _)) = unique_translation_marker(&self.output, "OMOLA_TRANSLATE_INIT:")
+        else {
+            return "";
+        };
+        if executable_end >= init_end {
+            return "";
+        }
+        let mut remaining = &self.output[init_end..];
+        while let Some((line, next)) = remaining.split_once('\n') {
+            if line.trim_end_matches('\r') == "OMOLA_TRANSLATE_ERRORS" {
+                return next.trim();
+            }
+            remaining = next;
+        }
+        ""
+    }
+}
+
 /// What [`Omc::linearize_with_sources`] produced.
 #[derive(Debug, Clone)]
 pub struct Linearization {
@@ -1216,35 +1318,285 @@ pub struct Linearization {
     pub model: linear::LinearModel,
 }
 
-/// Read the `OMOLA_TRANSLATE_*` markers printed by [`translate_script`].
-///
-/// `buildModel` returns empty names when translation or C compilation failed; either
-/// name missing is a failed build, reported with OMC's output.
+fn ordinary_translation_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let unc: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+        let verbatim: Vec<u16> = r"\\?\".encode_utf16().collect();
+        if wide.starts_with(&unc) {
+            let mut ordinary = vec![b'\\' as u16, b'\\' as u16];
+            ordinary.extend_from_slice(&wide[unc.len()..]);
+            return PathBuf::from(OsString::from_wide(&ordinary));
+        }
+        if wide.starts_with(&verbatim) && wide.get(verbatim.len() + 1) == Some(&(b':' as u16)) {
+            return PathBuf::from(OsString::from_wide(&wide[verbatim.len()..]));
+        }
+    }
+    path.to_path_buf()
+}
+
+fn new_translation_directory(directory: &Path) -> io::Result<PathBuf> {
+    let parent = ordinary_translation_path(&directory.canonicalize()?);
+    loop {
+        let build = parent.join(unique_name("translation"));
+        match fs::create_dir(&build) {
+            Ok(()) => return Ok(build),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Resolve only a regular, nonempty artifact in the chosen build folder.
+fn translation_artifact(directory: &Path, value: &str, executable: bool) -> io::Result<PathBuf> {
+    if value.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty build artifact marker",
+        ));
+    }
+    let mut path = directory.join(value);
+    // Some Windows OMC versions report the executable without the suffix. Append
+    // instead of replacing the extension: a qualified Modelica class contains dots.
+    if executable && cfg!(windows) && !path.is_file() {
+        let mut candidate = path.into_os_string();
+        candidate.push(".exe");
+        path = PathBuf::from(candidate);
+    }
+    let metadata = fs::symlink_metadata(&path)?;
+    let canonical = path.canonicalize()?;
+    if !metadata.is_file() || metadata.len() == 0 || canonical.parent() != Some(directory) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid build artifact {}", path.display()),
+        ));
+    }
+    Ok(ordinary_translation_path(&canonical))
+}
+
+fn invalid_artifact(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// Reject unrelated files and executable-looking names that are not platform binaries.
+fn validate_translation_executable(path: &Path) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(path)?.permissions().mode() & 0o111 == 0 {
+            return Err(invalid_artifact("generated executable is not executable"));
+        }
+    }
+    let mut file = fs::File::open(path)?;
+    let mut header = [0u8; 64];
+    file.read_exact(&mut header)?;
+    if cfg!(windows) {
+        if &header[..2] != b"MZ" {
+            return Err(invalid_artifact("generated executable has no PE header"));
+        }
+        let offset = u32::from_le_bytes(header[60..64].try_into().expect("4 bytes")) as u64;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut signature = [0u8; 4];
+        file.read_exact(&mut signature)?;
+        if signature != *b"PE\0\0" {
+            return Err(invalid_artifact("generated executable has no PE signature"));
+        }
+    } else if cfg!(target_os = "macos") {
+        if !matches!(
+            &header[..4],
+            [0xfe, 0xed, 0xfa, 0xce]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xca, 0xfe, 0xba, 0xbf]
+        ) {
+            return Err(invalid_artifact(
+                "generated executable has no Mach-O header",
+            ));
+        }
+    } else if &header[..4] != b"\x7fELF"
+        || !matches!(header[4], 1 | 2)
+        || !matches!(header[5], 1 | 2)
+        || header[6] != 1
+    {
+        return Err(invalid_artifact(
+            "generated executable has no valid ELF header",
+        ));
+    } else {
+        let kind = if header[5] == 1 {
+            u16::from_le_bytes([header[16], header[17]])
+        } else {
+            u16::from_be_bytes([header[16], header[17]])
+        };
+        if !matches!(kind, 2 | 3) {
+            return Err(invalid_artifact("ELF artifact is not executable or PIE"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_translation_init(path: &Path, class: &str) -> io::Result<()> {
+    use quick_xml::{events::Event, Reader};
+    let mut reader = Reader::from_file(path).map_err(io::Error::other)?;
+    reader.config_mut().trim_text(true);
+    let mut buffer = Vec::new();
+    let mut depth = 0usize;
+    let mut closed = false;
+    let mut variables = false;
+    loop {
+        match reader
+            .read_event_into(&mut buffer)
+            .map_err(io::Error::other)?
+        {
+            Event::Start(tag) => {
+                if depth == 0 {
+                    if closed || tag.name().as_ref() != b"fmiModelDescription" {
+                        return Err(invalid_artifact("init XML is not an fmiModelDescription"));
+                    }
+                    let model = tag
+                        .try_get_attribute(b"modelName")
+                        .map_err(io::Error::other)?
+                        .ok_or_else(|| invalid_artifact("init XML has no modelName"))?;
+                    let model = model
+                        .decode_and_unescape_value(reader.decoder())
+                        .map_err(io::Error::other)?;
+                    if model != class {
+                        return Err(invalid_artifact("init XML names a different model"));
+                    }
+                } else if depth == 1 && tag.name().as_ref() == b"ModelVariables" {
+                    if variables {
+                        return Err(invalid_artifact("duplicate ModelVariables"));
+                    }
+                    variables = true;
+                }
+                depth += 1;
+            }
+            Event::Empty(tag) if depth == 1 && tag.name().as_ref() == b"ModelVariables" => {
+                if variables {
+                    return Err(invalid_artifact("duplicate ModelVariables"));
+                }
+                variables = true;
+            }
+            Event::Empty(_) if depth == 0 => return Err(invalid_artifact("unexpected XML root")),
+            Event::End(_) => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| invalid_artifact("unbalanced init XML"))?;
+                if depth == 0 {
+                    closed = true;
+                }
+            }
+            Event::Text(text) if depth == 0 && !text.is_empty() => {
+                return Err(invalid_artifact("unexpected text outside XML root"))
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+        buffer.clear();
+    }
+    if !closed || depth != 0 || !variables {
+        return Err(invalid_artifact("incomplete init XML"));
+    }
+    Ok(())
+}
+
+/// Read shared markers, require the expected artifact pair and check their structure.
+/// The execution path supplies a fresh directory, so old files cannot satisfy this check.
+/// Parse a compiler answer when the expected class is not available to the caller.
+/// The artifact pair must still match the class inferred from the executable name.
+/// Production builds use `parse_translation_for_class` with the requested class.
 pub fn parse_translation(
     result: CommandResult,
     directory: &Path,
 ) -> Result<Translation, BackendError> {
-    let mut executable = String::new();
-    let mut init_file = String::new();
-    for line in result.output.lines() {
-        if let Some(value) = line.trim().strip_prefix("OMOLA_TRANSLATE_EXECUTABLE:") {
-            executable = value.trim().to_owned();
-        } else if let Some(value) = line.trim().strip_prefix("OMOLA_TRANSLATE_INIT:") {
-            init_file = value.trim().to_owned();
-        }
-    }
-    if executable.is_empty() || init_file.is_empty() {
+    let class = result
+        .output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("OMOLA_TRANSLATE_EXECUTABLE:"))
+        .and_then(|name| Path::new(name.trim()).file_name())
+        .and_then(|name| name.to_str())
+        .map(|name| {
+            if cfg!(windows) {
+                name.strip_suffix(".exe").unwrap_or(name)
+            } else {
+                name
+            }
+        })
+        .unwrap_or_default()
+        .to_owned();
+    parse_translation_for_class(result, directory, &class)
+}
+
+pub fn parse_translation_for_class(
+    result: CommandResult,
+    directory: &Path,
+    class: &str,
+) -> Result<Translation, BackendError> {
+    if validate_class(class).is_err() {
         return Err(BackendError::CompilerDiagnostic {
             version: result.omc_version,
-            output: result.output,
+            output: "invalid translation class".into(),
         });
     }
+    let marker =
+        |prefix: &str| unique_translation_marker(&result.output, prefix).map(|(_, value)| value);
+    let verified = (|| -> io::Result<(PathBuf, PathBuf)> {
+        if has_error_diagnostic(&result.output) {
+            return Err(invalid_artifact("compiler reported an error"));
+        }
+        let directory = directory.canonicalize()?;
+        let executable = translation_artifact(
+            &directory,
+            marker("OMOLA_TRANSLATE_EXECUTABLE:").unwrap_or_default(),
+            true,
+        )?;
+        let init_file = translation_artifact(
+            &directory,
+            marker("OMOLA_TRANSLATE_INIT:").unwrap_or_default(),
+            false,
+        )?;
+        let expected_exe = if cfg!(windows) {
+            format!("{class}.exe")
+        } else {
+            class.to_owned()
+        };
+        if executable.file_name().and_then(|name| name.to_str()) != Some(expected_exe.as_str())
+            || init_file.file_name().and_then(|name| name.to_str())
+                != Some(format!("{class}_init.xml").as_str())
+        {
+            return Err(invalid_artifact(
+                "compiler named unrelated translation artifacts",
+            ));
+        }
+        validate_translation_executable(&executable)?;
+        validate_translation_init(&init_file, class)?;
+        Ok((executable, init_file))
+    })();
+    let (executable, init_file) = verified.map_err(|error| BackendError::CompilerDiagnostic {
+        version: result.omc_version.clone(),
+        output: format!(
+            "translation artifacts not verified: {error}\n{}",
+            result.output
+        ),
+    })?;
     Ok(Translation {
         omc_version: result.omc_version,
         output: result.output,
-        executable: directory.join(executable),
-        init_file: directory.join(init_file),
+        executable,
+        init_file,
     })
+}
+
+/// Shared build-only statement and artifact markers for CLI and GUI.
+pub fn translation_build_statement(class: &str) -> Result<String, BackendError> {
+    validate_class(class)?;
+    Ok(format!(
+        "omolaTranslate := buildModel({class});\nprint(\"OMOLA_TRANSLATE_EXECUTABLE:\" + omolaTranslate[1] + \"\\n\");\nprint(\"OMOLA_TRANSLATE_INIT:\" + omolaTranslate[2] + \"\\n\");\nprint(\"OMOLA_TRANSLATE_ERRORS\\n\" + getErrorString());\n"
+    ))
 }
 
 /// Script that builds `class` in `directory` without running it.
@@ -1280,10 +1632,13 @@ pub fn translate_sources_script(
         modelica_string(&directory.to_string_lossy())
     );
     script.push_str(&load_libraries_script(libraries)?);
+    let sources = sources
+        .iter()
+        .map(|source| ordinary_translation_path(source))
+        .collect::<Vec<_>>();
     script.push_str(&user_sources_script(&sources));
-    script.push_str(&format!(
-        "omolaTranslate := buildModel({class});\nprint(\"OMOLA_TRANSLATE_EXECUTABLE:\" + omolaTranslate[1] + \"\\n\");\nprint(\"OMOLA_TRANSLATE_INIT:\" + omolaTranslate[2] + \"\\n\");\nif omolaTranslate[1] == \"\" then print(\"OMOLA_TRANSLATE_ERRORS\\n\" + getErrorString()); end if;\n"
-    ));
+    script.push_str(&verify_loaded_library_versions_script(libraries));
+    script.push_str(&translation_build_statement(class)?);
     Ok(script)
 }
 
@@ -1347,6 +1702,41 @@ pub fn validate_result_file_name(name: &str) -> Result<(), BackendError> {
     Ok(())
 }
 
+/// Split comma-separated scalar override entries without splitting a literal
+/// multidimensional subscript. This intentionally accepts only one bracket
+/// level, matching the pinned OMC runtime tokenizer. Name and numeric-value
+/// validation remain separate; no input spelling is rewritten here.
+pub fn split_override_list<'a>(value: &'a str, kind: &str) -> Result<Vec<&'a str>, BackendError> {
+    let invalid = || {
+        BackendError::InvalidInput(format!("invalid {kind} list: expected comma-separated name=value numeric overrides with balanced scalar subscripts"))
+    };
+    let mut entries = Vec::new();
+    let mut in_subscript = false;
+    let mut start = 0;
+    for (index, ch) in value.char_indices() {
+        match ch {
+            '[' if !in_subscript => in_subscript = true,
+            ']' if in_subscript => in_subscript = false,
+            '[' | ']' => return Err(invalid()),
+            ',' if !in_subscript => {
+                let item = &value[start..index];
+                if item.trim().is_empty() {
+                    return Err(invalid());
+                }
+                entries.push(item);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = &value[start..];
+    if in_subscript || last.trim().is_empty() {
+        return Err(invalid());
+    }
+    entries.push(last);
+    Ok(entries)
+}
+
 pub fn validate_parameter_overrides(parameters: &[(String, String)]) -> Result<(), BackendError> {
     validate_numeric_overrides(parameters, "parameter")
 }
@@ -1362,7 +1752,7 @@ pub fn validate_numeric_overrides(
 ) -> Result<(), BackendError> {
     let mut seen = std::collections::HashSet::new();
     for (name, value) in overrides {
-        validate_class(name).map_err(|_| {
+        overrides::validate_name(name).map_err(|_| {
             BackendError::InvalidInput(format!("invalid Modelica {kind} name: {name}"))
         })?;
         let number = value.parse::<f64>().map_err(|_| {
@@ -1401,6 +1791,36 @@ pub fn reject_duplicate_overrides(
     Ok(())
 }
 
+const EXACT_LIBRARY_PIN_FAILED: &str = "OMOLA_EXACT_LIBRARY_PIN_FAILED";
+
+fn exact_library_pin_failed(output: &str, libraries: &[(String, String)]) -> bool {
+    !libraries.is_empty()
+        && output.lines().any(|line| {
+            let line = line.trim().trim_matches('"');
+            line == EXACT_LIBRARY_PIN_FAILED
+                || libraries.iter().any(|(name, version)| {
+                    line.starts_with(&format!("Error: exact library {name} {version} "))
+                })
+        })
+}
+
+/// Only operations with explicit pins interpret the reserved guard response.
+/// A backend may return success despite emitting the marker; never trust an
+/// apparently successful result, artifact pair or check marker in that case.
+fn reject_failed_library_pin(
+    result: CommandResult,
+    libraries: &[(String, String)],
+) -> Result<CommandResult, BackendError> {
+    if exact_library_pin_failed(&result.output, libraries) {
+        Err(BackendError::CompilerDiagnostic {
+            version: result.omc_version,
+            output: format!("exact library pin validation failed\n{}", result.output),
+        })
+    } else {
+        Ok(result)
+    }
+}
+
 fn load_libraries_script(libraries: &[(String, String)]) -> Result<String, BackendError> {
     let mut script = String::new();
     for (name, version) in libraries {
@@ -1415,12 +1835,28 @@ fn load_libraries_script(libraries: &[(String, String)]) -> Result<String, Backe
             )));
         }
         script.push_str(&format!(
-            "packageLoaded := loadModel({}, {{\"{}\"}});\nif not packageLoaded then print(getErrorString()); end if;\n",
+            "packageLoaded := loadModel({}, {{\"{}\"}}, requireExactVersion=true);\nif not packageLoaded then print(getErrorString()); print(\"Error: exact library {} {} could not be loaded\\n{EXACT_LIBRARY_PIN_FAILED}\\n\"); exit(1); end if;\n",
+            name,
+            modelica_string(version),
             name,
             modelica_string(version)
         ));
     }
     Ok(script)
+}
+
+/// Recheck the actual selected version after all user sources (including their
+/// uses annotations) have been loaded. `load_libraries_script` has already
+/// validated the package names and version literals for these same pins.
+fn verify_loaded_library_versions_script(libraries: &[(String, String)]) -> String {
+    let mut script = String::new();
+    for (name, version) in libraries {
+        script.push_str(&format!(
+            "if getVersion({name}) <> \"{version}\" then print(\"Error: exact library {name} {version} loaded version \" + getVersion({name}) + \"\\n{EXACT_LIBRARY_PIN_FAILED}\\n\"); exit(1); end if;\n",
+            version = modelica_string(version),
+        ));
+    }
+    script
 }
 
 /// Validate exact dependency versions without needing to start OpenModelica.
@@ -1430,16 +1866,18 @@ pub fn validate_library_pins(libraries: &[(String, String)]) -> Result<(), Backe
 
 /// Build the `simulate(...)` statement used by [`Omc::simulate_class`].
 ///
-/// Options that are `None` are left out entirely, so the generated script is byte for byte
-/// the one written before `start_time`/`number_of_intervals`/`tolerance`/`method` existed
-/// as long as callers do not set them.
+/// Options that are `None` are left out entirely. Capture the returned record
+/// explicitly and parse the native SimulationResult record.
 fn simulate_call(
     class: &str,
     output_prefix: &str,
     config: &SimulationConfig<'_>,
     simflags: &str,
 ) -> Result<String, BackendError> {
-    let mut call = format!("simulate({}, stopTime={}", class, config.stop_time);
+    let mut call = format!(
+        "omolaSimulationResult := simulate({}, stopTime={}",
+        class, config.stop_time
+    );
     if let Some(start_time) = config.start_time {
         if !start_time.is_finite() {
             return Err(BackendError::InvalidInput(
@@ -1487,11 +1925,38 @@ fn simulate_call(
         }
     }
     call.push_str(&format!(
-        ", fileNamePrefix=\"{}\", simflags=\"{}\");\nprint(\"OMOLA_RESULT_FILE:\" + simulationResult.resultFile);\n",
+        ", fileNamePrefix=\"{}\", simflags=\"{}\");\n",
         output_prefix,
         modelica_string(simflags)
     ));
     Ok(call)
+}
+
+// Write into an owned directory on the destination filesystem and publish
+// atomically without replacing any existing entry. Unsupported hard links are
+// an explicit error, never a fallback to a racy or partially visible write.
+fn publish_linear_model(
+    directory: &Path,
+    name: &std::ffi::OsStr,
+    bytes: &[u8],
+    write: impl FnOnce(&Path, &[u8]) -> io::Result<()>,
+) -> Result<PathBuf, BackendError> {
+    fs::create_dir_all(directory)?;
+    let directory = directory.canonicalize()?;
+    let publish = TempDir::new_in(&directory, "linearize-publish")?;
+    let staged = publish.path().join("model.mo");
+    write(&staged, bytes)?;
+    let destination = directory.join(name);
+    fs::hard_link(&staged, &destination).map_err(|error| {
+        BackendError::Io(io::Error::new(
+            error.kind(),
+            format!(
+                "could not publish linear model {} atomically without overwriting: {error}",
+                destination.display()
+            ),
+        ))
+    })?;
+    Ok(destination)
 }
 
 fn absolute_output(path: &Path) -> Result<PathBuf, BackendError> {
@@ -1501,13 +1966,109 @@ fn absolute_output(path: &Path) -> Result<PathBuf, BackendError> {
         Ok(env::current_dir()?.join(path))
     }
 }
-/// Unique name for a temporary file or folder; never reused across runs.
+/// Candidate name for a temporary file or folder. Unique within this process,
+/// even when the clock has not advanced; callers must reserve it atomically.
 pub fn unique_name(kind: &str) -> String {
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    format!("omola-{kind}-{n}-{}", std::process::id())
+    unique_name_at(
+        kind,
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+    )
+}
+
+fn unique_name_at(kind: &str, nanos: u128) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut observed = NEXT.load(Ordering::Relaxed);
+    let sequence = loop {
+        let next = observed
+            .checked_add(1)
+            .expect("unique name sequence exhausted");
+        match NEXT.compare_exchange_weak(observed, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break observed,
+            Err(current) => observed = current,
+        }
+    };
+    format!("omola-{kind}-{nanos}-{}-{sequence}", std::process::id())
+}
+
+// Only an exclusive reservation is ownership. Collisions can still arise across
+// processes/reused PIDs or when an earlier artifact remains in the parent.
+const MAX_RESERVATION_ATTEMPTS: usize = 128;
+fn reserve_unique_path<T>(
+    mut candidate: impl FnMut() -> PathBuf,
+    mut reserve: impl FnMut(&Path) -> io::Result<T>,
+) -> io::Result<(PathBuf, T)> {
+    for _ in 0..MAX_RESERVATION_ATTEMPTS {
+        let path = candidate();
+        match reserve(&path) {
+            Ok(value) => return Ok((path, value)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not reserve a unique Omola output after 128 attempts",
+    ))
+}
+
+/// Reserve a new directory in an existing parent; the caller owns its lifetime.
+/// Never reuses an existing directory, file, or symlink.
+pub fn create_unique_directory(parent: &Path, kind: &str) -> io::Result<PathBuf> {
+    if kind.is_empty()
+        || !kind
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid output kind",
+        ));
+    }
+    reserve_unique_path(
+        || parent.join(unique_name(kind)),
+        |path| fs::create_dir(path),
+    )
+    .map(|(path, ())| path)
+}
+
+fn entry_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn reserve_automatic_result(
+    parent: &Path,
+    first_prefix: PathBuf,
+    extension: &str,
+) -> io::Result<(PathBuf, fs::File)> {
+    let mut first = Some(first_prefix);
+    let (prefix, file) = reserve_unique_path(
+        || {
+            first
+                .take()
+                .unwrap_or_else(|| parent.join(unique_name("result")))
+        },
+        |prefix| {
+            let result = prefix.with_file_name(result_file_path(prefix, None, extension));
+            if entry_exists(prefix)? || entry_exists(&result.with_extension("json"))? {
+                return Err(io::ErrorKind::AlreadyExists.into());
+            }
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(result)
+        },
+    )?;
+    Ok((
+        prefix.with_file_name(result_file_path(&prefix, None, extension)),
+        file,
+    ))
 }
 fn has_error_diagnostic(text: &str) -> bool {
     text.contains("Error:")
@@ -1524,24 +2085,274 @@ fn contains_false(text: &str) -> bool {
     text.lines()
         .any(|line| matches!(line.trim(), "false" | "\"false\""))
 }
-fn find_result_file(text: &str) -> Option<PathBuf> {
-    for line in text.lines() {
-        if let Some((_, value)) = line.split_once("OMOLA_RESULT_FILE:") {
-            let value = value.trim().trim_matches('"');
-            if !value.is_empty() && value != "<undefined>" {
-                return Some(PathBuf::from(value));
-            }
-            return None;
-        }
-        if let Some((_, value)) = line.split_once("resultFile =") {
-            let value = value.trim().trim_end_matches(',').trim().trim_matches('"');
-            if !value.is_empty() && value != "<undefined>" {
-                return Some(PathBuf::from(value));
-            }
-            return None;
+// OpenModelica 1.27.1 prints simulate()'s SimulationResult record on both
+// tested platforms. Read the resultFile member of that record only; arbitrary
+// diagnostics and quoted message content are never result-file authority.
+#[derive(Default)]
+struct RecordQuotes {
+    quoted: bool,
+    escaped: bool,
+}
+
+impl RecordQuotes {
+    fn feed(&mut self, ch: char) {
+        if self.escaped {
+            self.escaped = false;
+        } else if self.quoted && ch == '\\' {
+            self.escaped = true;
+        } else if ch == '"' {
+            self.quoted = !self.quoted;
         }
     }
-    None
+}
+
+fn record_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|ch| ch == '_' || ch.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
+fn record_start(line: &str) -> Option<&str> {
+    let name = line.trim().strip_prefix("record ")?;
+    name.split('.').all(record_identifier).then_some(name)
+}
+
+fn result_path_string(value: &str) -> Result<PathBuf, String> {
+    let mut chars = value.trim().chars();
+    if chars.next() != Some('"') {
+        return Err("simulation resultFile is not a quoted string".into());
+    }
+    let mut path = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                if chars.any(|ch| !ch.is_whitespace()) {
+                    return Err("simulation resultFile has trailing syntax".into());
+                }
+                if path.is_empty() || path == "<undefined>" {
+                    return Err("simulation resultFile has no file".into());
+                }
+                return Ok(PathBuf::from(path));
+            }
+            '\\' => path.push(match chars.next() {
+                Some('\\') => '\\',
+                Some('"') => '"',
+                Some('\'') => '\'',
+                Some('?') => '?',
+                Some('a') => '\x07',
+                Some('b') => '\x08',
+                Some('f') => '\x0c',
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some('t') => '\t',
+                Some('v') => '\x0b',
+                _ => return Err("simulation resultFile contains an invalid escape".into()),
+            }),
+            ch => path.push(ch),
+        }
+    }
+    Err("simulation resultFile string is unterminated".into())
+}
+
+// SimulationResult contains only scalar strings and timing numbers. Require
+// one complete value per field; a missing comma must not hide another field
+// inside an otherwise accepted value. Diagnostic strings remain opaque.
+fn record_scalar(value: &str) -> bool {
+    let value = value.trim();
+    if !value.starts_with('"') {
+        return value.parse::<f64>().is_ok();
+    }
+    let mut quotes = RecordQuotes::default();
+    for (offset, ch) in value.char_indices() {
+        quotes.feed(ch);
+        if offset != 0 && !quotes.quoted {
+            return value[offset + ch.len_utf8()..].trim().is_empty();
+        }
+    }
+    false
+}
+
+struct LocatedResultFile {
+    path: PathBuf,
+    quoted_range: std::ops::Range<usize>,
+}
+
+// Encode just the displayed Modelica string, not the native path held in
+// CommandResult or the run-metadata sidecar.
+fn quote_result_destination(path: &Path) -> String {
+    let mut quoted = String::from("\"");
+    for ch in path.to_string_lossy().chars() {
+        match ch {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '\x07' => quoted.push_str("\\a"),
+            '\x08' => quoted.push_str("\\b"),
+            '\x0c' => quoted.push_str("\\f"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            '\x0b' => quoted.push_str("\\v"),
+            ch => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn simulation_record_path(body: &str) -> Result<LocatedResultFile, String> {
+    let mut quotes = RecordQuotes::default();
+    let mut start = 0;
+    let mut fields = Vec::new();
+    for (offset, ch) in body.char_indices() {
+        if ch == ',' && !quotes.quoted {
+            fields.push((start, &body[start..offset]));
+            start = offset + 1;
+        }
+        quotes.feed(ch);
+    }
+    if quotes.quoted {
+        return Err("simulation result record contains an unterminated string".into());
+    }
+    fields.push((start, &body[start..]));
+    let mut seen = std::collections::BTreeSet::new();
+    let mut result = None;
+    for (field_start, field) in fields {
+        let (raw_name, value) = field
+            .split_once('=')
+            .ok_or("simulation result record has a malformed field")?;
+        let name = raw_name.trim();
+        if !record_identifier(name) || !record_scalar(value) {
+            return Err("simulation result record has a malformed field".into());
+        }
+        if !seen.insert(name) {
+            return Err("simulation result record has a duplicate field".into());
+        }
+        if name == "resultFile" {
+            let token_start =
+                field_start + raw_name.len() + 1 + (value.len() - value.trim_start().len());
+            result = Some(LocatedResultFile {
+                path: result_path_string(value)?,
+                quoted_range: token_start..token_start + value.trim().len(),
+            });
+        }
+    }
+    result.ok_or_else(|| "simulation result record has no resultFile field".into())
+}
+
+fn simulation_result_record(text: &str) -> Result<LocatedResultFile, String> {
+    struct ActiveRecord<'a> {
+        name: &'a str,
+        end: String,
+        body_start: usize,
+        quotes: RecordQuotes,
+    }
+
+    let mut active: Option<ActiveRecord<'_>> = None;
+    let mut outer_string = RecordQuotes::default();
+    let mut result = None;
+    let mut offset = 0;
+    // Keep native line endings and UTF-8 bytes intact. The returned span
+    // indexes the original stdout, not a newly constructed record string.
+    for raw_line in text.split_inclusive('\n') {
+        let line_start = offset;
+        offset += raw_line.len();
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        if let Some(record) = &mut active {
+            if !record.quotes.quoted && line.trim() == record.end {
+                if record.name == "SimulationResult" {
+                    let mut field = simulation_record_path(&text[record.body_start..line_start])?;
+                    field.quoted_range.start += record.body_start;
+                    field.quoted_range.end += record.body_start;
+                    result = Some(field);
+                }
+                active = None;
+                continue;
+            }
+            if record.name == "SimulationResult"
+                && !record.quotes.quoted
+                && record_start(line).is_some()
+            {
+                return Err("simulation result record is malformed or ambiguous".into());
+            }
+            for ch in raw_line.chars() {
+                record.quotes.feed(ch);
+            }
+        } else if outer_string.quoted || line.trim_start().starts_with('"') {
+            // OMC also prints standalone quoted scripting values (e.g. cd()).
+            // A record-shaped line inside a multiline quoted value is data.
+            for ch in raw_line.chars() {
+                outer_string.feed(ch);
+            }
+        } else if let Some(name) = record_start(line) {
+            if name == "SimulationResult" && result.is_some() {
+                return Err("simulation result record is ambiguous".into());
+            }
+            active = Some(ActiveRecord {
+                name,
+                end: format!("end {name};"),
+                body_start: offset,
+                quotes: RecordQuotes::default(),
+            });
+        }
+    }
+    if active.is_some() || outer_string.quoted {
+        return Err("simulation result record output is unterminated".into());
+    }
+    result.ok_or_else(|| "simulation result record missing".into())
+}
+
+fn resolve_simulation_result(
+    text: &str,
+    workspace: &Path,
+    expected: &Path,
+) -> Result<(PathBuf, std::ops::Range<usize>), String> {
+    let LocatedResultFile {
+        path: reported,
+        quoted_range,
+    } = simulation_result_record(text)?;
+    let reported = if reported.is_absolute() {
+        reported
+    } else {
+        workspace.join(reported)
+    };
+    // A regular file must exist at the privately allocated expected result
+    // filename. Do not follow a final symlink, and never open an arbitrary
+    // path just because the compiler printed it.
+    let expected_metadata = fs::symlink_metadata(expected).map_err(|error| {
+        format!(
+            "simulation result file unavailable at {}: {error}",
+            expected.display()
+        )
+    })?;
+    if !expected_metadata.file_type().is_file() {
+        return Err("simulation result is not an owned regular file".into());
+    }
+    let canonical_expected = fs::canonicalize(expected)
+        .map_err(|error| format!("could not resolve expected simulation result: {error}"))?;
+    let canonical_workspace = fs::canonicalize(workspace)
+        .map_err(|error| format!("could not resolve simulation workspace: {error}"))?;
+    if canonical_expected.parent() != Some(canonical_workspace.as_path()) {
+        return Err("simulation result is outside its private workspace".into());
+    }
+    // Use the filesystem's canonical path comparison (relative/absolute,
+    // Windows drive spelling and path separators) rather than string prefix
+    // checks. The actual file opened below is always the expected path.
+    let canonical_reported = fs::canonicalize(&reported)
+        .map_err(|error| format!("reported simulation result unavailable: {error}"))?;
+    if canonical_reported != canonical_expected {
+        return Err("reported simulation result does not match the owned result file".into());
+    }
+    // Even an alias resolving to the right target must not be a symlink.
+    if !fs::symlink_metadata(&reported)
+        .map_err(|error| format!("reported simulation result unavailable: {error}"))?
+        .file_type()
+        .is_file()
+    {
+        return Err("reported simulation result is not a regular file".into());
+    }
+    Ok((expected.to_path_buf(), quoted_range))
 }
 fn failed(version: &str, out: Output) -> BackendError {
     BackendError::CompilerFailed {
@@ -1552,11 +2363,25 @@ fn failed(version: &str, out: Output) -> BackendError {
     }
 }
 fn output_text(out: &Output) -> String {
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    )
+    join_process_output(&out.stdout, &out.stderr)
+}
+
+fn join_process_output(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(stdout).into_owned();
+    // Each pipe is an independent stream. If stdout's last line was not
+    // terminated, do not fuse it with the first stderr line (which can be
+    // an exact compiler protocol marker). Preserve existing separators
+    // and single-stream output; insert only the missing line boundary.
+    if !stdout.is_empty()
+        && !stdout.ends_with(b"\n")
+        && !stderr.is_empty()
+        && !stderr.starts_with(b"\n")
+        && !stderr.starts_with(b"\r\n")
+    {
+        text.push('\n');
+    }
+    text.push_str(&String::from_utf8_lossy(stderr));
+    text
 }
 fn modelica_string(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
@@ -1683,6 +2508,61 @@ mod tests {
     }
 
     #[test]
+    fn independent_process_streams_preserve_marker_line_boundaries() {
+        let marker = EXACT_LIBRARY_PIN_FAILED.as_bytes();
+        let joined = join_process_output(b"stdout without LF", marker);
+        assert_eq!(
+            joined,
+            format!("stdout without LF\n{EXACT_LIBRARY_PIN_FAILED}")
+        );
+        assert!(exact_library_pin_failed(
+            &joined,
+            &[("FixtureLib".into(), "1.0".into())]
+        ));
+        let joined = join_process_output(marker, b"ordinary stderr");
+        assert_eq!(
+            joined,
+            format!("{EXACT_LIBRARY_PIN_FAILED}\nordinary stderr")
+        );
+        for (stdout, stderr, expected) in [
+            (b"a\n".as_slice(), b"b".as_slice(), "a\nb"),
+            (b"a\r\n", b"b", "a\r\nb"),
+            (b"a", b"\nb", "a\nb"),
+            (b"a", b"\r\nb", "a\r\nb"),
+            (b"a", b"", "a"),
+            (b"", b"b", "b"),
+            (b"", b"", ""),
+        ] {
+            assert_eq!(join_process_output(stdout, stderr), expected);
+        }
+    }
+
+    #[test]
+    fn reserved_pin_result_marker_is_scoped_to_pinned_operations() {
+        let pins = [("FixtureLib".into(), "1.0".into())];
+        let result = |output: &str| CommandResult {
+            omc_version: "test".into(),
+            output: output.into(),
+            result_file: None,
+        };
+        let marker = "OMOLA_EXACT_LIBRARY_PIN_FAILED";
+        assert!(reject_failed_library_pin(result(marker), &pins).is_err());
+        assert_eq!(
+            reject_failed_library_pin(result(marker), &[])
+                .unwrap()
+                .output,
+            marker
+        );
+        let ordinary = "a description containing OMOLA_EXACT_LIBRARY_PIN_FAILED as text";
+        assert!(reject_failed_library_pin(result(ordinary), &pins).is_ok());
+        assert!(reject_failed_library_pin(
+            result("Error: exact library FixtureLib 1.0 loaded version 2.0"),
+            &pins,
+        )
+        .is_err());
+    }
+
+    #[test]
     fn parameter_overrides_are_numeric_unique_and_identifier_bounded() {
         assert!(validate_parameter_overrides(&[("gravity".into(), "9.81".into())]).is_ok());
         assert!(validate_parameter_overrides(&[("Demo.gravity".into(), "-1e2".into())]).is_ok());
@@ -1704,18 +2584,74 @@ mod tests {
         ));
         assert!(!has_error_diagnostic("true\n"));
         assert!(contains_false("false\n"));
-        assert_eq!(
-            find_result_file("record SimulationResult\n resultFile = \"\"\nend SimulationResult;"),
-            None
+    }
+
+    #[test]
+    fn simulation_result_record_rejects_ambiguous_and_nonrecord_result_paths() {
+        for invalid in [
+            "",
+            "Note: resultFile = \"older.mat\"",
+            "OMOLA_RESULT_FILE:older.mat",
+            "\"record-like scripting value:\nrecord SimulationResult\nresultFile = \\\"x.mat\\\"\nend SimulationResult;\n\"",
+            "record SimulationResult\n resultFile = \"x.mat\"",
+            "record SimulationResult\n resultFile = \"x.mat\",\nend SimulationResult;",
+            "record SimulationResult\n resultFile = x.mat\nend SimulationResult;",
+            "record SimulationResult\n resultFile = \"\"\nend SimulationResult;",
+            "record SimulationResult\n messages = \"resultFile = x.mat\"\nend SimulationResult;",
+            "record SimulationResult\n resultFile = \"x.mat\", resultFile = \"x.mat\"\nend SimulationResult;",
+            "record SimulationResult\n resultFile = \"x.mat\"\nend SimulationResult;\nrecord SimulationResult\n resultFile = \"y.mat\"\nend SimulationResult;",
+            "record SimulationResult\n resultFile = \"x.mat\", messages = \"unterminated\nend SimulationResult;",
+            "record SimulationResult\n resultFile = \"x.mat\", messages = \"text\" resultFile = \"other.mat\"\nend SimulationResult;",
+            "record SimulationResult\n resultFile = \"x.mat\", timeTotal = 1.0 resultFile = \"other.mat\"\nend SimulationResult;",
+        ] {
+            assert!(simulation_result_record(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn simulation_result_record_reads_only_a_structural_field_outside_quoted_text() {
+        let native = concat!(
+            "Note: resultFile = \"older.mat\"\r\n",
+            "\"standalone multiline scripting value:\r\n",
+            "record SimulationResult\r\nresultFile = \\\"older.mat\\\"\r\n",
+            "end SimulationResult;\r\n\"\r\n",
+            "record Unrelated\r\n    resultFile = \"older.mat\",\r\n",
+            "    messages = \"record SimulationResult\r\n",
+            "end SimulationResult;\r\n\"\r\nend Unrelated;\r\n",
+            "record SimulationResult\r\n",
+            "    resultFile = \"path with spaces/run_res.mat\",\r\n",
+            "    simulationOptions = \"startTime = 0.0, stopTime = 1.0\",\r\n",
+            "    messages = \"a quote: \\\"\r\nresultFile = \\\"older.mat\\\"\r\n",
+            "record SimulationResult\r\nend SimulationResult;\r\n\",\r\n",
+            "    timeFrontend = 0.001\r\nend SimulationResult;\r\n"
         );
+        let field = simulation_result_record(native).unwrap();
+        assert_eq!(field.path, PathBuf::from("path with spaces/run_res.mat"));
         assert_eq!(
-            find_result_file("OMOLA_RESULT_FILE:run_res.mat\n"),
-            Some(PathBuf::from("run_res.mat"))
+            &native[field.quoted_range],
+            "\"path with spaces/run_res.mat\""
         );
+        let windows = r#"record SimulationResult
+    resultFile = "C:\\a space\\run_res.mat"
+end SimulationResult;"#;
+        let field = simulation_result_record(windows).unwrap();
+        assert_eq!(field.path, PathBuf::from(r"C:\a space\run_res.mat"));
         assert_eq!(
-            find_result_file("record SimulationResult\n resultFile = \"path with spaces/run_res.mat\",\nend SimulationResult;"),
-            Some(PathBuf::from("path with spaces/run_res.mat"))
+            &windows[field.quoted_range],
+            r#""C:\\a space\\run_res.mat""#
         );
+    }
+
+    #[test]
+    fn displayed_result_destination_is_a_modelica_quoted_string() {
+        let windows = PathBuf::from(r#"D:\a space\quote"name.mat"#);
+        let quoted = quote_result_destination(&windows);
+        assert_eq!(quoted, r#""D:\\a space\\quote\"name.mat""#);
+        assert_eq!(result_path_string(&quoted).unwrap(), windows);
+        let controls = PathBuf::from("a\tb\r\nc\x07\x08\x0c\x0b");
+        let quoted = quote_result_destination(&controls);
+        assert_eq!(quoted, r#""a\tb\r\nc\a\b\f\v""#);
+        assert_eq!(result_path_string(&quoted).unwrap(), controls);
     }
 
     #[test]
@@ -1837,11 +2773,11 @@ mod tests {
     }
 
     #[test]
-    fn simulate_call_is_unchanged_when_no_option_is_set() {
+    fn simulate_call_assigns_record_without_unrequested_options() {
         let call = simulate_call("M", "run", &simulate_config(None, None, None, None), "").unwrap();
         assert_eq!(
             call,
-            "simulate(M, stopTime=2, fileNamePrefix=\"run\", simflags=\"\");\nprint(\"OMOLA_RESULT_FILE:\" + simulationResult.resultFile);\n"
+            "omolaSimulationResult := simulate(M, stopTime=2, fileNamePrefix=\"run\", simflags=\"\");\n"
         );
     }
 
@@ -1856,7 +2792,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             call,
-            "simulate(Modelica.Blocks.Examples.PID_Controller, stopTime=2, startTime=0, numberOfIntervals=10, tolerance=0.000001, method=\"euler\", fileNamePrefix=\"run\", simflags=\"-override=k=2\");\nprint(\"OMOLA_RESULT_FILE:\" + simulationResult.resultFile);\n"
+            "omolaSimulationResult := simulate(Modelica.Blocks.Examples.PID_Controller, stopTime=2, startTime=0, numberOfIntervals=10, tolerance=0.000001, method=\"euler\", fileNamePrefix=\"run\", simflags=\"-override=k=2\");\n"
         );
     }
 
@@ -1930,14 +2866,13 @@ mod tests {
     fn dymola_algorithm_names_map_to_the_omc_method_family() {
         assert_eq!(dymola_method_alias("Dassl").unwrap(), Some("dassl"));
         assert_eq!(dymola_method_alias("DASSL").unwrap(), Some("dassl"));
-        assert_eq!(dymola_method_alias("dassl2").unwrap(), Some("dassl"));
-        assert_eq!(dymola_method_alias("Radau5").unwrap(), Some("dassl"));
         assert_eq!(dymola_method_alias("CVode").unwrap(), Some("cvode"));
         assert_eq!(dymola_method_alias("Euler").unwrap(), Some("euler"));
         assert_eq!(dymola_method_alias("Rk4").unwrap(), Some("rungekutta"));
-        assert_eq!(dymola_method_alias("Heun").unwrap(), Some("rungekutta"));
-        // `none` means "no integrator requested": OMC still picks the one the model needs.
-        assert_eq!(dymola_method_alias("None").unwrap(), None);
+        for algorithm in ["Heun", "Radau5", "RungeKutta34", "Dassl2", "None", "auto"] {
+            let error = dymola_method_alias(algorithm).unwrap_err().to_string();
+            assert!(error.contains(algorithm), "{error}");
+        }
         let error = dymola_method_alias("simpson").unwrap_err().to_string();
         assert!(error.contains("unknown Dymola integration algorithm"));
         assert!(error.contains("dassl"));
@@ -2032,20 +2967,145 @@ mod tests {
     }
 
     #[test]
+    fn translation_diagnostics_use_owned_marker_and_line_endings() {
+        for (output, expected) in [
+            ("OMOLA_TRANSLATE_EXECUTABLE:M\nOMOLA_TRANSLATE_INIT:M_init.xml\nOMOLA_TRANSLATE_ERRORS\nWarning: note\n", "Warning: note"),
+            ("OMOLA_TRANSLATE_EXECUTABLE:M\r\nOMOLA_TRANSLATE_INIT:M_init.xml\r\nOMOLA_TRANSLATE_ERRORS\r\nWarning: note\r\nNotification: more\r\n", "Warning: note\r\nNotification: more"),
+            ("OMOLA_TRANSLATE_ERRORS\nprelude\nOMOLA_TRANSLATE_EXECUTABLE:M\nOMOLA_TRANSLATE_ERRORS\ninterposed\nOMOLA_TRANSLATE_INIT:M_init.xml\nOMOLA_TRANSLATE_ERRORS\nreal\nOMOLA_TRANSLATE_ERRORS\nlater raw text\n", "real\nOMOLA_TRANSLATE_ERRORS\nlater raw text"),
+            ("OMOLA_TRANSLATE_ERRORS\nprelude\nOMOLA_TRANSLATE_EXECUTABLE:M\nOMOLA_TRANSLATE_INIT:M_init.xml\n", ""),
+            ("OMOLA_TRANSLATE_INIT:M_init.xml\nOMOLA_TRANSLATE_EXECUTABLE:M\nOMOLA_TRANSLATE_ERRORS\nwrong order\n", ""),
+            ("OMOLA_TRANSLATE_EXECUTABLE:M\nOMOLA_TRANSLATE_EXECUTABLE:M\nOMOLA_TRANSLATE_INIT:M_init.xml\nOMOLA_TRANSLATE_ERRORS\nduplicate\n", ""),
+            ("OMOLA_TRANSLATE_EXECUTABLE:M\nOMOLA_TRANSLATE_ERRORS\nmissing init\n", ""),
+            ("OMOLA_TRANSLATE_EXECUTABLE:M\nOMOLA_TRANSLATE_INIT:M_init.xml\nmessage OMOLA_TRANSLATE_ERRORS\nnot a diagnostic\n", ""),
+            ("OMOLA_TRANSLATE_EXECUTABLE:M\nOMOLA_TRANSLATE_INIT:M_init.xml\nOMOLA_TRANSLATE_ERRORS\n\n", ""),
+            ("OMOLA_TRANSLATE_EXECUTABLE:M\nOMOLA_TRANSLATE_INIT:M_init.xml\nOMOLA_TRANSLATE_ERRORS", ""),
+        ] {
+            let built = Translation {
+                omc_version: "test".into(),
+                output: output.into(),
+                executable: "M".into(),
+                init_file: "M_init.xml".into(),
+            };
+            assert_eq!(built.diagnostics(), expected);
+        }
+    }
+
+    #[test]
+    fn missing_build_artifact_markers_do_not_count_as_translation() {
+        let directory = TempDir::new("missing-build").unwrap();
+        let result = CommandResult {
+            omc_version: "Fake OMC".into(),
+            output: "OMOLA_TRANSLATE_EXECUTABLE:Ball\nOMOLA_TRANSLATE_INIT:Ball_init.xml\n".into(),
+            result_file: None,
+        };
+        assert!(
+            parse_translation_for_class(result, &directory.path, "Ball").is_err(),
+            "compiler claimed artifacts that were never created"
+        );
+    }
+
+    #[test]
+    fn earlier_build_artifacts_cannot_satisfy_fresh_build_markers() {
+        let parent = TempDir::new("stale-build").unwrap();
+        let first = new_translation_directory(&parent.path).unwrap();
+        let second = new_translation_directory(&parent.path).unwrap();
+        assert_ne!(first, second);
+        let exe = first.join(if cfg!(windows) { "Ball.exe" } else { "Ball" });
+        let init = first.join("Ball_init.xml");
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        fs::write(
+            &init,
+            b"<fmiModelDescription modelName=\"Ball\"><ModelVariables/></fmiModelDescription>",
+        )
+        .unwrap();
+        let result = CommandResult {
+            omc_version: "Fake OMC".into(),
+            output: format!(
+                "OMOLA_TRANSLATE_EXECUTABLE:{}\nOMOLA_TRANSLATE_INIT:{}\n",
+                exe.display(),
+                init.display()
+            ),
+            result_file: None,
+        };
+        assert!(parse_translation_for_class(result, &second, "Ball").is_err());
+        assert!(exe.is_file() && init.is_file());
+    }
+
+    #[test]
+    fn unrelated_and_invalid_artifacts_are_not_successful_builds() {
+        let temp = TempDir::new("wrong-artifacts").unwrap();
+        let build = &temp.path;
+        fs::write(build.join("build.log"), b"not an executable").unwrap();
+        fs::write(build.join("notes.xml"), b"<notes/>").unwrap();
+        let result = |text: &str| CommandResult {
+            omc_version: "fake".into(),
+            output: text.into(),
+            result_file: None,
+        };
+        assert!(parse_translation_for_class(
+            result("OMOLA_TRANSLATE_EXECUTABLE:build.log\nOMOLA_TRANSLATE_INIT:notes.xml\n"),
+            build,
+            "Ball"
+        )
+        .is_err());
+        let exe = build.join(if cfg!(windows) { "Ball.exe" } else { "Ball" });
+        let init = build.join("Ball_init.xml");
+        fs::write(&exe, b"invalid binary").unwrap();
+        fs::write(
+            &init,
+            b"<fmiModelDescription modelName=\"Ball\"><ModelVariables/></fmiModelDescription>",
+        )
+        .unwrap();
+        assert!(parse_translation_for_class(
+            result("OMOLA_TRANSLATE_EXECUTABLE:Ball\nOMOLA_TRANSLATE_INIT:Ball_init.xml\n"),
+            build,
+            "Ball"
+        )
+        .is_err());
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        fs::write(
+            &init,
+            b"<fmiModelDescription modelName=\"Other\"><ModelVariables/></fmiModelDescription>",
+        )
+        .unwrap();
+        assert!(parse_translation_for_class(
+            result("OMOLA_TRANSLATE_EXECUTABLE:Ball\nOMOLA_TRANSLATE_INIT:Ball_init.xml\n"),
+            build,
+            "Ball"
+        )
+        .is_err());
+    }
+
+    #[test]
     fn translation_markers_name_both_files_or_report_a_diagnostic() {
-        let directory = Path::new("build dir");
+        let temp = TempDir::new("translation-marker").unwrap();
+        let directory = temp.path.as_path();
+        let exe = directory.join(if cfg!(windows) { "Ball.exe" } else { "Ball" });
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        fs::write(
+            directory.join("Ball_init.xml"),
+            b"<fmiModelDescription modelName=\"Ball\"><ModelVariables/></fmiModelDescription>",
+        )
+        .unwrap();
         let output = |text: &str| CommandResult {
             omc_version: "OpenModelica 1.27.1".into(),
             output: text.into(),
             result_file: None,
         };
-        let built = parse_translation(
+        let built = parse_translation_for_class(
             output("OMOLA_TRANSLATE_EXECUTABLE:Ball\nOMOLA_TRANSLATE_INIT:Ball_init.xml\n"),
             directory,
+            "Ball",
         )
         .unwrap();
-        assert_eq!(built.executable, directory.join("Ball"));
-        assert_eq!(built.init_file, directory.join("Ball_init.xml"));
+        assert_eq!(
+            built.executable.canonicalize().unwrap(),
+            exe.canonicalize().unwrap()
+        );
+        assert_eq!(
+            built.init_file.canonicalize().unwrap(),
+            directory.join("Ball_init.xml").canonicalize().unwrap()
+        );
         for failed in [
             "OMOLA_TRANSLATE_EXECUTABLE:\nOMOLA_TRANSLATE_INIT:\nOMOLA_TRANSLATE_ERRORS\nError: x",
             "OMOLA_TRANSLATE_EXECUTABLE:Ball\n",
@@ -2053,12 +3113,53 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    parse_translation(output(failed), directory),
+                    parse_translation_for_class(output(failed), directory, "Ball"),
                     Err(BackendError::CompilerDiagnostic { .. })
                 ),
                 "{failed:?} must be a failed build"
             );
         }
+    }
+
+    #[test]
+    fn qualified_build_artifact_keeps_dotted_name_and_legacy_parser() {
+        let temp = TempDir::new("qualified-build-marker").unwrap();
+        // The allocator kind is a safe identifier; the actual build path still
+        // exercises spaces independently of that reservation contract.
+        let directory = temp.path.join("qualified build marker");
+        fs::create_dir(&directory).unwrap();
+        let name = "Demo.Model";
+        let exe = directory.join(if cfg!(windows) {
+            "Demo.Model.exe"
+        } else {
+            "Demo.Model"
+        });
+        fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        fs::write(directory.join("Demo.Model_init.xml"), b"<fmiModelDescription modelName=\"Demo.Model\"><ModelVariables/></fmiModelDescription>").unwrap();
+        let result = || CommandResult {
+            omc_version: "fake".into(),
+            output:
+                "OMOLA_TRANSLATE_EXECUTABLE:Demo.Model\nOMOLA_TRANSLATE_INIT:Demo.Model_init.xml\n"
+                    .into(),
+            result_file: None,
+        };
+        let expected = exe.canonicalize().unwrap();
+        assert_eq!(
+            parse_translation_for_class(result(), &directory, name)
+                .unwrap()
+                .executable
+                .canonicalize()
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            parse_translation(result(), &directory)
+                .unwrap()
+                .executable
+                .canonicalize()
+                .unwrap(),
+            expected
+        );
     }
 
     #[test]
@@ -2072,6 +3173,319 @@ mod tests {
         assert!(script.contains("OMOLA_TRANSLATE_INIT:"));
         assert!(!script.contains("simulate("));
         assert!(translate_script(&model, "Bad;Name", Path::new("/t")).is_err());
+    }
+
+    #[test]
+    fn fixed_clock_names_and_parallel_directory_reservations_are_unique() {
+        let root = TempDir::new("reservation-test").unwrap();
+        let mut names = std::collections::HashSet::new();
+        for _ in 0..100 {
+            assert!(names.insert(unique_name_at("query", 42)));
+        }
+        let barrier = std::sync::Barrier::new(16);
+        let owners = std::thread::scope(|scope| {
+            let workers = (0..16)
+                .map(|i| {
+                    let parent = root.path();
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let scratch = TempDir::new_in(parent, "query").unwrap();
+                        fs::write(scratch.path().join("owner"), i.to_string()).unwrap();
+                        (i, scratch)
+                    })
+                })
+                .collect::<Vec<_>>();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        // Keep every guard alive while independently observing all owners.
+        let paths = owners
+            .iter()
+            .map(|(i, scratch)| {
+                assert_eq!(
+                    fs::read_to_string(scratch.path().join("owner")).unwrap(),
+                    i.to_string()
+                );
+                scratch.path().to_owned()
+            })
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(paths.len(), 16);
+        drop(owners);
+        assert!(paths.iter().all(|path| !path.exists()));
+    }
+
+    #[test]
+    fn exclusive_reservation_skips_existing_entries_and_propagates_other_errors() {
+        let root = TempDir::new("collision-test").unwrap();
+        let occupied = root.path().join("existing-directory");
+        fs::create_dir(&occupied).unwrap();
+        fs::write(occupied.join("sentinel"), "untouched").unwrap();
+        let file = root.path().join("existing-file");
+        fs::write(&file, "untouched file").unwrap();
+        let available = root.path().join("available");
+        let mut candidates = [occupied.clone(), file.clone(), available.clone()].into_iter();
+        let (path, ()) =
+            reserve_unique_path(|| candidates.next().unwrap(), |path| fs::create_dir(path))
+                .unwrap();
+        assert_eq!(path, available);
+        let owner = TempDir { path };
+        drop(owner);
+        assert!(!available.exists());
+        assert_eq!(
+            fs::read_to_string(occupied.join("sentinel")).unwrap(),
+            "untouched"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "untouched file");
+        let mut attempts = 0;
+        let err = reserve_unique_path(
+            || {
+                attempts += 1;
+                occupied.clone()
+            },
+            |path| fs::create_dir(path),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(attempts, MAX_RESERVATION_ATTEMPTS);
+        let missing = root.path().join("missing-parent");
+        assert_eq!(
+            create_unique_directory(&missing, "build")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            create_unique_directory(root.path(), "../outside")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            create_unique_directory(root.path(), "qualified build marker")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        let persistent = create_unique_directory(root.path(), "build").unwrap();
+        assert!(persistent.is_dir());
+        assert_ne!(persistent, occupied);
+    }
+
+    #[test]
+    fn automatic_result_reservation_does_not_touch_existing_result_or_sidecar() {
+        let root = TempDir::new("result-collision").unwrap();
+        for suffix in ["mat", "json"] {
+            let candidate = root.path().join(format!("existing-{suffix}"));
+            let destination = root.path().join(format!("existing-{suffix}_res.{suffix}"));
+            fs::write(&destination, "existing").unwrap();
+            let (path, mut file) = reserve_automatic_result(root.path(), candidate, "mat").unwrap();
+            use std::io::Write;
+            file.write_all(b"new").unwrap();
+            drop(file);
+            assert_ne!(path, destination);
+            assert!(path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with("_res.mat"));
+            assert_eq!(fs::read_to_string(path).unwrap(), "new");
+            assert_eq!(fs::read_to_string(destination).unwrap(), "existing");
+        }
+    }
+
+    #[test]
+    fn linearization_publishes_only_fresh_parsed_model_without_overwriting() {
+        let fixture = TempDir::new("linearize-publication").unwrap();
+        let fake_source = fixture.path.join("stand_in.rs");
+        let fake_executable = fixture.path.join(if cfg!(windows) {
+            "stand in.exe"
+        } else {
+            "stand in"
+        });
+        // Deterministic backend exercises the production script/cwd/publication
+        // boundary, not the numerical correctness of an actual OMC run.
+        fs::write(
+            &fake_source,
+            r#"
+use std::{env, fs, path::PathBuf, process};
+fn main() {
+    let arg = env::args().nth(1).unwrap();
+    if arg == "--version" { println!("Fake OMC 1.0"); return; }
+    let script = fs::read_to_string(arg).unwrap();
+    let cwd = script.lines().filter_map(|line|
+        line.strip_prefix("cd(\"").and_then(|line| line.strip_suffix("\");"))
+    ).last().unwrap().replace("\\\\", "\\").replace("\\\"", "\"");
+    let cwd = PathBuf::from(cwd);
+    fs::write(env::current_exe().unwrap().with_file_name("last-stage"), cwd.to_string_lossy().as_bytes()).unwrap();
+    if script.contains("linearize(Missing,") { return; }
+    let model = if script.contains("linearize(Malformed,") {
+        "not a valid linear model"
+    } else {
+        "model Linearized\nparameter Integer n = 1;\nparameter Integer m = 0;\nparameter Integer p = 0;\nparameter Real A[1,1] = [-1];\nparameter Real B[1,0] = zeros(1,0);\nparameter Real C[0,1] = zeros(0,1);\nparameter Real D[0,0] = zeros(0,0);\nend Linearized;\n"
+    };
+    let name = if script.contains("linearize(Alternate,") {
+        "linear_Alternate.mo"
+    } else {
+        "linearized_model.mo"
+    };
+    fs::write(cwd.join(name), model).unwrap();
+    if script.contains("linearize(Ambiguous,") {
+        fs::write(cwd.join("linear_Ambiguous.mo"), model).unwrap();
+    }
+    #[cfg(unix)]
+    if script.contains("linearize(Symlink,") {
+        fs::remove_file(cwd.join(name)).unwrap();
+        std::os::unix::fs::symlink("absent", cwd.join(name)).unwrap();
+    }
+    fs::write(cwd.join("incidental.c"), "private scratch").unwrap();
+    if script.contains("linearize(Failure,") { process::exit(7); }
+}
+"#,
+        )
+        .unwrap();
+        assert!(Command::new("rustc")
+            .args([
+                "--edition=2021",
+                fake_source.to_str().unwrap(),
+                "-o",
+                fake_executable.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success());
+        let omc = Omc::with_executable(fake_executable);
+        let output = fixture.path.join("output with spaces");
+        fs::create_dir(&output).unwrap();
+        let source = output.join("linearized_model.mo");
+        let original = b"model Original\n Real x;\nequation der(x)=-x;\nend Original;\n";
+        fs::write(&source, original).unwrap();
+        let sentinel = output.join("unrelated.txt");
+        fs::write(&sentinel, "sentinel").unwrap();
+
+        let assert_stage_cleaned = || {
+            let stage = PathBuf::from(fs::read_to_string(fixture.path.join("last-stage")).unwrap());
+            assert_ne!(stage, output.canonicalize().unwrap());
+            assert!(!stage.exists(), "private stage remains: {stage:?}");
+        };
+        // Even if the backend writes a result before failing, or writes no
+        // result at all, the original source and unrelated files survive.
+        for class in ["Failure", "Missing", "Malformed", "Ambiguous", "Success"] {
+            let result =
+                omc.linearize_with_sources(std::slice::from_ref(&source), &[], class, 0.0, &output);
+            assert!(result.is_err(), "{class}: {result:?}");
+            if class == "Success" {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("without overwriting"));
+            }
+            assert_eq!(fs::read(&source).unwrap(), original);
+            assert_eq!(fs::read_to_string(&sentinel).unwrap(), "sentinel");
+            assert_eq!(fs::read_dir(&output).unwrap().count(), 2);
+            assert_stage_cleaned();
+        }
+        #[cfg(unix)]
+        {
+            assert!(omc
+                .linearize_with_sources(std::slice::from_ref(&source), &[], "Symlink", 0.0, &output)
+                .is_err());
+            assert_eq!(fs::read(&source).unwrap(), original);
+            assert_stage_cleaned();
+        }
+        // Both backend filename conventions work, and the report/file
+        // contain the same numeric result parsed from the fresh stage.
+        for (class, filename) in [
+            ("Success", "linearized_model.mo"),
+            ("Alternate", "linear_Alternate.mo"),
+        ] {
+            let fresh = fixture.path.join(class);
+            let linear = omc
+                .linearize_with_sources(std::slice::from_ref(&source), &[], class, 0.0, &fresh)
+                .unwrap();
+            assert_eq!(linear.file, fresh.canonicalize().unwrap().join(filename));
+            assert_eq!(linear.model.a, vec![vec![-1.0]]);
+            let bytes = fs::read(&linear.file).unwrap();
+            assert_eq!(
+                linear::parse_linear_model(std::str::from_utf8(&bytes).unwrap()).unwrap(),
+                linear.model
+            );
+            assert_eq!(fs::read_dir(&fresh).unwrap().count(), 1);
+            let repeated =
+                omc.linearize_with_sources(std::slice::from_ref(&source), &[], class, 0.0, &fresh);
+            assert!(repeated.is_err());
+            assert_eq!(fs::read(&linear.file).unwrap(), bytes);
+            assert_stage_cleaned();
+        }
+        // An alternative filename may be emitted alongside a previously
+        // existing, unrelated model; neither candidate is deleted.
+        let linear = omc
+            .linearize_with_sources(
+                std::slice::from_ref(&source),
+                &[],
+                "Alternate",
+                0.0,
+                &output,
+            )
+            .unwrap();
+        assert_eq!(
+            linear.file,
+            output.canonicalize().unwrap().join("linear_Alternate.mo")
+        );
+        assert_eq!(fs::read(&source).unwrap(), original);
+        assert_stage_cleaned();
+    }
+
+    #[test]
+    fn linear_model_atomic_publication_preserves_existing_entries_and_write_failures() {
+        let root = TempDir::new("linear-publication-failure").unwrap();
+        let destination = root.path.join("linearized_model.mo");
+        let unrelated = root.path.join("original.mo");
+        fs::write(&unrelated, b"untouched").unwrap();
+        let name = destination.file_name().unwrap();
+        let failure = publish_linear_model(&root.path, name, b"complete model", |path, _| {
+            assert!(!destination.exists(), "partial output became visible");
+            fs::write(path, b"partial")?;
+            Err(io::Error::other("injected write failure"))
+        });
+        assert!(failure.is_err());
+        assert!(!destination.exists());
+        assert_eq!(fs::read_dir(&root.path).unwrap().count(), 1);
+        let publish = || {
+            publish_linear_model(&root.path, name, b"complete model", |path, bytes| {
+                fs::write(path, bytes)
+            })
+        };
+        fs::hard_link(&unrelated, &destination).unwrap();
+        assert!(publish().is_err());
+        assert_eq!(fs::read(&destination).unwrap(), b"untouched");
+        fs::remove_file(&destination).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&unrelated, &destination).unwrap();
+            assert!(publish().is_err());
+            assert_eq!(fs::read(&destination).unwrap(), b"untouched");
+            fs::remove_file(&destination).unwrap();
+            std::os::unix::fs::symlink(root.path.join("missing.mo"), &destination).unwrap();
+            assert!(publish().is_err());
+            assert!(fs::symlink_metadata(&destination)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert!(!destination.exists());
+            fs::remove_file(&destination).unwrap();
+        }
+        fs::create_dir(&destination).unwrap();
+        assert!(publish().is_err());
+        assert!(destination.is_dir());
+        fs::remove_dir(&destination).unwrap();
+        let result = publish().unwrap();
+        assert_eq!(result, root.path.canonicalize().unwrap().join(name));
+        assert_eq!(fs::read(&destination).unwrap(), b"complete model");
+        assert_eq!(fs::read(&unrelated).unwrap(), b"untouched");
+        assert_eq!(fs::read_dir(&root.path).unwrap().count(), 2);
     }
 
     #[test]
@@ -2150,6 +3564,27 @@ fn main() {
         let mos = PathBuf::from(fs::read_to_string(&log).unwrap());
         assert!(!mos.exists());
         assert!(!mos.parent().unwrap().exists());
+
+        // Concurrent real query entry points each use their own scratch script
+        // and working directory, even when requests start together.
+        let paths = std::thread::scope(|scope| {
+            let handles = (0..8)
+                .map(|i| {
+                    let omc = &omc;
+                    scope.spawn(move || {
+                        let marker = format!("print({i});");
+                        let result = omc.run_query_script(&marker).unwrap();
+                        assert!(result.output.contains(&marker));
+                        result.output.lines().next().unwrap().to_owned()
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<std::collections::HashSet<_>>()
+        });
+        assert_eq!(paths.len(), 8);
 
         env::set_var("OMOLA_FAKE_MODE", "exit");
         let failed_run = omc.run_script("print(2);");

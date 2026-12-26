@@ -1,0 +1,186 @@
+{
+  "schema_version": 1,
+  "scope": "D10/D11 result and trajectory evidence; input for the future D01 matrix, not a global compatibility scorecard",
+  "matrix_owner_issue": 181,
+  "reference_target": {
+    "product": "Dymola",
+    "version": "2026x Refresh 1",
+    "platform": "Windows",
+    "native_measurement_status": "not_measured",
+    "options": "not inventoried"
+  },
+  "status_vocabulary": {
+    "verified": "The explicitly named Omola operation was observed under the declared environment.",
+    "candidate": "Not merged or formal CI incomplete; local evidence does not establish released support.",
+    "not_measured": "No comparable reference environment or data has been measured.",
+    "not_supported": "The listed feature has no implemented compatible route in the measured scope."
+  },
+  "evidence": [
+    {
+      "id": "D10-omc-mat-csv",
+      "issue": 190,
+      "status": "verified",
+      "native_dymola": "not_measured",
+      "formats": [
+        "OpenModelica MAT v4 Atrajectory 1.1",
+        "Omola CSV"
+      ],
+      "implementation": [
+        "crates/omola-core/src/mat.rs",
+        "crates/omola-cli/src/results.rs"
+      ],
+      "test": {
+        "path": "crates/omola-cli/tests/mat_csv_precision.rs",
+        "name": "omc_mat_export_preserves_exact_samples_and_event_multiplicity",
+        "command": "cargo test -p omola --test mat_csv_precision -- --ignored"
+      },
+      "environment": "Linux CI, OpenModelica 1.27.1, original Omola BouncingBall model; Windows integration and ordinary Linux/Windows checks also passed, not asserted to run the named ignored regression",
+      "ci": {
+        "pr": 211,
+        "head_sha": "2992530cef42d98b15a88b19933ddd5633664406",
+        "run_url": "https://github.com/tetsuji16/Omola/actions/runs/51391155409",
+        "named_test_job_url": "https://github.com/tetsuji16/Omola/actions/runs/51391155409/job/158785843717"
+      },
+      "oracle": "Stored MAT samples are compared bitwise with parsed CSV time, velocity, height, restitution and gravity. The fixture asserts at least one repeated timestamp with a velocity sign-changing bounce.",
+      "limits": [
+        "Not a Dymola-produced file or Dymola read/write roundtrip.",
+        "CSV does not carry units, descriptions, alias metadata or parameter flags."
+      ]
+    },
+    {
+      "id": "D10-mat-backed-dsres",
+      "issue": 190,
+      "status": "verified",
+      "native_dymola": "not_measured",
+      "formats": [
+        "MAT v4 Atrajectory 1.1 payload with .dsres suffix"
+      ],
+      "implementation": [
+        "crates/omola-core/src/mat.rs",
+        "crates/omola-cli/src/results.rs"
+      ],
+      "test": {
+        "path": "crates/omola-cli/tests/mat_csv_precision.rs",
+        "name": "dsres_suffix_dispatches_by_mat_content_across_result_commands",
+        "command": "cargo test -p omola --test mat_csv_precision dsres_suffix_dispatches_by_mat_content_across_result_commands"
+      },
+      "environment": "Linux and Windows workspace CI; additionally Linux local SciPy 1.17 MAT v4 producer and independent Python CSV reader",
+      "ci": {
+        "pr": 211,
+        "head_sha": "2992530cef42d98b15a88b19933ddd5633664406",
+        "run_url": "https://github.com/tetsuji16/Omola/actions/runs/51391155409"
+      },
+      "oracle": "Native MAT-backed .dsres inspect, export and plot succeed; non-MAT content with .dsres suffix is rejected without output. Independent SciPy fixtures in binTrans and binNormal layouts recovered four rows and five CSV columns bitwise, including signed signal and parameter aliases and repeated event time.",
+      "limits": [
+        "The independent SciPy check was a local synthetic-data cross-check, not an upstream Dymola file fixture.",
+        "Suffix recognition is not general DSRES decoding."
+      ]
+    },
+    {
+      "id": "D11-native-query",
+      "issue": 191,
+      "status": "verified",
+      "native_dymola": "not_measured",
+      "formats": [
+        "MAT v4 Atrajectory 1.1",
+        "MAT-backed .dsres",
+        "Omola CSV"
+      ],
+      "implementation": [
+        "crates/omola-core/src/mat.rs",
+        "crates/omola-cli/src/results.rs"
+      ],
+      "test": {
+        "path": "crates/omola-cli/tests/mat_csv_precision.rs",
+        "names": [
+          "query_preserves_event_rows_and_uses_explicit_event_side",
+          "omc_mat_export_preserves_exact_samples_and_event_multiplicity"
+        ],
+        "commands": [
+          "cargo test -p omola --test mat_csv_precision",
+          "cargo test -p omola --test mat_csv_precision -- --ignored"
+        ]
+      },
+      "environment": "Linux/Windows workspace CI; native OpenModelica 1.27.1 Linux integration; Rust 1.100.1 CI",
+      "ci": {
+        "pr": 213,
+        "head_sha": "1d6c43c3b395ca1263de2e776b514801c3a04ba3",
+        "run_url": "https://github.com/tetsuji16/Omola/actions/runs/51413480528",
+        "named_test_job_url": "https://github.com/tetsuji16/Omola/actions/runs/51413480528/job/158863425940"
+      },
+      "oracle": "Literal expected samples in all three formats cover inclusive range retaining three equal-time rows, linear/hold interpolation, both exact event sides, invalid query and API MAT write/read equality with time and parameter flag. Real OMC BouncingBall event queries on MAT and its exported CSV match stored first/last event values.",
+      "limits": [
+        "Omola results query and Rust TrajectoryResult APIs only; not Dymola readTrajectory scripting signature or semantic equivalence.",
+        "No inferred discrete/continuous metadata; users choose interpolation and event side.",
+        "Extrapolation is rejected."
+      ]
+    },
+    {
+      "id": "D11-gui-query",
+      "issue": 191,
+      "status": "verified",
+      "native_dymola": "not_measured",
+      "formats": [
+        "MAT v4 Atrajectory 1.1",
+        "MAT-backed .dsres",
+        "Omola CSV"
+      ],
+      "implementation": [
+        "crates/omola-gui/src/app/dialogs.rs",
+        "crates/omola-gui/src/ui/dialogs.rs"
+      ],
+      "test": {
+        "path": "crates/omola-gui/src/app/tests.rs",
+        "name": "query_csv_captures_result_selection_and_preserves_events_across_file_formats",
+        "command": "cargo test -p omola-gui query_csv_captures_result_selection_and_preserves_events_across_file_formats",
+        "additional_test": {
+          "path": "crates/omola-gui/src/backend/tests.rs",
+          "name": "simulate_bouncing_ball_with_real_omc",
+          "command": "cargo test -p omola-gui -- --ignored --test-threads=1 simulate_bouncing_ball_with_real_omc"
+        }
+      },
+      "environment": "Linux/Windows workspace CI on Rust 1.100.1; Linux real OpenModelica 1.27.1 GUI backend integration. Local Linux Rust 1.95.0 headless application-state suite: 262 passed, 0 failed, 15 ignored.",
+      "oracle": "Literal expected CSV values from three actual input files; GUI query submit and chooser-state path freezes bytes before save, including closed source, cancellation, overwrite refusal, invalid extension, missing parent and mixed runs. Linux real OMC BouncingBall GUI-worker test independently locates the first/last samples of a repeated event timestamp, then queries the actual MAT result and the GUI-produced/reopened CSV; exact velocity bits match both stored event sides.",
+      "limits": [
+        "Physical native GUI and file chooser operation not measured; GUI application-state and actual OMC backend paths were tested.",
+        "Native Dymola reference dataset/runtime and cross-tool readTrajectory compatibility not measured."
+      ],
+      "ci": {
+        "pr": 214,
+        "head_sha": "ad716fa86fc4a64548182561033dd0938a89a453",
+        "merge_sha": "f6ab35609c4400cb6bfe135170040370d98292a5",
+        "run_url": "https://github.com/tetsuji16/Omola/actions/runs/51416752197",
+        "named_test_job_url": "https://github.com/tetsuji16/Omola/actions/runs/51416752197/job/158874665316"
+      }
+    }
+  ],
+  "remaining": [
+    {
+      "issue": 190,
+      "item": "Dymola-produced MAT/DSRES and text result, initial-values artifacts with reference provenance; native metadata/units/aliases preservation and roundtrip",
+      "status": "not_measured"
+    },
+    {
+      "issue": 190,
+      "item": "Arbitrary proprietary DSRES payloads and Dymola Atrajectory 1.0 layouts",
+      "status": "not_supported"
+    },
+    {
+      "issue": 191,
+      "item": "Dymola readTrajectory family signatures, interpolation semantics, same native reference data across GUI/CLI/API",
+      "status": "not_measured"
+    },
+    {
+      "issue": 191,
+      "item": "Native Dymola readTrajectory bridge",
+      "status": "not_supported"
+    }
+  ],
+  "related_documents": [
+    "docs/result-artifacts.md",
+    "docs/dymola-scripting-bridge.md",
+    "docs/release-gates.toml",
+    "tests/compat/manifest.toml"
+  ],
+  "notes": "Existing release gates and OMEdit evidence retain their own scope. No total coverage score or overall Dymola claim follows from this evidence. D01 (#181) owns the eventual versioned global matrix. Issue #191 was closed on GitHub after PR #213; its status is not evidence that all native Dymola or global matrix completion criteria have been met."
+}

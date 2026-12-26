@@ -1,0 +1,47 @@
+schema_version = 2
+name = "D12: stiff and index-one DAE analytic references"
+modelica_spec_version = "3.6"
+
+[[fixtures]]
+id = "stiff-tracking"
+model = "StiffTracking.mo"
+class = "StiffTracking"
+operation = "simulate"
+expected = "pass"
+feature_tags = ["numerical.stiff"]
+provenance = "Original Omola model; golden values are the closed-form solution (see README.md)"
+license = "MIT"
+omc_version_prefix = "OpenModelica 1.27."
+libraries = []
+solver = "dassl"
+stop_time = 1.0
+
+[fixtures.comparison]
+golden_csv = "StiffTracking.csv"
+variables = ["slow", "fast"]
+time_alignment = "interpolate"
+units = { slow = "1", fast = "1" }
+absolute_tolerance = 1e-5
+relative_tolerance = 1e-5
+
+[[fixtures]]
+id = "nonlinear-constraint"
+model = "NonlinearConstraint.mo"
+class = "NonlinearConstraint"
+operation = "simulate"
+expected = "pass"
+feature_tags = ["numerical.dae"]
+provenance = "Original Omola model; golden values are the closed-form solution (see README.md)"
+license = "MIT"
+omc_version_prefix = "OpenModelica 1.27."
+libraries = []
+solver = "dassl"
+stop_time = 1.0
+
+[fixtures.comparison]
+golden_csv = "NonlinearConstraint.csv"
+variables = ["x", "z"]
+time_alignment = "interpolate"
+units = { x = "1", z = "1" }
+absolute_tolerance = 1e-5
+relative_tolerance = 1e-5

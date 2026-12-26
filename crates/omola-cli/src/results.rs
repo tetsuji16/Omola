@@ -22,11 +22,71 @@ pub struct RunMetadata {
     parameters: Vec<String>,
     /// Dymola `initialNames`/`initialValues` start values applied with `-override`.
     initial: Vec<String>,
+    /// Values actually observed at the first stored MAT sample, not echoed inputs.
+    override_observations: Vec<OverrideObservation>,
     output_result_file: String,
     /// File name of `output_result_file`, which is `NAME.mat`/`NAME.csv` for `--result-file`.
     result_file_name: String,
     solver_settings: String,
     units: String,
+}
+
+#[derive(Debug, Serialize)]
+struct OverrideObservation {
+    name: String,
+    kind: &'static str,
+    requested: String,
+    observed_value: Option<f64>,
+    observed_time: Option<f64>,
+    source: &'static str,
+}
+
+fn observe_overrides(
+    path: &Path,
+    parameters: &[(String, String)],
+    initial: &[(String, String)],
+) -> Vec<OverrideObservation> {
+    if parameters.is_empty() && initial.is_empty() {
+        return Vec::new();
+    }
+    let names: Vec<String> = parameters
+        .iter()
+        .chain(initial)
+        .map(|(name, _)| name.clone())
+        .collect();
+    let trajectory = match extension(path).as_deref() {
+        Some("mat" | "dsres") => omola_core::mat::read_first_samples_file(path, &names).ok(),
+        _ => None,
+    };
+    parameters
+        .iter()
+        .map(|pair| ("parameter", pair))
+        .chain(initial.iter().map(|pair| ("initial", pair)))
+        .map(|(kind, (name, requested))| {
+            let sample = trajectory.as_ref().and_then(|data| {
+                if data.variables.iter().filter(|v| v.name == "time").count() != 1
+                    || data.variables.iter().filter(|v| v.name == *name).count() != 1
+                {
+                    return None;
+                }
+                let t = *data.time.first()?;
+                let v = *data.series(name)?.first()?;
+                (t.is_finite() && v.is_finite()).then_some((t, v))
+            });
+            OverrideObservation {
+                name: name.clone(),
+                kind,
+                requested: requested.clone(),
+                observed_value: sample.map(|(_, v)| v),
+                observed_time: sample.map(|(t, _)| t),
+                source: if sample.is_some() {
+                    "mat_first_stored_sample"
+                } else {
+                    "unavailable"
+                },
+            }
+        })
+        .collect()
 }
 
 pub fn write_run_metadata(
@@ -71,6 +131,7 @@ pub fn write_run_metadata(
             .iter()
             .map(|(name, value)| format!("{name}={value}"))
             .collect(),
+        override_observations: observe_overrides(result_path, parameters, initial),
         output_result_file: result_path.display().to_string(),
         result_file_name: result_path
             .file_name()
@@ -105,6 +166,10 @@ pub fn run(args: &[String]) -> Result<String, BackendError> {
     match command {
         "inspect" if args.len() == 2 => inspect(Path::new(&args[1])),
         "export-csv" => export_csv(&args[1..]),
+        "scalar-start" if args.len() == 4 && args[2] == "--variables" => {
+            scalar_start(Path::new(&args[1]), &args[3])
+        }
+        "query" => query(&args[1..]),
         "plot" => plot(&args[1..]),
         _ => Err(usage()),
     }
@@ -120,11 +185,17 @@ pub(crate) fn inspect(path: &Path) -> Result<String, BackendError> {
     match extension(path).as_deref() {
         Some("csv") => inspect_csv(path),
         Some("mat") => inspect_omc_mat(path),
-        Some("dsres") => Err(BackendError::InvalidInput(
-            "unsupported result format `.dsres`: Dymola DSRES decoding is not implemented".into(),
-        )),
+        Some("dsres") => {
+            let data = omola_core::mat::read_trajectory_file(path)
+                .map_err(|err| BackendError::InvalidInput(format!("{}: {err}", path.display())))?;
+            let variables = data.variables.iter().map(|var| var.name.as_str()).collect::<Vec<_>>();
+            Ok(format!(
+                "Format: MAT v4 Atrajectory 1.1\nFile: {}\nRows: {}\nVariables: {}\n",
+                path.display(), data.time.len(), variables.join(", ")
+            ))
+        }
         Some(other) => Err(BackendError::InvalidInput(format!(
-            "unsupported or ambiguous result format `.{other}`; supported inputs are OMC `.mat` and Omola CSV"
+            "unsupported or ambiguous result format `.{other}`; supported inputs are `.mat`, MAT-backed `.dsres`, and Omola CSV"
         ))),
         None => Err(BackendError::InvalidInput(
             "result file has no extension; format is ambiguous (expected .csv or .mat)".into(),
@@ -193,9 +264,10 @@ fn export_csv(args: &[String]) -> Result<String, BackendError> {
         return Err(usage());
     }
     let source = PathBuf::from(&args[0]);
-    if extension(&source).as_deref() != Some("mat") {
+    let is_dsres = extension(&source).as_deref() == Some("dsres");
+    if !is_dsres && extension(&source).as_deref() != Some("mat") {
         return Err(BackendError::InvalidInput(
-            "CSV export currently requires an OpenModelica `.mat` result; DSRES and CSV re-export are not supported".into(),
+            "CSV export requires a .mat or MAT-backed .dsres trajectory".into(),
         ));
     }
     if !source.is_file() {
@@ -240,25 +312,43 @@ fn export_csv(args: &[String]) -> Result<String, BackendError> {
         )));
     }
 
-    let omc = Omc::discover()?;
-    let source_path = modelica_string(&source.canonicalize()?.to_string_lossy());
-    let available = read_mat_variables(&omc, &source_path)?;
-    for variable in &variables {
-        if !available.iter().any(|found| found == variable) {
-            return Err(BackendError::InvalidInput(format!(
-                "result variable `{variable}` is missing from {}",
-                source.display()
-            )));
-        }
-    }
-    let row_count = read_mat_rows(&omc, &source_path, &variables)?;
     let mut csv = String::new();
     let mut headers = vec!["time".to_owned()];
     headers.extend(variables.iter().cloned());
     write_csv_record(&mut csv, &headers);
-    for row in &row_count {
-        write_csv_record(&mut csv, row);
-    }
+    let trajectory = omola_core::mat::read_selected_trajectory_file(&source, &variables);
+    let (row_count, method) = match trajectory {
+        Ok(trajectory) => (
+            write_native_trajectory_rows(&mut csv, &source, &variables, &trajectory)?,
+            "Native MAT decoding preserves stored sample precision",
+        ),
+        Err(err) if is_dsres => {
+            return Err(BackendError::InvalidInput(format!(
+                "{}: {err}",
+                source.display()
+            )));
+        }
+        Err(_) => {
+            // Preserve the existing compatibility path for MAT layouts the native
+            // reader cannot decode, including any additional layouts OMC accepts.
+            let omc = Omc::discover()?;
+            let source_path = modelica_string(&source.canonicalize()?.to_string_lossy());
+            let available = read_mat_variables(&omc, &source_path)?;
+            for variable in &variables {
+                if !available.iter().any(|found| found == variable) {
+                    return Err(missing_variable(&source, variable));
+                }
+            }
+            let rows = read_mat_rows(&omc, &source_path, &variables)?;
+            for row in &rows {
+                write_csv_record(&mut csv, row);
+            }
+            (
+                rows.len(),
+                "OpenModelica fallback may round stored sample values",
+            )
+        }
+    };
     let parent = destination.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|error| {
         BackendError::InvalidInput(format!(
@@ -278,11 +368,183 @@ fn export_csv(args: &[String]) -> Result<String, BackendError> {
         })?;
     file.write_all(csv.as_bytes()).map_err(BackendError::Io)?;
     Ok(format!(
-        "Exported {} rows and {} variables to {}\nUnits: not available from this OMC export path; variable names and time are preserved\n",
-        row_count.len(),
+        "Exported {row_count} rows and {} variables to {}\n{method}. Units are not available in CSV.\n",
         variables.len(),
         destination.display()
     ))
+}
+
+fn missing_variable(source: &Path, variable: &str) -> BackendError {
+    BackendError::InvalidInput(format!(
+        "result variable `{variable}` is missing from {}",
+        source.display()
+    ))
+}
+
+fn write_native_trajectory_rows(
+    csv: &mut String,
+    source: &Path,
+    variables: &[String],
+    trajectory: &omola_core::mat::TrajectoryResult,
+) -> Result<usize, BackendError> {
+    if trajectory.time.is_empty() {
+        return Err(BackendError::InvalidInput(
+            "MAT trajectory has no samples".into(),
+        ));
+    }
+    validate_time_values(trajectory.time.iter().copied()).map_err(BackendError::InvalidInput)?;
+    let series: Vec<&[f64]> = variables
+        .iter()
+        .map(|variable| {
+            trajectory
+                .series(variable)
+                .ok_or_else(|| missing_variable(source, variable))
+        })
+        .collect::<Result<_, _>>()?;
+    let rows = trajectory.time.len();
+    for (&values, variable) in series.iter().zip(variables) {
+        if values.len() != rows || values.iter().any(|value| !value.is_finite()) {
+            return Err(BackendError::InvalidInput(format!(
+                "result variable `{variable}` must have a finite value at each time sample"
+            )));
+        }
+    }
+    for (index, time) in trajectory.time.iter().enumerate() {
+        let row: Vec<String> = std::iter::once(*time)
+            .chain(series.iter().map(|values| values[index]))
+            .map(|value| format!("{value:.17e}"))
+            .collect();
+        write_csv_record(csv, &row);
+    }
+    Ok(rows)
+}
+
+/// Export explicitly selected observed scalars, not an integrator checkpoint.
+fn scalar_start(source: &Path, names: &str) -> Result<String, BackendError> {
+    use omola_core::mat::{self, EventSide, Interpolation};
+    let names: Vec<String> = names.split(',').map(str::to_owned).collect();
+    let data = match extension(source).as_deref() {
+        Some("mat" | "dsres") => mat::read_scalar_start_file(source, &names),
+        Some("csv") => mat::read_csv_trajectory_file(source),
+        _ => return Err(usage()),
+    }
+    .map_err(|error| BackendError::InvalidInput(error.to_string()))?;
+    let time = *data
+        .time
+        .last()
+        .ok_or_else(|| BackendError::InvalidInput("no final sample".into()))?;
+    // Reject an ambiguous terminal event instead of silently guessing which
+    // side constitutes the requested restart. Identical selected values are OK.
+    let after = data
+        .sample_at(&names, &[time], EventSide::After, Interpolation::Hold)
+        .map_err(|error| BackendError::InvalidInput(error.to_string()))?;
+    let first = data.time.partition_point(|&t| t < time);
+    let mut initial = Vec::new();
+    for name in &names {
+        let index = after.index_of(name).expect("validated by sample_at");
+        if after.variables[index].is_parameter {
+            return Err(BackendError::InvalidInput(format!(
+                "parameter `{name}` is not a state start value"
+            )));
+        }
+        let value = after.values[index][0];
+        if data.series(name).expect("validated by sample_at")[first..]
+            .iter()
+            .any(|v| v.to_bits() != value.to_bits())
+        {
+            return Err(BackendError::InvalidInput(format!(
+                "ambiguous final event for `{name}`: terminal samples differ"
+            )));
+        }
+        initial.push((name.clone(), value.to_string()));
+    }
+    omola_core::validate_numeric_overrides(&initial, "start value")?;
+    let overrides = initial
+        .iter()
+        .map(|(n, v)| format!("{n}={v}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    Ok(serde_json::json!({"kind":"explicit-scalar-starts","start_time":time.to_string(),"initial":overrides}).to_string())
+}
+
+/// Query native trajectories without the lossy OMC textual fallback.
+fn query(args: &[String]) -> Result<String, BackendError> {
+    use omola_core::mat::{self, EventSide, Interpolation};
+    if ![7, 9, 11].contains(&args.len()) {
+        return Err(usage());
+    }
+    let source = Path::new(&args[0]);
+    if args[1] != "--variables" || args[3] != "--output" {
+        return Err(usage());
+    }
+    let names = args[2].split(',').map(str::to_owned).collect::<Vec<_>>();
+    let output = Path::new(&args[4]);
+    if extension(output).as_deref() != Some("csv") {
+        return Err(BackendError::InvalidInput(
+            "query output must use .csv".into(),
+        ));
+    }
+    let data = match extension(source).as_deref() {
+        Some("mat" | "dsres") => mat::read_selected_trajectory_file(source, &names),
+        Some("csv") => mat::read_csv_trajectory_file(source),
+        _ => return Err(usage()),
+    }
+    .map_err(|e| BackendError::InvalidInput(e.to_string()))?;
+    let parse_times = |raw: &str| {
+        raw.split(',')
+            .map(|s| {
+                s.parse::<f64>()
+                    .map_err(|_| BackendError::InvalidInput(format!("invalid time `{s}`")))
+            })
+            .collect::<Result<Vec<_>, _>>()
+    };
+    // --range consumes two inclusive endpoints; --at requires an event side.
+    let result = match args.get(5).map(String::as_str) {
+        Some("--range") if args.len() == 7 => {
+            let t = parse_times(&args[6])?;
+            if t.len() != 2 {
+                return Err(usage());
+            }
+            data.window(&names, t[0], t[1])
+        }
+        Some("--at") if (args.len() == 9 || args.len() == 11) && args[7] == "--event-side" => {
+            let side = match args[8].as_str() {
+                "before" => EventSide::Before,
+                "after" => EventSide::After,
+                _ => return Err(usage()),
+            };
+            let interpolation = match args.get(9..).unwrap_or(&[]) {
+                [] => Interpolation::Linear,
+                [option, mode] if option == "--interpolation" && mode == "linear" => {
+                    Interpolation::Linear
+                }
+                [option, mode] if option == "--interpolation" && mode == "hold" => {
+                    Interpolation::Hold
+                }
+                _ => return Err(usage()),
+            };
+            data.sample_at(&names, &parse_times(&args[6])?, side, interpolation)
+        }
+        _ => return Err(usage()),
+    }
+    .map_err(|e| BackendError::InvalidInput(e.to_string()))?;
+    let mut csv = String::new();
+    let mut headers = vec!["time".to_owned()];
+    headers.extend(names.iter().cloned());
+    write_csv_record(&mut csv, &headers);
+    let count = write_native_trajectory_rows(&mut csv, source, &names, &result)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(output)
+        .map_err(|e| {
+            BackendError::InvalidInput(format!(
+                "cannot create query output {}: {e}",
+                output.display()
+            ))
+        })?;
+    file.write_all(csv.as_bytes())?;
+    Ok(format!("Exported {count} rows to {}\n", output.display()))
 }
 
 fn read_mat_variables(omc: &Omc, source: &str) -> Result<Vec<String>, BackendError> {
@@ -577,11 +839,11 @@ pub(crate) fn plot_to_svg(
         )));
     }
     let read = match extension(source).as_deref() {
-        Some("mat") => omola_core::mat::read_trajectory_file,
+        Some("mat" | "dsres") => omola_core::mat::read_trajectory_file,
         Some("csv") => omola_core::mat::read_csv_trajectory_file,
         _ => {
             let message = format!(
-                "cannot plot {}: supported results are .mat (OpenModelica or Dymola dsres) and .csv",
+                "cannot plot {}: supported results are .mat, MAT-backed .dsres, and .csv",
                 source.display()
             );
             return Err(BackendError::InvalidInput(message));
@@ -649,7 +911,7 @@ fn now_unix_ms() -> u128 {
 
 fn usage() -> BackendError {
     BackendError::InvalidInput(
-        "usage: results inspect FILE.csv|FILE.mat | results export-csv FILE.mat --variables x,y --output FILE.csv | results plot FILE.mat|FILE.csv --variables x,y --output FILE.svg [--width PX] [--height PX]".into(),
+        "usage: results scalar-start FILE --variables x,y | results query FILE --variables x,y --output FILE.csv --range START,END | results query FILE --variables x,y --output FILE.csv --at T,T --event-side before|after [--interpolation linear|hold] | results inspect FILE.csv|FILE.mat | results export-csv FILE.mat --variables x,y --output FILE.csv | results plot FILE.mat|FILE.csv --variables x,y --output FILE.svg [--width PX] [--height PX]".into(),
     )
 }
 
@@ -680,6 +942,31 @@ mod tests {
     }
 
     #[test]
+    fn native_mat_csv_keeps_precision_and_both_event_rows() {
+        use omola_core::mat::{read_csv_trajectory, ResultVariable, TrajectoryResult};
+
+        let value = 1.2345678901234567;
+        let result = TrajectoryResult {
+            variables: vec![ResultVariable {
+                name: "state".into(),
+                description: "State".into(),
+                is_parameter: false,
+            }],
+            time: vec![0.0, 1.0, 1.0],
+            values: vec![vec![2.0, -value, value]],
+        };
+        let mut csv = "time,state\n".to_owned();
+        assert_eq!(
+            write_native_trajectory_rows(&mut csv, Path::new("in.mat"), &["state".into()], &result)
+                .unwrap(),
+            3
+        );
+        let round_trip = read_csv_trajectory(&csv).unwrap();
+        assert_eq!(round_trip.time, result.time);
+        assert_eq!(round_trip.series("state"), result.series("state"));
+    }
+
+    #[test]
     fn csv_missing_values_and_non_monotonic_time_are_rejected() {
         for invalid in ["time,x\n0,\n", "time,x\n0,1\n2,3\n1,4\n"] {
             let error = validate_csv_records(&parse_csv(invalid).unwrap()).unwrap_err();
@@ -702,6 +989,22 @@ mod tests {
         ));
         fs::create_dir(&dir).unwrap();
         let result_file = dir.join("sample_res.mat");
+        use omola_core::mat::{write_trajectory, ResultVariable, TrajectoryResult};
+        let variables = ["time", "gravity", "height"]
+            .into_iter()
+            .map(|name| ResultVariable {
+                name: name.into(),
+                description: String::new(),
+                is_parameter: name == "gravity",
+            })
+            .collect();
+        let original = write_trajectory(&TrajectoryResult {
+            variables,
+            time: vec![0.4, 0.4, 1.0],
+            values: vec![vec![0.4, 0.4, 1.0], vec![10.0; 3], vec![2.0, 3.0, 4.0]],
+        })
+        .unwrap();
+        fs::write(&result_file, &original).unwrap();
         let result = CommandResult {
             omc_version: "OpenModelica 1.27.1".into(),
             output: "simulationOptions = \"stopTime = 1.0\"".into(),
@@ -719,7 +1022,53 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(json["parameters"][0], "gravity=9.81");
         assert_eq!(json["initial"][0], "height=1.5");
+        assert_eq!(
+            json["override_observations"][0]["source"],
+            "mat_first_stored_sample"
+        );
+        assert_eq!(json["override_observations"][0]["requested"], "9.81");
+        assert_eq!(json["override_observations"][0]["observed_value"], 10.0);
+        assert_eq!(json["override_observations"][1]["kind"], "initial");
+        assert_eq!(json["override_observations"][1]["observed_value"], 2.0);
+        assert_eq!(json["override_observations"][1]["observed_time"], 0.4);
+        let old_sidecar = fs::read(&path).unwrap();
+        assert!(write_run_metadata(
+            &result,
+            Path::new("model.mo"),
+            "Demo",
+            now_unix_ms(),
+            &[],
+            &[]
+        )
+        .is_err());
+        assert_eq!(fs::read(&path).unwrap(), old_sidecar);
+        let unavailable = observe_overrides(
+            result.result_file.as_deref().unwrap(),
+            &[("absent".into(), "1".into())],
+            &[],
+        );
+        assert_eq!(unavailable[0].source, "unavailable");
+        assert!(unavailable[0].observed_value.is_none());
+        assert_eq!(
+            fs::read(result.result_file.as_deref().unwrap()).unwrap(),
+            original
+        );
         assert_eq!(json["result_file_name"], "sample_res.mat");
+        let input = [("gravity".into(), "9.81".into())];
+        let corrupted = dir.join("corrupted.mat");
+        fs::write(&corrupted, b"not a MAT file").unwrap();
+        assert_eq!(
+            observe_overrides(&corrupted, &input, &[])[0].source,
+            "unavailable"
+        );
+        let too_large = dir.join("large.mat");
+        fs::write(&too_large, &original).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&too_large).unwrap();
+        file.set_len(16 * 1024 * 1024 + 1).unwrap();
+        assert_eq!(
+            observe_overrides(&too_large, &input, &[])[0].source,
+            "unavailable"
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -3,6 +3,8 @@
 //! The GUI's Sweep Parameters dialog and `omola sweep` share these rules, so a sweep
 //! asks for the same runs, in the same order, wherever it is started.
 
+use num_bigint::{BigInt, BigUint, Sign};
+
 /// Default upper bound on the number of runs in one sweep.
 pub const DEFAULT_RUN_LIMIT: usize = 100;
 
@@ -38,9 +40,30 @@ pub fn parse_values(text: &str) -> Result<Vec<f64>, String> {
                 "the range `{text}` needs two different ends and at least 2 points"
             ));
         }
-        let step = (to - from) / (points - 1) as f64;
-        let mut values: Vec<f64> = (0..points).map(|i| from + step * i as f64).collect();
-        values[points - 1] = to;
+        // Interpolate the exact binary64 endpoints as rational numbers,
+        // rather than overflowing `to-from` or double-rounding subnormals.
+        // The denominator is at most 99 and each integer numerator is
+        // bounded by binary64's exponent range plus seven weight bits.
+        let first = binary64_units(from);
+        let last = binary64_units(to);
+        let denominator = (points - 1) as u32;
+        let mut values = Vec::with_capacity(points);
+        values.push(from);
+        for index in 1..denominator {
+            values.push(interpolate(&first, &last, index, denominator));
+        }
+        values.push(to);
+        if !values.iter().all(|v| v.is_finite())
+            || values.windows(2).any(|pair| {
+                if from < to {
+                    pair[0] >= pair[1]
+                } else {
+                    pair[0] <= pair[1]
+                }
+            })
+        {
+            return Err(format!("the range `{text}` cannot represent {points} distinct ordered binary64 points; use fewer points or wider endpoints"));
+        }
         return Ok(values);
     }
     let values = text
@@ -53,13 +76,76 @@ pub fn parse_values(text: &str) -> Result<Vec<f64>, String> {
                 .ok_or_else(|| format!("`{part}` is not a finite number"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let mut seen = values.clone();
+    finite_unique(&values).map_err(|reason| format!("`{text}` {reason}"))?;
+    Ok(values)
+}
+
+/// Represent a finite binary64 exactly as a signed integer in units of
+/// 2^-1074 (the least positive subnormal). Exponent shifts are <=2045.
+fn binary64_units(value: f64) -> BigInt {
+    debug_assert!(value.is_finite());
+    let bits = value.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as usize;
+    let fraction = bits & ((1u64 << 52) - 1);
+    let (significand, shift) = if exponent == 0 {
+        (fraction, 0)
+    } else {
+        ((1u64 << 52) | fraction, exponent - 1)
+    };
+    let sign = if value.is_sign_negative() {
+        Sign::Minus
+    } else {
+        Sign::Plus
+    };
+    BigInt::from_biguint(sign, BigUint::from(significand) << shift)
+}
+
+/// Correctly round the exact weighted rational to nearest binary64, ties
+/// to even. Divide by the unit spacing at the result's magnitude, and
+/// compare the exact remainder with half that spacing before packing bits.
+/// This also handles subnormal results and cancellation without a float
+/// intermediate or a second rounding.
+fn interpolate(from: &BigInt, to: &BigInt, index: u32, denominator: u32) -> f64 {
+    let numerator = from * (denominator - index) + to * index;
+    let negative = numerator.sign() == Sign::Minus;
+    let magnitude = numerator.magnitude();
+    let divisor = BigUint::from(denominator);
+    let integer_units = magnitude / &divisor;
+    let mut shift = integer_units.bits().saturating_sub(53) as usize;
+    let quantum = divisor << shift;
+    let digits = (magnitude / &quantum).to_u64_digits();
+    debug_assert!(digits.len() <= 1);
+    let mut significand = digits.first().copied().unwrap_or(0);
+    let doubled_remainder = (magnitude % &quantum) << 1usize;
+    if doubled_remainder > quantum || (doubled_remainder == quantum && significand & 1 != 0) {
+        significand += 1;
+    }
+    if significand == 1u64 << 53 {
+        significand >>= 1;
+        shift += 1;
+    }
+    let bits = if significand < 1u64 << 52 {
+        debug_assert_eq!(shift, 0);
+        significand
+    } else {
+        // Convex interpolation of finite endpoints cannot round above MAX.
+        debug_assert!(shift < 2046);
+        (((shift + 1) as u64) << 52) | (significand - (1u64 << 52))
+    };
+    f64::from_bits(bits | if negative { 1u64 << 63 } else { 0 })
+}
+
+fn finite_unique(values: &[f64]) -> Result<(), &'static str> {
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err("contains a non-finite value");
+    }
+    let mut seen = values.to_vec();
     seen.sort_by(f64::total_cmp);
     seen.dedup();
     if seen.len() != values.len() {
-        return Err(format!("`{text}` repeats a value"));
+        return Err("repeats a value");
     }
-    Ok(values)
+    Ok(())
 }
 
 /// Every combination of the parameters' values, the last parameter changing fastest.
@@ -80,6 +166,9 @@ pub fn combinations(
     }
     if let Some((name, _)) = parameters.iter().find(|(_, values)| values.is_empty()) {
         return Err(format!("parameter `{name}` has no values"));
+    }
+    for (name, values) in parameters {
+        finite_unique(values).map_err(|reason| format!("parameter `{name}` {reason}"))?;
     }
     let total = parameters
         .iter()
@@ -111,14 +200,18 @@ pub fn combinations(
     Ok(runs)
 }
 
-/// Short text of a sweep value (`0.7`, not `0.7000000000000001`).
+/// Short, round-trip binary64 text for labels. Ordinary values remain
+/// readable; tiny/huge values use scientific notation rather than being
+/// rounded to a different value or an impractically long fixed decimal.
 pub fn value_text(value: f64) -> String {
-    let text = format!("{value:.6}");
-    let text = text.trim_end_matches('0').trim_end_matches('.');
-    if text.is_empty() || text == "-" || text == "-0" {
-        "0".to_owned()
+    if value == 0.0 {
+        return if value.is_sign_negative() { "-0" } else { "0" }.into();
+    }
+    let magnitude = value.abs();
+    if !(1e-6..1e12).contains(&magnitude) {
+        format!("{value:e}")
     } else {
-        text.to_owned()
+        value.to_string()
     }
 }
 
@@ -151,6 +244,91 @@ mod tests {
         ] {
             let error = parse_values(text).unwrap_err();
             assert!(error.contains(message), "{text}: {error}");
+        }
+    }
+
+    #[test]
+    fn exact_binary64_ranges_preserve_extremes_subnormals_and_direction() {
+        let max = f64::MAX;
+        let min = f64::from_bits(1);
+        for (from, to, expected) in [
+            (-max, max, vec![-max, -max / 2.0, 0.0, max / 2.0, max]),
+            (max, -max, vec![max, max / 2.0, 0.0, -max / 2.0, -max]),
+            (
+                min,
+                min * 5.0,
+                vec![min, min * 2.0, min * 3.0, min * 4.0, min * 5.0],
+            ),
+            (
+                min * 5.0,
+                min,
+                vec![min * 5.0, min * 4.0, min * 3.0, min * 2.0, min],
+            ),
+            (0.0, min * 5.0, vec![0.0, min * 2.0, min * 5.0]), // halfway ties-to-even
+            (-min * 5.0, 0.0, vec![-min * 5.0, -min * 2.0, 0.0]),
+            (
+                -min * 2.0,
+                min * 2.0,
+                vec![-min * 2.0, -min, 0.0, min, min * 2.0],
+            ),
+            (-min * 2.0, min, vec![-min * 2.0, -0.0, min]),
+            (0.5, 0.9, vec![0.5, 0.7, 0.9]),
+        ] {
+            let specification = format!("{from:e}:{to:e}:{}", expected.len());
+            let actual = parse_values(&specification).unwrap();
+            assert_eq!(
+                actual.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "{specification}"
+            );
+            for value in actual {
+                assert_eq!(
+                    value_text(value).parse::<f64>().unwrap().to_bits(),
+                    value.to_bits()
+                );
+            }
+        }
+        let next = 1.0f64.next_up();
+        for specification in [
+            format!("1:{next}:3"),
+            format!("{next}:1:3"),
+            format!("0:{min:e}:3"),
+            format!("{min:e}:0:3"),
+        ] {
+            assert!(
+                parse_values(&specification)
+                    .unwrap_err()
+                    .contains("distinct ordered binary64 points"),
+                "{specification}"
+            );
+        }
+        let negative_zero = parse_values("-0:1:2").unwrap();
+        assert_eq!(negative_zero[0].to_bits(), (-0.0f64).to_bits());
+        assert_eq!(value_text(negative_zero[0]), "-0");
+        assert_eq!(value_text(0.0), "0");
+        let distinct = [1.0, next, 1.0f64.next_down(), min, -min, max, -max];
+        let labels = distinct
+            .iter()
+            .map(|&value| value_text(value))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(labels.len(), distinct.len());
+        for value in distinct {
+            assert_eq!(
+                value_text(value).parse::<f64>().unwrap().to_bits(),
+                value.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn combinations_reject_nonfinite_or_repeated_values_from_any_caller() {
+        for values in [
+            vec![0.0, -0.0],
+            vec![1.0, 1.0],
+            vec![1.0, f64::INFINITY],
+            vec![f64::NAN],
+        ] {
+            assert!(combinations(&[("p".into(), values)], 100).is_err());
         }
     }
 
@@ -192,9 +370,9 @@ mod tests {
 
     #[test]
     fn value_text_is_short() {
-        assert_eq!(value_text(0.1 + 0.2), "0.3");
+        assert_eq!(value_text(0.1 + 0.2), "0.30000000000000004");
         assert_eq!(value_text(-2.0), "-2");
-        assert_eq!(value_text(-0.0000001), "0");
+        assert_eq!(value_text(-0.0000001), "-1e-7");
         assert_eq!(value_text(10.0), "10");
     }
 }
