@@ -757,10 +757,7 @@ fn timed_discrete_clock_events_and_continuous_integral_match_analytic_trace() {
 
 fn two_state_linearization_matches_reference(model: &omola_core::linear::LinearModel) -> bool {
     let close = |a: f64, b: f64| a.is_finite() && (a - b).abs() < 2e-5;
-    if (model.n, model.m, model.p) != (2, 1, 1)
-        || model.inputs != ["u"]
-        || model.outputs != ["y"]
-    {
+    if (model.n, model.m, model.p) != (2, 1, 1) || model.inputs != ["u"] || model.outputs != ["y"] {
         return false;
     }
     let Some(i) = model.states.iter().position(|s| s == "x1") else {
@@ -817,8 +814,8 @@ fn two_state_linearization_matches_reference(model: &omola_core::linear::LinearM
     ] {
         let dr = det - w * w;
         let di = -tr * w;
-        let nr = c[0] * (-a[1][1] * b[0] + a[0][1] * b[1])
-            + c[1] * (a[1][0] * b[0] - a[0][0] * b[1]);
+        let nr =
+            c[0] * (-a[1][1] * b[0] + a[0][1] * b[1]) + c[1] * (a[1][0] * b[0] - a[0][0] * b[1]);
         let ni = w * (c[0] * b[0] + c[1] * b[1]);
         let norm = dr * dr + di * di;
         let re = d + (nr * dr + ni * di) / norm;
