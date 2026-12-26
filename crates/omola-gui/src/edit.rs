@@ -1,5 +1,7 @@
 //! Safe Modelica edit-script generation for graphical edits.
 
+mod connection_points;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum EditOp {
     SetPlacement {
@@ -25,6 +27,13 @@ pub enum EditOp {
     AddConnection {
         from: String,
         to: String,
+        points: Vec<[f64; 2]>,
+    },
+    /// Change only the points of an existing connection, preserving its source annotation.
+    RerouteConnection {
+        from: String,
+        to: String,
+        expected_points: Vec<[f64; 2]>,
         points: Vec<[f64; 2]>,
     },
     DeleteConnection {
@@ -123,6 +132,35 @@ fn is_modelica_string_literal(value: &str) -> bool {
     closed && !escaped && chars.next().is_none()
 }
 
+/// Prepare the edited source and its OMC operations as one local transaction.
+/// The source-level wire intents are consumed here; other operations keep their
+/// existing OMC route. Returning an error does not expose any partial source.
+pub fn prepare_edit(source: &str, class: &str, ops: &[EditOp]) -> Result<(String, String), String> {
+    validate(class)?;
+    // Reroute is one geometric edit, not a general source/OMC operation
+    // scheduler. Do not let a future mixed delete/rename rewrite invalidate
+    // the exact source connection identities checked here.
+    if ops
+        .iter()
+        .any(|op| matches!(op, EditOp::RerouteConnection { .. }))
+        && ops.iter().any(|op| {
+            !matches!(
+                op,
+                EditOp::SetPlacement { .. } | EditOp::RerouteConnection { .. }
+            )
+        })
+    {
+        return Err("wire reroute may only accompany a placement edit".into());
+    }
+    let edited = connection_points::prepare_source(source, class, ops)?;
+    let backend_ops: Vec<_> = ops
+        .iter()
+        .filter(|op| !matches!(op, EditOp::RerouteConnection { .. }))
+        .cloned()
+        .collect();
+    Ok((edited, edit_script(class, &backend_ops)?))
+}
+
 /// Build a checked OMC script. User strings are restricted to Modelica identifiers and expressions.
 pub fn edit_script(class: &str, ops: &[EditOp]) -> Result<String, String> {
     validate(class)?;
@@ -138,7 +176,15 @@ pub fn edit_script(class: &str, ops: &[EditOp]) -> Result<String, String> {
             } => {
                 validate(component)?;
                 validate(type_name)?;
-                (format!("updateComponent({component}, {type_name}, {class}, annotate=Placement(visible=true, transformation=transformation(origin={}, extent={}, rotation={})))", xy(*origin)?, extent(*e)?, n(*rotation)?), format!("omolaEdit{i}") )
+                (
+                    format!(
+                        "updateComponent({component}, {type_name}, {class}, annotate=Placement(visible=true, transformation=transformation(origin={}, extent={}, rotation={})))",
+                        xy(*origin)?,
+                        extent(*e)?,
+                        n(*rotation)?
+                    ),
+                    format!("omolaEdit{i}"),
+                )
             }
             EditOp::AddComponent {
                 name,
@@ -148,7 +194,14 @@ pub fn edit_script(class: &str, ops: &[EditOp]) -> Result<String, String> {
             } => {
                 validate(name)?;
                 validate(type_name)?;
-                (format!("addComponent({name}, {type_name}, {class}, annotate=Placement(visible=true, transformation=transformation(origin={}, extent={}, rotation=0)))", xy(*origin)?, extent(*e)?), format!("omolaEdit{i}") )
+                (
+                    format!(
+                        "addComponent({name}, {type_name}, {class}, annotate=Placement(visible=true, transformation=transformation(origin={}, extent={}, rotation=0)))",
+                        xy(*origin)?,
+                        extent(*e)?
+                    ),
+                    format!("omolaEdit{i}"),
+                )
             }
             EditOp::DeleteComponent { name } => {
                 validate(name)?;
@@ -183,6 +236,9 @@ pub fn edit_script(class: &str, ops: &[EditOp]) -> Result<String, String> {
                     ),
                     format!("omolaEdit{i}"),
                 )
+            }
+            EditOp::RerouteConnection { .. } => {
+                return Err("wire reroute requires source preparation".into());
             }
             EditOp::DeleteConnection { from, to } => {
                 validate(from)?;
@@ -230,7 +286,9 @@ pub fn edit_script(class: &str, ops: &[EditOp]) -> Result<String, String> {
                     return Err("experiment Tolerance and Interval must be positive".into());
                 }
                 (
-                    format!("addClassAnnotation({class}, annotate=experiment(StartTime={start}, StopTime={stop}, Tolerance={tolerance}, Interval={interval}))"),
+                    format!(
+                        "addClassAnnotation({class}, annotate=experiment(StartTime={start}, StopTime={stop}, Tolerance={tolerance}, Interval={interval}))"
+                    ),
                     format!("omolaEdit{i}"),
                 )
             }
