@@ -79,7 +79,10 @@ impl OmolaApp {
         if self.busy || self.sweep.is_some() {
             return Err("Wait for the running job to finish.".to_owned());
         }
-        let class = self.active.clone().ok_or("No model is open.")?;
+        let class = self
+            .active_class()
+            .map(str::to_owned)
+            .ok_or("No model is open.")?;
         let parameters: Vec<(String, Vec<f64>)> = parameters
             .iter()
             .map(|(name, values)| (name.trim().to_owned(), values.clone()))

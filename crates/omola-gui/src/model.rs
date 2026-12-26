@@ -7,7 +7,7 @@ use crate::text_editor::EditorState;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DocumentId(u64);
 
 impl DocumentId {
@@ -581,9 +581,72 @@ pub fn default_class(entries: &[ClassEntry]) -> Option<String> {
         .map(|e| e.qualified_name.clone())
 }
 
-fn is_identifier(token: &str) -> bool {
+/// Unquoted Modelica identifiers. A reserved keyword after a partially
+/// edited class header (e.g. "model\nend A;") is not a class name.
+pub(crate) fn is_identifier(token: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "algorithm",
+        "and",
+        "annotation",
+        "block",
+        "break",
+        "class",
+        "connect",
+        "connector",
+        "constant",
+        "der",
+        "discrete",
+        "each",
+        "else",
+        "elseif",
+        "elsewhen",
+        "encapsulated",
+        "end",
+        "enumeration",
+        "equation",
+        "expandable",
+        "extends",
+        "external",
+        "false",
+        "final",
+        "flow",
+        "for",
+        "function",
+        "if",
+        "import",
+        "impure",
+        "in",
+        "initial",
+        "inner",
+        "input",
+        "loop",
+        "model",
+        "not",
+        "operator",
+        "or",
+        "outer",
+        "output",
+        "package",
+        "parameter",
+        "partial",
+        "protected",
+        "public",
+        "pure",
+        "record",
+        "redeclare",
+        "replaceable",
+        "return",
+        "stream",
+        "then",
+        "true",
+        "type",
+        "when",
+        "while",
+        "within",
+    ];
     let mut chars = token.chars();
-    matches!(chars.next(), Some(c) if c == '_' || c.is_ascii_alphabetic())
+    !KEYWORDS.contains(&token)
+        && matches!(chars.next(), Some(c) if c == '_' || c.is_ascii_alphabetic())
         && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
@@ -593,6 +656,16 @@ fn tokenize(text: &str) -> Vec<String> {
         .into_iter()
         .map(|(token, _, _)| token)
         .collect()
+}
+
+/// Label of a model tab: the short class name, plus `*` while the document has unsaved edits.
+pub fn tab_label(qualified_name: &str, dirty: bool) -> String {
+    let name = crate::library::short_name(qualified_name);
+    if dirty {
+        format!("{name}*")
+    } else {
+        name.to_owned()
+    }
 }
 
 #[cfg(test)]

@@ -63,7 +63,7 @@ impl OmolaApp {
     }
 
     pub fn delete_selected_component(&mut self) {
-        let Some(class) = self.active.clone() else {
+        let Some(class) = self.active_class().map(str::to_owned) else {
             return;
         };
         if !self.is_user_class(&class) {
@@ -141,10 +141,7 @@ impl OmolaApp {
         if self.pending_edit.is_some() {
             return;
         }
-        let Some(class) = self.active.clone() else {
-            return;
-        };
-        let Some(doc) = self.doc_of(&class) else {
+        let Some(doc) = self.active_doc() else {
             return;
         };
         let owner = self.documents[doc].id;
@@ -178,12 +175,14 @@ impl OmolaApp {
         self.clear_diagram_interaction();
         self.documents[doc].text = replacement;
         self.user_text_changed(doc);
-        self.model_diagrams.remove(&class);
-        self.icons.remove(&class);
-        self.forget_instance(&class);
-        self.request_diagram(&class);
-        self.request_icon(&class);
-        self.request_components(&class);
+        if let Some(class) = self.active_class().map(str::to_owned) {
+            self.model_diagrams.remove(&class);
+            self.icons.remove(&class);
+            self.forget_instance(&class);
+            self.request_diagram(&class);
+            self.request_icon(&class);
+            self.request_components(&class);
+        }
     }
 
     pub(super) fn handle_model_edited_event(&mut self, event: Event) {
@@ -208,7 +207,7 @@ impl OmolaApp {
             .documents
             .iter()
             .position(|doc| doc.id == pending.document_id);
-        if self.active.as_deref() == Some(&class) && self.active_doc() == owner && owner.is_some() {
+        if self.active_class() == Some(&class) && self.active_doc() == owner && owner.is_some() {
             self.pending_placement = None;
         }
         match result {
@@ -243,8 +242,7 @@ impl OmolaApp {
                         self.record_undo_snapshot(doc, old_text);
                         self.documents[doc].text = updated;
                         self.user_text_changed(doc);
-                        if self.active.as_deref() == Some(&class) && self.active_doc() == Some(doc)
-                        {
+                        if self.active_class() == Some(&class) && self.active_doc() == Some(doc) {
                             self.selected_connection = None;
                             if let Some((old, new)) = pending.rename_selection {
                                 if self.selected_component.as_deref() == Some(&old) {

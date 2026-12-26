@@ -3,7 +3,7 @@
 use super::widgets::{
     flat_tab, model_tab_close_rect, model_tab_label_rect, model_tab_width, paint_icon,
 };
-use crate::app::{Layer, Loadable, OmolaApp, PlotSignal};
+use crate::app::{Layer, Loadable, ModelTarget, OmolaApp, PlotSignal};
 use crate::text_editor::{
     draw_owned_text_editor, draw_readonly_text_editor, lines_for_file, EditAdmission,
     NamespaceValidator,
@@ -54,16 +54,6 @@ fn collect_component_names(nodes: &[crate::instance::ComponentNode], out: &mut V
     }
 }
 
-/// Label of a model tab: the short class name, plus `*` while the document has unsaved edits.
-pub fn tab_label(qualified_name: &str, dirty: bool) -> String {
-    let name = crate::library::short_name(qualified_name);
-    if dirty {
-        format!("{name}*")
-    } else {
-        name.to_owned()
-    }
-}
-
 impl OmolaApp {
     /// Tabs of open models: `Name x` ... `+`.
     pub fn model_tabs_strip(&mut self, ui: &mut egui::Ui) {
@@ -71,11 +61,9 @@ impl OmolaApp {
         let mut close = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            for class in self.model_tabs.clone() {
-                let selected = self.active.as_deref() == Some(class.as_str());
-                // A `*` marks unsaved edits, the same marker `Document::title()` uses.
-                let dirty = self.doc_of(&class).is_some_and(|i| self.documents[i].dirty);
-                let label = tab_label(&class, dirty);
+            for target in self.model_tabs.clone() {
+                let selected = self.active.as_ref() == Some(&target);
+                let label = self.target_label(&target);
                 let font = FontId::proportional(12.5);
                 let (rect, resp) = ui.allocate_exact_size(
                     Vec2::new(model_tab_width(ui, &label, font.clone()), 22.0),
@@ -100,7 +88,7 @@ impl OmolaApp {
                 ui.painter_at(label_rect).text(
                     egui::pos2(label_rect.left(), rect.center().y),
                     Align2::LEFT_CENTER,
-                    label,
+                    &label,
                     font,
                     theme::TEXT,
                 );
@@ -121,13 +109,19 @@ impl OmolaApp {
                         .interact_pointer_pos()
                         .is_some_and(|p| x_rect.expand(2.0).contains(p))
                     {
-                        close = Some(class.clone());
+                        close = Some(target.clone());
                     } else {
-                        activate = Some(class.clone());
+                        activate = Some(target.clone());
                     }
                 }
                 resp.on_hover_text(format!(
-                    "{class}\nThe x closes the tab; File > Close closes the document."
+                    "{}\n{}",
+                    target.class().unwrap_or(&label),
+                    if matches!(target, ModelTarget::Draft(_)) {
+                        "The x closes the draft document."
+                    } else {
+                        "The x closes the tab; File > Close closes the document."
+                    }
                 ));
             }
             if flat_tab(ui, "+", false)
@@ -138,16 +132,16 @@ impl OmolaApp {
             }
         });
         if let Some(c) = close {
-            self.close_tab(&c);
+            self.close_target(&c);
         }
         if let Some(c) = activate {
-            self.open_class(&c);
+            self.open_target(c);
         }
     }
 
     pub fn edit_window(&mut self, ui: &mut egui::Ui) {
         self.model_tabs_strip(ui);
-        let Some(class) = self.active.clone() else {
+        let Some(target) = self.active.clone() else {
             empty_canvas(ui, "No model open. Select a class in the Package Browser.");
             return;
         };
@@ -156,62 +150,77 @@ impl OmolaApp {
             .stroke(Stroke::new(1.0, theme::BORDER))
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
-                match self.layer() {
-                    Layer::Icon => self.icon_layer(ui, &class),
-                    Layer::Diagram => self.diagram_layer(ui, &class),
-                    Layer::Documentation => self.documentation_layer(ui, &class),
-                    Layer::Text => self.text_layer(ui, &class),
+                match target {
+                    ModelTarget::Class(ref class) => match self.layer() {
+                        Layer::Icon => self.icon_layer(ui, class),
+                        Layer::Diagram => self.diagram_layer(ui, class),
+                        Layer::Documentation => self.documentation_layer(ui, class),
+                        Layer::Text => self.text_layer(ui, class),
+                    },
+                    ModelTarget::Draft(_) => {
+                        if self.layer() == Layer::Text {
+                            if let Some(doc) = self.document_for_target(&target) {
+                                self.document_text_layer(ui, doc, None);
+                            }
+                        } else {
+                            empty_canvas(ui, "No class is declared in this draft. Edit the source on the Text tab.");
+                        }
+                    }
                 }
+
             });
+    }
+
+    fn document_text_layer(&mut self, ui: &mut egui::Ui, i: usize, class: Option<&str>) {
+        // Check reports to Syntax, translation errors to Translation and simulation
+        // errors to Simulation; `error_locations` already covers all three (G25).
+        let error_lines = lines_for_file(
+            &self.error_locations,
+            self.documents[i].path.as_deref(),
+            class,
+        );
+        let owner = self.documents[i].id;
+        let pending = self.pending_editor_event.take();
+        // Borrow the exact text owner separately from other documents.
+        // Validation compares current author buffers without mutating them.
+        let (before, tail) = self.documents.split_at_mut(i);
+        let (doc, after) = tail.split_first_mut().expect("text owner exists");
+        let validate = |source: &str| {
+            crate::model::validate_user_namespace(source, before.iter().chain(after.iter()))
+        };
+        let validator: Option<&NamespaceValidator<'_>> = if before.is_empty() && after.is_empty() {
+            None
+        } else {
+            Some(&validate)
+        };
+        let changed = draw_owned_text_editor(
+            ui,
+            &mut doc.editor,
+            &mut doc.text,
+            doc.path.as_ref(),
+            &error_lines,
+            pending,
+            EditAdmission {
+                owner,
+                validate: validator,
+            },
+        );
+        match changed {
+            Ok(true) => {
+                if let Some(doc) = self.documents.iter().position(|d| d.id == owner) {
+                    self.user_text_changed(doc);
+                }
+            }
+            Ok(false) => {}
+            Err(conflict) => {
+                self.reject_source_transition(format!("Text edit rejected: {conflict}"))
+            }
+        }
     }
 
     fn text_layer(&mut self, ui: &mut egui::Ui, class: &str) {
         if let Some(i) = self.doc_of(class) {
-            // Check reports to Syntax, translation errors to Translation and simulation
-            // errors to Simulation; `error_locations` already covers all three (G25).
-            let error_lines = lines_for_file(
-                &self.error_locations,
-                self.documents[i].path.as_deref(),
-                Some(class),
-            );
-            let owner = self.documents[i].id;
-            let pending = self.pending_editor_event.take();
-            // Borrow the exact text owner separately from other documents.
-            // Validation compares current author buffers without mutating them.
-            let (before, tail) = self.documents.split_at_mut(i);
-            let (doc, after) = tail.split_first_mut().expect("text owner exists");
-            let validate = |source: &str| {
-                crate::model::validate_user_namespace(source, before.iter().chain(after.iter()))
-            };
-            let validator: Option<&NamespaceValidator<'_>> =
-                if before.is_empty() && after.is_empty() {
-                    None
-                } else {
-                    Some(&validate)
-                };
-            let changed = draw_owned_text_editor(
-                ui,
-                &mut doc.editor,
-                &mut doc.text,
-                doc.path.as_ref(),
-                &error_lines,
-                pending,
-                EditAdmission {
-                    owner,
-                    validate: validator,
-                },
-            );
-            match changed {
-                Ok(true) => {
-                    if let Some(doc) = self.documents.iter().position(|d| d.id == owner) {
-                        self.user_text_changed(doc);
-                    }
-                }
-                Ok(false) => {}
-                Err(conflict) => {
-                    self.reject_source_transition(format!("Text edit rejected: {conflict}"))
-                }
-            }
+            self.document_text_layer(ui, i, Some(class));
             return;
         }
         match self.texts.get(class) {
@@ -1550,7 +1559,7 @@ fn canvas_sheet(ui: &mut egui::Ui) -> (egui::Rect, egui::Rect) {
 mod tests {
     use super::{
         curve_pattern, format_tick, horizontal_label_center, legend_rows, required_y_margin,
-        tab_label, visible_curve_runs, Mapping,
+        visible_curve_runs, Mapping,
     };
 
     #[test]
@@ -1710,10 +1719,19 @@ mod tests {
 
     #[test]
     fn tab_label_marks_unsaved_documents() {
-        assert_eq!(tab_label("BouncingBall", false), "BouncingBall");
-        assert_eq!(tab_label("BouncingBall", true), "BouncingBall*");
+        assert_eq!(
+            crate::model::tab_label("BouncingBall", false),
+            "BouncingBall"
+        );
+        assert_eq!(
+            crate::model::tab_label("BouncingBall", true),
+            "BouncingBall*"
+        );
         // Nested classes show the short name only.
-        assert_eq!(tab_label("Modelica.Blocks.Gain", true), "Gain*");
+        assert_eq!(
+            crate::model::tab_label("Modelica.Blocks.Gain", true),
+            "Gain*"
+        );
     }
 
     #[test]
@@ -1923,5 +1941,120 @@ mod tests {
         assert_eq!(curve_pattern(6), 1);
         assert_eq!(curve_pattern(11), 1);
         assert_eq!(curve_pattern(12), 2);
+    }
+}
+
+#[cfg(test)]
+mod incomplete_draft_route_tests {
+    use crate::{
+        app::{Layer, ModelTarget, OmolaApp},
+        backend::Worker,
+    };
+    use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect};
+
+    #[test]
+    fn actual_text_editor_empty_then_paste_save_stays_on_document() {
+        let dir = std::env::temp_dir().join(format!("omola-draft-ui-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.mo");
+        let original = "model A\nend A;";
+        std::fs::write(&path, original).unwrap();
+        let mut app = OmolaApp::with_worker(Worker::spawn(dir.join("unused"), || {}));
+        app.open_file(path.clone());
+        app.set_layer(Layer::Text);
+        let owner = app.documents[0].id;
+        let ctx = egui::Context::default();
+        let frame = |app: &mut OmolaApp, events: Vec<Event>| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_max(Pos2::ZERO, Pos2::new(500., 400.))),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| app.edit_window(ui))
+                .textures_delta
+                .clear();
+        };
+        frame(&mut app, vec![]);
+        let pos = Pos2::new(120., 50.);
+        frame(
+            &mut app,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        let editor = ctx.memory(|m| m.focused()).expect("text editor focus");
+        let ctrl = Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let key = |key, mods| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: mods,
+        };
+        // A partially erased declaration must not treat the reserved
+        // next token "end" as a class. Retain the cursor and owner, then
+        // recover a real header with a normal text input event.
+        let mut state = egui::text_edit::TextEditState::load(&ctx, editor).unwrap();
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(6),
+                egui::text::CCursor::new(7),
+            )));
+        state.store(&ctx, editor);
+        frame(&mut app, vec![key(Key::Delete, Modifiers::NONE)]);
+        assert_eq!(app.documents[0].text, "model \nend A;");
+        assert_eq!(app.active, Some(ModelTarget::Draft(owner)));
+        assert!(!app
+            .user_classes
+            .iter()
+            .any(|class| class.qualified_name == "end"));
+        assert!(!app.docs.contains_key("end"));
+        frame(&mut app, vec![Event::Text("A".into())]);
+        assert_eq!(app.active_class(), Some("A"));
+        assert_eq!(app.documents[0].text, original);
+        frame(
+            &mut app,
+            vec![key(Key::A, ctrl), key(Key::Delete, Modifiers::NONE)],
+        );
+        assert_eq!(app.documents[0].text, "");
+        assert!(app.documents[0].dirty);
+        assert_eq!(app.active, Some(ModelTarget::Draft(owner)));
+        assert_eq!(app.active_doc(), Some(0));
+        frame(&mut app, vec![]);
+        assert_eq!(ctx.memory(|m| m.focused()), Some(editor));
+        frame(&mut app, vec![key(Key::Z, ctrl)]);
+        assert_eq!(app.documents[0].text, original);
+        assert_eq!(app.active_class(), Some("A"));
+        frame(
+            &mut app,
+            vec![key(Key::A, ctrl), key(Key::Delete, Modifiers::NONE)],
+        );
+        assert_eq!(app.active, Some(ModelTarget::Draft(owner)));
+        let replacement = "model B\nend B;";
+        frame(&mut app, vec![Event::Paste(replacement.into())]);
+        assert_eq!(app.active_class(), Some("B"));
+        assert_eq!(app.documents[app.active_doc().unwrap()].id, owner);
+        assert_eq!(app.documents[0].text, replacement);
+        app.save();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
+        assert!(!app.documents[0].dirty);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

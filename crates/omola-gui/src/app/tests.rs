@@ -862,13 +862,13 @@ fn library_class_title_and_history() {
         app.window_title(),
         "Blocks - Modelica.Blocks (Read-Only) - [Documentation]"
     );
-    assert_eq!(app.model_tabs, vec!["Modelica.Blocks".to_owned()]);
+    assert_eq!(app.model_tabs, vec![ModelTarget::from("Modelica.Blocks")]);
     assert!(app.expanded.contains("Modelica"));
     app.go_back();
-    assert_eq!(app.active.as_deref(), Some("Modelica"));
+    assert_eq!(app.active_class(), Some("Modelica"));
     assert!(app.can_go_forward());
     app.go_forward();
-    assert_eq!(app.active.as_deref(), Some("Modelica.Blocks"));
+    assert_eq!(app.active_class(), Some("Modelica.Blocks"));
 }
 
 #[test]
@@ -886,9 +886,9 @@ fn several_user_documents_and_library_classes() {
     app.open_file(file.clone());
     assert_eq!(
         app.model_tabs,
-        vec!["Unnamed".to_owned(), "Pendulum".to_owned()]
+        vec![ModelTarget::from("Unnamed"), ModelTarget::from("Pendulum")]
     );
-    assert_eq!(app.active.as_deref(), Some("Pendulum"));
+    assert_eq!(app.active_class(), Some("Pendulum"));
     assert_eq!(app.doc_of("Pendulum"), Some(1));
     assert!(app
         .context_for("Pendulum")
@@ -899,7 +899,7 @@ fn several_user_documents_and_library_classes() {
     app.open_class("Unnamed");
     app.open_file(file);
     assert_eq!(app.documents.len(), 2);
-    assert_eq!(app.active.as_deref(), Some("Pendulum"));
+    assert_eq!(app.active_class(), Some("Pendulum"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -910,7 +910,7 @@ fn user_model_gets_its_own_tab_and_context() {
     app.new_model();
     assert_eq!(
         app.model_tabs,
-        vec!["Modelica".to_owned(), "Unnamed".to_owned()]
+        vec![ModelTarget::from("Modelica"), ModelTarget::from("Unnamed")]
     );
     let ctx = app.context_for("Unnamed");
     assert!(ctx.user_source.unwrap().contains("model Unnamed"));
@@ -1009,7 +1009,7 @@ fn closing_active_tab_resets_the_next_diagram_view() {
     app.diagram_zoom = 2.0;
     app.diagram_pan = egui::Vec2::new(5.0, 5.0);
     app.close_tab("Second");
-    assert_eq!(app.active.as_deref(), Some("First"));
+    assert_eq!(app.active_class(), Some("First"));
     assert_eq!(app.diagram_zoom, 1.0);
     assert_eq!(app.diagram_pan, egui::Vec2::ZERO);
 }
@@ -1047,7 +1047,7 @@ fn missing_last_file_does_not_panic() {
     let mut app = app();
     app.apply_persisted(state, None);
     // Should fall back to the default sample ("Modelica") without panicking.
-    assert_eq!(app.active.as_deref(), Some("Modelica"));
+    assert_eq!(app.active_class(), Some("Modelica"));
     // Tab and keep_results should still be restored.
     assert_eq!(app.tab, RibbonTab::Text);
     assert_eq!(app.keep_results, 3);
@@ -1079,7 +1079,7 @@ fn cli_file_takes_priority_over_saved_last_file() {
     app.apply_persisted(state, Some(cli_file.clone()));
 
     // CLI file wins.
-    assert_eq!(app.active.as_deref(), Some("FromCLI"));
+    assert_eq!(app.active_class(), Some("FromCLI"));
     // But setup/tab/keep from persisted state are still applied.
     assert_eq!(app.setup.stop_time, 7.0);
     assert_eq!(app.tab, RibbonTab::Simulation);
@@ -1206,7 +1206,7 @@ fn jump_to_location_opens_the_text_layer_on_the_error_line() {
         column: 7,
     });
     assert_eq!(app.tab, RibbonTab::Text);
-    assert_eq!(app.active.as_deref(), Some("Jump"));
+    assert_eq!(app.active_class(), Some("Jump"));
     let doc = app
         .documents
         .iter()
@@ -1322,7 +1322,7 @@ fn closing_a_clean_document_removes_it_without_a_question() {
     assert!(app.pending_close.is_none());
     assert!(app.documents.is_empty());
     assert!(app.active.is_none());
-    assert!(!app.model_tabs.iter().any(|t| t == "A"));
+    assert!(!app.model_tabs.iter().any(|t| t.class() == Some("A")));
 }
 
 #[test]
@@ -1569,7 +1569,7 @@ fn opening_distinct_qualified_classes_and_reopening_same_file_preserves_owner() 
     app.open_file(first.clone());
     app.open_file(second.clone());
     assert_eq!(app.documents.len(), 2);
-    assert_eq!(app.active.as_deref(), Some("Q.M"));
+    assert_eq!(app.active_class(), Some("Q.M"));
     assert_eq!(
         app.documents[app.active_doc().unwrap()].path.as_deref(),
         Some(second.as_path())
@@ -1604,7 +1604,7 @@ fn opening_file_with_nondefault_duplicate_class_rejects_entire_document() {
     app.open_file(first);
     app.open_file(second);
     assert_eq!(app.documents.len(), 1);
-    assert_eq!(app.active.as_deref(), Some("P.M"));
+    assert_eq!(app.active_class(), Some("P.M"));
     assert!(!app.is_user_class("P.New"));
     assert!(has_log(
         &app,
@@ -1689,7 +1689,7 @@ fn rename_collision_rejected_without_retargeting_text_history_or_save() {
     assert_eq!(std::fs::read_to_string(&second).unwrap(), b);
     // A unique rename and subsequent save still follow the same document.
     app.replace_in_active("B", "C").unwrap();
-    assert_eq!(app.active.as_deref(), Some("C"));
+    assert_eq!(app.active_class(), Some("C"));
     assert_eq!(app.documents[app.active_doc().unwrap()].id, owner);
     app.replace_in_active("value = 2", "value = 8").unwrap();
     app.save();
@@ -1745,7 +1745,7 @@ fn history_collision_keeps_both_stacks_until_other_class_owner_is_closed() {
         .unwrap();
     app.close_document(other);
     app.undo();
-    assert_eq!(app.active.as_deref(), Some("B"));
+    assert_eq!(app.active_class(), Some("B"));
     assert_eq!(app.documents[app.active_doc().unwrap()].id, owner);
     app.open_file(other_c.clone());
     app.open_class("B");
@@ -1776,7 +1776,7 @@ fn history_collision_keeps_both_stacks_until_other_class_owner_is_closed() {
         .unwrap();
     app.close_document(other);
     app.redo();
-    assert_eq!(app.active.as_deref(), Some("C"));
+    assert_eq!(app.active_class(), Some("C"));
     assert_eq!(app.documents[app.active_doc().unwrap()].id, owner);
     assert_eq!(app.documents[0].text, "model C end C;");
     let _ = std::fs::remove_dir_all(dir);
@@ -2826,7 +2826,7 @@ fn rename_dialog_from_another_model_cannot_reassign_the_current_selection() {
         result: Ok("model A\n  Real renamed;\nend A;".into()),
     });
     assert!(app.documents[0].text.contains("Real renamed;"));
-    assert_eq!(app.active.as_deref(), Some("B"));
+    assert_eq!(app.active_class(), Some("B"));
     assert_eq!(app.selected_component.as_deref(), Some("keep"));
     assert_eq!(app.selected_connection, Some(3));
     assert_eq!(
@@ -3387,4 +3387,208 @@ fn parameter_dialog_worker_stopped_does_not_offer_an_edit() {
     assert!(dialog.rows.is_none());
     assert!(dialog.error.unwrap().contains("worker stopped"));
     assert!(app.pending_edit.is_none());
+}
+#[test]
+fn empty_draft_keeps_owner_across_history_save_close_and_reopen() {
+    let dir = test_dir("draft-owner");
+    let path = dir.join("first.mo");
+    let peer = dir.join("peer.mo");
+    let original = "model A\n Real value=1;\nend A;";
+    std::fs::write(&path, original).unwrap();
+    std::fs::write(&peer, "model A\n Real value=2;\nend A;").unwrap();
+    let mut app = app();
+    app.open_file(path.clone());
+    let owner = app.documents[0].id;
+    app.replace_in_active(original, "").unwrap();
+    assert_eq!(app.active, Some(ModelTarget::Draft(owner)));
+    assert_eq!(app.active_doc(), Some(0));
+    assert_eq!(app.editable_text_doc(), Some(0));
+    assert_eq!(app.layer(), Layer::Text);
+    assert!(app.can_undo());
+    app.undo();
+    assert_eq!(app.active_class(), Some("A"));
+    assert_eq!(app.documents[0].text, original);
+    app.redo();
+    assert_eq!(app.active, Some(ModelTarget::Draft(owner)));
+    assert!(app.documents[0].text.is_empty());
+    app.open_file(peer.clone());
+    assert_eq!(app.active_doc(), Some(1));
+    assert_eq!(
+        app.model_tabs,
+        vec![ModelTarget::Draft(owner), ModelTarget::from("A")]
+    );
+    app.go_back();
+    assert_eq!(app.active, Some(ModelTarget::Draft(owner)));
+    app.go_forward();
+    assert_eq!(app.active_doc(), Some(1));
+    app.open_file(path.clone());
+    assert_eq!(app.documents.len(), 2);
+    assert_eq!(app.active, Some(ModelTarget::Draft(owner)));
+    app.save();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    assert!(!app.documents[0].dirty);
+    app.close_active();
+    assert_eq!(app.documents.len(), 1);
+    assert!(!app.history.contains(&ModelTarget::Draft(owner)));
+    assert_eq!(app.active_doc(), Some(0));
+    app.open_file(path.clone());
+    assert_eq!(app.documents.len(), 2);
+    let reopened = app.documents[1].id;
+    assert_ne!(reopened, owner);
+    assert_eq!(app.active, Some(ModelTarget::Draft(reopened)));
+    assert_eq!(app.active_doc(), Some(1));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn draft_and_library_shadow_recover_only_the_original_user_document() {
+    let dir = test_dir("draft-shadow");
+    let file = dir.join("model.mo");
+    let original = "model A\n Real value=2;\nend A;";
+    std::fs::write(&file, original).unwrap();
+    let mut app = app();
+    app.libraries.push(LibraryState::Loaded(LoadedLibrary::new(
+        LibrarySpec::new("A", None),
+        "1".into(),
+        PathBuf::new(),
+        vec![crate::library::ClassEntry {
+            qualified_name: "A".into(),
+            restriction: "model".into(),
+            comment: String::new(),
+        }],
+    )));
+    app.open_file(file.clone());
+    let owner = app.documents[0].id;
+    app.replace_in_active("A", "B").unwrap();
+    assert_eq!(app.active_class(), Some("B"));
+    assert_eq!(app.documents[app.active_doc().unwrap()].id, owner);
+    app.replace_in_active("model B", "// unfinished B").unwrap();
+    assert_eq!(app.active, Some(ModelTarget::Draft(owner)));
+    let before = app.documents[0].text.clone();
+    app.open_class("A");
+    assert!(app.active_doc().is_none());
+    app.open_target(ModelTarget::Draft(owner));
+    app.replace_in_active(&before, "model C\n  Real value=3;\nend C;")
+        .unwrap();
+    assert_eq!(app.active_class(), Some("C"));
+    assert_eq!(app.documents[0].id, owner);
+    assert_ne!(app.documents[0].text, before);
+    assert!(app.model_tabs.contains(&ModelTarget::from("A")));
+    assert!(!app.model_tabs.contains(&ModelTarget::Draft(owner)));
+    app.close_active();
+    assert_eq!(app.pending_close, Some(0));
+    app.confirm_close_discard();
+    assert!(app.documents.is_empty());
+    assert_eq!(app.active_class(), Some("A"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn two_classless_documents_keep_distinct_owners_after_index_change_and_collision() {
+    let dir = test_dir("two-drafts");
+    let first = dir.join("first.mo");
+    let second = dir.join("second.mo");
+    let existing = dir.join("existing.mo");
+    std::fs::write(&first, "// first draft").unwrap();
+    std::fs::write(&second, "// second draft").unwrap();
+    std::fs::write(&existing, "model A end A;").unwrap();
+    let mut app = app();
+    app.open_file(first.clone());
+    let id1 = app.documents[0].id;
+    app.open_file(second.clone());
+    let id2 = app.documents[1].id;
+    app.open_file(existing.clone());
+    assert_eq!(
+        app.model_tabs,
+        vec![
+            ModelTarget::Draft(id1),
+            ModelTarget::Draft(id2),
+            ModelTarget::from("A")
+        ]
+    );
+    app.open_target(ModelTarget::Draft(id2));
+    assert_eq!(app.active_doc(), Some(1));
+    let before = app.documents[1].revision;
+    assert!(app
+        .replace_in_active("// second draft", "model A end A;")
+        .is_err());
+    assert_eq!(app.active, Some(ModelTarget::Draft(id2)));
+    assert_eq!(app.documents[1].text, "// second draft");
+    assert_eq!(app.documents[1].revision, before);
+    assert!(!app.documents[1].dirty);
+    app.close_target(&ModelTarget::Draft(id1));
+    assert_eq!(app.active, Some(ModelTarget::Draft(id2)));
+    assert_eq!(app.active_doc(), Some(0));
+    assert_eq!(app.documents[0].id, id2);
+    app.replace_in_active("// second draft", "model B end B;")
+        .unwrap();
+    app.save();
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), "model B end B;");
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), "// first draft");
+    assert_eq!(
+        std::fs::read_to_string(&existing).unwrap(),
+        "model A end A;"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn incomplete_named_header_stays_draft_until_structural_boundary_matches() {
+    let dir = test_dir("incomplete-named-header");
+    let file = dir.join("model.mo");
+    let incomplete = "model Ghost\nend Different;";
+    std::fs::write(&file, incomplete).unwrap();
+    let mut app = app();
+    app.open_file(file.clone());
+    let owner = app.documents[0].id;
+    assert_eq!(app.active, Some(ModelTarget::Draft(owner)));
+    assert!(app.is_user_class("Ghost")); // outline remains a display helper
+    assert!(!app.docs.contains_key("Ghost"));
+    app.open_class("Ghost"); // package-browser selection of incomplete outline
+    assert_eq!(app.active, Some(ModelTarget::Draft(owner)));
+    assert!(!app.docs.contains_key("Ghost"));
+    app.replace_in_active("Different", "Ghost").unwrap();
+    assert_eq!(app.active_class(), Some("Ghost"));
+    assert_eq!(app.documents[app.active_doc().unwrap()].id, owner);
+    assert_eq!(app.documents[0].text, "model Ghost\nend Ghost;");
+    app.save();
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "model Ghost\nend Ghost;"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn history_entries_for_multiple_erased_classes_collapse_without_noop_back() {
+    let mut app = app();
+    app.documents
+        .push(Document::new_untitled("model A end A; model B end B;"));
+    app.refresh_outline();
+    let owner = app.documents[0].id;
+    app.open_class("Library.Model");
+    app.open_class("A");
+    app.open_class("B");
+    app.open_class("Other.Model");
+    app.go_back();
+    assert_eq!(app.active_class(), Some("B"));
+    app.replace_in_active("model A end A; model B end B;", "")
+        .unwrap();
+    assert_eq!(app.active, Some(ModelTarget::Draft(owner)));
+    assert_eq!(
+        app.history,
+        vec![
+            ModelTarget::from("Library.Model"),
+            ModelTarget::Draft(owner),
+            ModelTarget::from("Other.Model")
+        ]
+    );
+    assert_eq!(app.history_pos, 2);
+    app.go_back();
+    assert_eq!(app.active_class(), Some("Library.Model"));
+    app.go_forward();
+    assert_eq!(app.active, Some(ModelTarget::Draft(owner)));
+    app.go_forward();
+    assert_eq!(app.active_class(), Some("Other.Model"));
 }

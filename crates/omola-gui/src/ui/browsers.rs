@@ -485,7 +485,7 @@ impl OmolaApp {
             depth,
             expandable,
             expanded,
-            self.active.as_deref() == Some(name),
+            self.active_class() == Some(name),
             icon,
             label,
             || {
@@ -557,7 +557,7 @@ impl OmolaApp {
                         0,
                         false,
                         false,
-                        self.active.as_deref() == Some(name),
+                        self.active_class() == Some(name),
                         class_icon(restriction, name),
                         name,
                         || comment.to_owned(),
@@ -592,7 +592,7 @@ impl OmolaApp {
             icon_button(ui, ICON_ARROW_FORWARD, theme::ACCENT, 14.0, false, false);
             icon_button(ui, ICON_SORT_BY_ALPHA, theme::TEXT, 14.0, false, false);
         });
-        let active = self.active.clone();
+        let active = self.active_class().map(str::to_owned);
         let loading = self.components_pending.is_some();
         let mut toggles: Vec<String> = Vec::new();
         let mut parameter_requests = Vec::new();

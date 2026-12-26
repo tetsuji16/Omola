@@ -196,9 +196,7 @@ impl OmolaApp {
                 let strip = self
                     .model_tabs
                     .iter()
-                    .map(|class| {
-                        model_tab_width(ui, crate::library::short_name(class), font.clone())
-                    })
+                    .map(|class| model_tab_width(ui, &self.target_label(class), font.clone()))
                     .sum::<f32>()
                     + 48.0;
                 ui.add_space((ui.available_width() - 145.0 - strip).max(0.0));
@@ -330,11 +328,11 @@ impl OmolaApp {
         let mut activate = None;
         let mut close = None;
         for class in self.model_tabs.clone() {
-            let selected = self.active.as_deref() == Some(class.as_str());
-            let label = crate::library::short_name(&class);
+            let selected = self.active.as_ref() == Some(&class);
+            let label = self.target_label(&class);
             let font = FontId::proportional(12.0);
             let (rect, resp) = ui.allocate_exact_size(
-                Vec2::new(model_tab_width(ui, label, font.clone()), 25.0),
+                Vec2::new(model_tab_width(ui, &label, font.clone()), 25.0),
                 Sense::click(),
             );
             if selected {
@@ -380,10 +378,10 @@ impl OmolaApp {
         }
         icon_button(ui, ICON_ARROW_DROP_DOWN, theme::ACCENT, 16.0, true, false);
         if let Some(c) = close {
-            self.close_tab(&c);
+            self.close_target(&c);
         }
         if let Some(c) = activate {
-            self.open_class(&c);
+            self.open_target(c);
         }
     }
 }
