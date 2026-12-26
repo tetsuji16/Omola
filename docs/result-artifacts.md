@@ -30,7 +30,7 @@ inclusive interval. No new samples are invented. Empty selections are rejected.
 linearly interpolates between distinct time groups. At an exact repeated timestamp,
 `before` returns its first stored row and `after` its last stored row. Off-event
 interpolation uses the last row at the left time and first at the right time,
-never interpolating across a jump. Finite, strictly increasing query times are
+never interpolating across a jump. Linear interpolation uses the directly computed distance to the closer endpoint, with exponent-scaled arithmetic when a representable value increment has an underflowing normalized time ratio. This avoids avoidable cancellation and intermediate underflow for finite data. For nonzero opposite-sign endpoints, the weighted value is computed as an exact rational from the stored binary64 samples and query time, then rounded to nearest binary64 (ties to even), so a zero crossing does not acquire a residual from a rounded time fraction. Other finite intervals use the fast floating-point path; no arbitrary-precision result representation is promised. Finite, strictly increasing query times are
 required, and extrapolation is rejected. With `--interpolation hold`, an off-event query returns the last stored value before the query, suitable for discrete signals; exact-event side still applies. The command does not infer continuity from the file or reinterpret solver-specific metadata. Select discrete and continuous signals separately when different methods are needed. These are Omola semantics, not measured
 Dymola readTrajectory compatibility or solver-specific interpolation rules. The
 native Rust API is `TrajectoryResult::window` / `sample_at`; it retains selected

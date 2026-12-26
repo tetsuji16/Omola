@@ -3,7 +3,8 @@
 //! The GUI's Sweep Parameters dialog and `omola sweep` share these rules, so a sweep
 //! asks for the same runs, in the same order, wherever it is started.
 
-use num_bigint::{BigInt, BigUint, Sign};
+use crate::binary64::{binary64_units, round_binary64_units};
+use num_bigint::{BigInt, BigUint};
 
 /// Default upper bound on the number of runs in one sweep.
 pub const DEFAULT_RUN_LIMIT: usize = 100;
@@ -80,59 +81,9 @@ pub fn parse_values(text: &str) -> Result<Vec<f64>, String> {
     Ok(values)
 }
 
-/// Represent a finite binary64 exactly as a signed integer in units of
-/// 2^-1074 (the least positive subnormal). Exponent shifts are <=2045.
-fn binary64_units(value: f64) -> BigInt {
-    debug_assert!(value.is_finite());
-    let bits = value.to_bits();
-    let exponent = ((bits >> 52) & 0x7ff) as usize;
-    let fraction = bits & ((1u64 << 52) - 1);
-    let (significand, shift) = if exponent == 0 {
-        (fraction, 0)
-    } else {
-        ((1u64 << 52) | fraction, exponent - 1)
-    };
-    let sign = if value.is_sign_negative() {
-        Sign::Minus
-    } else {
-        Sign::Plus
-    };
-    BigInt::from_biguint(sign, BigUint::from(significand) << shift)
-}
-
-/// Correctly round the exact weighted rational to nearest binary64, ties
-/// to even. Divide by the unit spacing at the result's magnitude, and
-/// compare the exact remainder with half that spacing before packing bits.
-/// This also handles subnormal results and cancellation without a float
-/// intermediate or a second rounding.
 fn interpolate(from: &BigInt, to: &BigInt, index: u32, denominator: u32) -> f64 {
     let numerator = from * (denominator - index) + to * index;
-    let negative = numerator.sign() == Sign::Minus;
-    let magnitude = numerator.magnitude();
-    let divisor = BigUint::from(denominator);
-    let integer_units = magnitude / &divisor;
-    let mut shift = integer_units.bits().saturating_sub(53) as usize;
-    let quantum = divisor << shift;
-    let digits = (magnitude / &quantum).to_u64_digits();
-    debug_assert!(digits.len() <= 1);
-    let mut significand = digits.first().copied().unwrap_or(0);
-    let doubled_remainder = (magnitude % &quantum) << 1usize;
-    if doubled_remainder > quantum || (doubled_remainder == quantum && significand & 1 != 0) {
-        significand += 1;
-    }
-    if significand == 1u64 << 53 {
-        significand >>= 1;
-        shift += 1;
-    }
-    let bits = if significand < 1u64 << 52 {
-        debug_assert_eq!(shift, 0);
-        significand
-    } else {
-        // Convex interpolation of finite endpoints cannot round above MAX.
-        debug_assert!(shift < 2046);
-        (((shift + 1) as u64) << 52) | (significand - (1u64 << 52))
-    };
-    f64::from_bits(bits | if negative { 1u64 << 63 } else { 0 })
+    round_binary64_units(&numerator, &BigUint::from(denominator))
 }
 
 fn finite_unique(values: &[f64]) -> Result<(), &'static str> {

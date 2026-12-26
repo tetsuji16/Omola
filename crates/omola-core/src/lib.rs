@@ -1,6 +1,7 @@
 //! Process boundary around an installed OpenModelica Compiler (OMC).
 //! Modelica parsing, translation, and simulation remain the external backend's job.
 
+mod binary64;
 pub mod linear;
 pub mod mat;
 mod overrides;
