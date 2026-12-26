@@ -3,8 +3,7 @@
 //!
 //! The file contains six matrices in this order: `Aclass`, `name`,
 //! `description`, `dataInfo`, `data_1` (parameters / constants) and `data_2`
-//! (time-varying values). This module uses only the Rust standard library and
-//! never invokes OMC.
+//! (time-varying values). This module never invokes OMC.
 //!
 //! Dymola's default result file `dsres.mat` uses the same published `Atrajectory`
 //! version 1.1 layout. The reader therefore also accepts the variants that layout
@@ -14,7 +13,9 @@
 //! generated from the format description only; no file written by Dymola itself has
 //! been measured. The older version 1.0 layout (no `description`/`dataInfo`) is not read.
 
-use std::{fmt, fs, path::Path};
+use crate::binary64::{binary64_units, round_binary64_units};
+use num_bigint::{BigInt, BigUint};
+use std::{cell::OnceCell, fmt, fs, path::Path};
 
 /// One variable stored in a result file.
 #[derive(Debug, Clone, PartialEq)]
@@ -114,18 +115,14 @@ impl TrajectoryResult {
             } else {
                 let left = right - 1;
                 let (a, b) = (self.time[left], self.time[right]);
-                let fraction = if (b - a).is_finite() {
-                    (t - a) / (b - a)
-                } else {
-                    (t * 0.5 - a * 0.5) / (b * 0.5 - a * 0.5)
-                };
+                let interval = LinearInterval::new(a, b, t);
                 for (&column, output) in columns.iter().zip(&mut values) {
                     let series = &self.values[column];
                     let x = if interpolation == Interpolation::Hold || series[left] == series[right]
                     {
                         series[left]
                     } else {
-                        series[left] * (1.0 - fraction) + series[right] * fraction
+                        interval.interpolate(series[left], series[right])
                     };
                     if !x.is_finite() {
                         return err("interpolation produced a non-finite value");
@@ -193,6 +190,187 @@ impl TrajectoryResult {
             columns.push(i);
         }
         Ok(columns)
+    }
+}
+
+// Compute the smaller time distance directly: subtracting a rounded fraction
+// from one loses significant bits at the far endpoint, even when the queried
+// time and the desired interpolated value are representable. Time geometry is
+// computed once per query, independently of the number of selected variables.
+struct LinearInterval {
+    timestamps: [f64; 3],
+    exact_weights: OnceCell<ExactTimeWeights>,
+    right_nearer: bool,
+    distance: f64,
+    span: f64,
+    span_power: i32,
+    fast_factor: Option<f64>,
+}
+
+impl LinearInterval {
+    fn new(a: f64, b: f64, t: f64) -> Self {
+        let left = t - a;
+        let right = b - t;
+        let right_nearer = right < left;
+        let distance = left.min(right);
+        let (span, span_power) = scaled_difference(a, b);
+        let ratio = distance / span;
+        let factor = if span_power == 0 { ratio } else { ratio * 0.5 };
+        Self {
+            timestamps: [a, b, t],
+            exact_weights: OnceCell::new(),
+            right_nearer,
+            distance,
+            span,
+            span_power,
+            fast_factor: (ratio.is_normal() && factor.is_normal()).then_some(factor),
+        }
+    }
+
+    fn interpolate(&self, left: f64, right: f64) -> f64 {
+        // Opposite-sign endpoints can cancel a rounded time fraction down to
+        // an arbitrary spurious residual. Compute the exact rational only for
+        // intervals with this risk; reuse time weights across selected columns.
+        if left != 0.0 && right != 0.0 && left.is_sign_negative() != right.is_sign_negative() {
+            let weights = self
+                .exact_weights
+                .get_or_init(|| ExactTimeWeights::new(self.timestamps));
+            return weights.interpolate(left, right);
+        }
+        let (near, far) = if self.right_nearer {
+            (right, left)
+        } else {
+            (left, right)
+        };
+        if let Some(factor) = self.fast_factor {
+            let difference = far - near;
+            // A fused addition avoids separately rounding tiny increments
+            // before adding to a subnormal endpoint. The factor is shared
+            // across all columns of the query.
+            // Opposite-sign nonzero endpoints took the exact path above,
+            // so the value difference is finite here.
+            difference.mul_add(factor, near)
+        } else {
+            // The time ratio may itself be below the smallest representable
+            // float while its product with a large value difference is not.
+            // Use a bounded binary exponent calculation only in that case.
+            scaled_ratio_add(far - near, self.distance, self.span, -self.span_power, near)
+        }
+    }
+}
+
+// Finite binary64 values are integer multiples of 2^-1074. Exact time
+// differences require at most 2099 bits; products at most 4197 bits.
+// Weighted values divided by the time span remain in least-subnormal units,
+// so they can share the sweep's correctly rounded rational packing.
+struct ExactTimeWeights {
+    left: BigInt,
+    right: BigInt,
+    denominator: BigUint,
+}
+
+impl ExactTimeWeights {
+    fn new([a, b, t]: [f64; 3]) -> Self {
+        let a = binary64_units(a);
+        let b = binary64_units(b);
+        let t = binary64_units(t);
+        let mut left = &b - &t;
+        let mut right = &t - &a;
+        // Interior times make both weights strictly positive. Cancel their
+        // common power of two before multiplication and division. Typical
+        // seconds-based intervals then use small weights rather than
+        // carrying the common least-subnormal scale through every product.
+        let shift = left
+            .trailing_zeros()
+            .unwrap()
+            .min(right.trailing_zeros().unwrap()) as usize;
+        left >>= shift;
+        right >>= shift;
+        let denominator = (&left + &right).magnitude().clone();
+        Self {
+            left,
+            right,
+            denominator,
+        }
+    }
+
+    fn interpolate(&self, left: f64, right: f64) -> f64 {
+        let numerator = binary64_units(left) * &self.left + binary64_units(right) * &self.right;
+        round_binary64_units(&numerator, &self.denominator)
+    }
+}
+
+// Return (scaled difference, base-two scale exponent), without overflowing
+// even if two finite endpoints have opposite signs near f64::MAX.
+fn scaled_difference(a: f64, b: f64) -> (f64, i32) {
+    let d = b - a;
+    if d.is_finite() {
+        (d, 0)
+    } else {
+        (b * 0.5 - a * 0.5, 1)
+    }
+}
+
+fn normal_pow2(exponent: i32) -> f64 {
+    debug_assert!((-1022..=1023).contains(&exponent));
+    f64::from_bits(((exponent + 1023) as u64) << 52)
+}
+
+// Positive, finite, nonzero binary64 value as significand in [1,2) and an
+// integer exponent. Multiplication by 2^52 normalizes even the least nonzero
+// subnormal without discarding its significand.
+fn binary_parts(value: f64) -> (f64, i32) {
+    debug_assert!(value.is_finite() && value > 0.0);
+    let (value, adjustment) = if value.is_subnormal() {
+        (value * normal_pow2(52), -52)
+    } else {
+        (value, 0)
+    };
+    let bits = value.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1023 + adjustment;
+    let significand = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+    (significand, exponent)
+}
+
+// x * distance / span * 2^power + anchor. Keeping the ratio's scale in an
+// integer prevents an unrepresentably tiny intermediate from erasing an
+// otherwise finite increment. The final fusion avoids double rounding at the
+// subnormal boundary; it does not promise arbitrary-precision interpolation.
+fn scaled_ratio_add(x: f64, distance: f64, span: f64, power: i32, anchor: f64) -> f64 {
+    if x == 0.0 {
+        return anchor;
+    }
+    let (mx, ex) = binary_parts(x.abs());
+    let (md, ed) = binary_parts(distance);
+    let (ms, es) = binary_parts(span);
+    let mut m = (mx / ms) * md;
+    let mut e = ex + ed - es + power;
+    while m >= 2.0 {
+        m *= 0.5;
+        e += 1;
+    }
+    if m < 1.0 {
+        m *= 2.0;
+        e -= 1;
+    }
+    let m = m.copysign(x);
+    if e < -1075 {
+        // Increment smaller than half of the least subnormal.
+        if anchor == 0.0 {
+            0.0_f64.copysign(x)
+        } else {
+            anchor
+        }
+    } else if e < -1022 {
+        (m * normal_pow2(e + 1022)).mul_add(f64::MIN_POSITIVE, anchor)
+    } else if e <= 1023 {
+        m.mul_add(normal_pow2(e), anchor)
+    } else if e == 1024 {
+        // The fused addition can still be finite when an intermediate
+        // increment at the upper boundary would overflow on its own.
+        (m * 2.0).mul_add(normal_pow2(1023), anchor)
+    } else {
+        f64::INFINITY.copysign(x)
     }
 }
 
@@ -925,6 +1103,51 @@ fn decode(c: &[u8], precision: i32, big_endian: bool) -> f64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn linear_interpolation_uses_near_endpoint_distance_and_preserves_tiny_increments() {
+        let t = 10.0_f64.next_down();
+        let expected = 1e14 * (10.0 - t);
+        for sign in [1.0, -1.0] {
+            assert_eq!(
+                LinearInterval::new(0.0, 10.0, t).interpolate(sign * 1e15, 0.0),
+                sign * expected
+            );
+            assert_eq!(
+                LinearInterval::new(0.0, 1e308, 1e-100).interpolate(0.0, sign * 1e308),
+                sign * 1e-100
+            );
+        }
+        // Identity on this huge span still has a representable least-subnormal
+        // interior value, although its normalized time ratio rounds to zero.
+        let tiny = f64::from_bits(1);
+        assert_eq!(
+            LinearInterval::new(0.0, 1e308, tiny)
+                .interpolate(0.0, 1e308)
+                .to_bits(),
+            tiny.to_bits()
+        );
+        assert_eq!(
+            LinearInterval::new(0.0, 1.0, 0.5)
+                .interpolate(tiny, 2.0 * tiny)
+                .to_bits(),
+            2
+        );
+        assert_eq!(
+            LinearInterval::new(0.0, 1.0, 0.5)
+                .interpolate(-tiny, -2.0 * tiny)
+                .to_bits(),
+            (-2.0 * tiny).to_bits()
+        );
+        assert_eq!(
+            LinearInterval::new(-f64::MAX, f64::MAX, 0.0).interpolate(-f64::MAX, f64::MAX),
+            0.0
+        );
+        assert_eq!(
+            LinearInterval::new(0.0, 1.0, 0.5).interpolate(f64::MAX.next_down(), f64::MAX),
+            f64::MAX.next_down()
+        );
+    }
 
     fn header(out: &mut Vec<u8>, type_word: i32, rows: usize, cols: usize, name: &str) {
         for v in [
