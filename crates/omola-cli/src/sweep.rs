@@ -269,6 +269,44 @@ fn run_with_options(
     final_names: &[String],
     objective: Option<&Objective>,
 ) -> Result<String, BackendError> {
+    // Preserve the numeric sweep's exact round-trip serialization, including -0.
+    let runs = runs
+        .iter()
+        .map(|run| {
+            run.iter()
+                .map(|(name, value)| (name.clone(), value.to_string()))
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    run_value_rows(passthrough, &runs, kind, output, final_names, objective)
+}
+
+/// One extended run accepts original numeric spellings, just like simulateModel.
+/// Do not round an override before the generated variable inventory checks it.
+pub(crate) fn run_single_with_final_values(
+    passthrough: &[(String, String)],
+    initial: Vec<(String, String)>,
+    output: &Path,
+    final_names: &[String],
+) -> Result<String, BackendError> {
+    run_value_rows(
+        passthrough,
+        &[initial],
+        OverrideKind::Initial,
+        output,
+        final_names,
+        None,
+    )
+}
+
+fn run_value_rows(
+    passthrough: &[(String, String)],
+    runs: &[Vec<(String, String)>],
+    kind: OverrideKind,
+    output: &Path,
+    final_names: &[String],
+    objective: Option<&Objective>,
+) -> Result<String, BackendError> {
     let model = passthrough
         .iter()
         .find(|(key, _)| key == "--model")
@@ -299,15 +337,28 @@ fn run_with_options(
             .collect();
         arguments.push("--output".into());
         arguments.push(output.join(&name).join(&stem).display().to_string());
-        arguments.push(kind.flag().into());
-        arguments.push(
-            run.iter()
-                .map(|(parameter, value)| format!("{parameter}={value}"))
-                .collect::<Vec<_>>()
-                .join(","),
-        );
-        let label = sweep::run_label(run);
-        let values = run.iter().cloned().collect();
+        if !run.is_empty() {
+            arguments.push(kind.flag().into());
+            arguments.push(
+                run.iter()
+                    .map(|(parameter, value)| format!("{parameter}={value}"))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+        let numeric_run = run
+            .iter()
+            .map(|(name, value)| {
+                value
+                    .parse::<f64>()
+                    .map(|number| (name.clone(), number))
+                    .map_err(|_| {
+                        BackendError::InvalidInput(format!("invalid sweep value for {name}"))
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let label = sweep::run_label(&numeric_run);
+        let values = numeric_run.into_iter().collect();
         match crate::simulate_result(&arguments) {
             Ok((result, metadata)) => {
                 let result_file = result
