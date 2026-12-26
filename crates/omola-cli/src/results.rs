@@ -16,7 +16,10 @@ pub struct RunMetadata {
     tool_version: String,
     backend: String,
     backend_version: String,
-    model: String,
+    model: Option<String>,
+    /// For MOS sessions only: ordered files requested for this invocation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_sources: Option<Vec<String>>,
     class: String,
     parameters: Vec<String>,
     /// Dymola `initialNames`/`initialValues` start values applied with `-override`.
@@ -96,6 +99,54 @@ pub fn write_run_metadata(
     parameters: &[(String, String)],
     initial: &[(String, String)],
 ) -> Result<PathBuf, BackendError> {
+    write_metadata(
+        result,
+        Some(
+            model
+                .canonicalize()
+                .unwrap_or_else(|_| model.to_path_buf())
+                .display()
+                .to_string(),
+        ),
+        None,
+        class,
+        started_at_unix_ms,
+        parameters,
+        initial,
+    )
+}
+
+pub(crate) fn write_script_run_metadata(
+    result: &CommandResult,
+    source: &omola_core::SimulationSourceProvenance,
+    class: &str,
+    started_at_unix_ms: u128,
+    parameters: &[(String, String)],
+    initial: &[(String, String)],
+) -> Result<PathBuf, BackendError> {
+    write_metadata(
+        result,
+        // The source was canonicalized and matched to the input set in the
+        // compiler invocation. Preserve that verified path value, rather
+        // than resolving the filesystem again while writing the sidecar.
+        source.model.as_ref().map(|path| path.display().to_string()),
+        Some(&source.requested_sources),
+        class,
+        started_at_unix_ms,
+        parameters,
+        initial,
+    )
+}
+
+fn write_metadata(
+    result: &CommandResult,
+    model: Option<String>,
+    requested_sources: Option<&[PathBuf]>,
+    class: &str,
+    started_at_unix_ms: u128,
+    parameters: &[(String, String)],
+    initial: &[(String, String)],
+) -> Result<PathBuf, BackendError> {
     let result_path =
         result
             .result_file
@@ -116,11 +167,13 @@ pub fn write_run_metadata(
         tool_version: env!("CARGO_PKG_VERSION").into(),
         backend: "OpenModelica Compiler".into(),
         backend_version: result.omc_version.clone(),
-        model: model
-            .canonicalize()
-            .unwrap_or_else(|_| model.to_path_buf())
-            .display()
-            .to_string(),
+        model,
+        requested_sources: requested_sources.map(|paths| {
+            paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect()
+        }),
         class: class.into(),
         parameters: parameters
             .iter()
@@ -1023,6 +1076,47 @@ mod tests {
         let parsed =
             omola_core::mat::read_csv_trajectory("time,\"long, name\"\r\n0,1\r\n").unwrap();
         assert_eq!(parsed.series("long, name").unwrap(), [1.0]);
+    }
+
+    #[test]
+    fn script_sidecar_keeps_verified_path_value_without_a_second_resolution() {
+        let dir = omola_core::TempDir::new_in(&std::env::temp_dir(), "omola-source-value").unwrap();
+        let model = dir.path().join("M.mo");
+        fs::write(&model, "model M end M;").unwrap();
+        let canonical = model.canonicalize().unwrap();
+        // Synthetic path spelling makes a second canonicalize distinguishable
+        // in this serializer test; real core provenance is already canonical.
+        let reported = dir.path().join(".").join("M.mo");
+        let reported_text = reported.display().to_string();
+        assert_ne!(reported_text, canonical.display().to_string());
+        let result = |name: &str| CommandResult {
+            omc_version: "Fake OMC 1.27.1".into(),
+            output: String::new(),
+            result_file: Some(dir.path().join(name)),
+        };
+        let script = write_script_run_metadata(
+            &result("script.mat"),
+            &omola_core::SimulationSourceProvenance {
+                model: Some(reported.clone()),
+                requested_sources: vec![reported.clone()],
+            },
+            "M",
+            0,
+            &[],
+            &[],
+        )
+        .unwrap();
+        let legacy =
+            write_run_metadata(&result("direct.mat"), &reported, "M", 0, &[], &[]).unwrap();
+        let script: serde_json::Value = serde_json::from_slice(&fs::read(script).unwrap()).unwrap();
+        let legacy: serde_json::Value = serde_json::from_slice(&fs::read(legacy).unwrap()).unwrap();
+        assert_eq!(script["model"], reported_text);
+        assert_eq!(
+            script["requested_sources"],
+            serde_json::json!([reported_text])
+        );
+        assert_eq!(legacy["model"], canonical.display().to_string());
+        assert!(legacy.get("requested_sources").is_none());
     }
 
     #[test]
