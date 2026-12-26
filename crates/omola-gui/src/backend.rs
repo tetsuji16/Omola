@@ -777,44 +777,60 @@ fn run_job(
             ops,
             libraries,
         } => {
-            let result = edit::edit_script(&class, &ops).and_then(|script| {
-                let mut prefix = String::new();
-                let pins = pinned(&libraries);
-                omola_core::validate_library_pins(&pins).map_err(|e| e.to_string())?;
-                for (name, version) in &pins {
-                    prefix.push_str(&format!(
-                        "loadModel({name}, {{\"{}\"}});\n",
-                        omola_core::escape_modelica_string(version)
-                    ));
-                }
-                let source_name = if file_name.is_empty() {
-                    format!("{class}.mo")
-                } else {
-                    file_name
-                };
-                prefix.push_str(&format!(
-                    "loadString(\"{}\", \"{}\");\n",
-                    omola_core::escape_modelica_string(&doc_text),
-                    omola_core::escape_modelica_string(&source_name)
-                ));
-                prefix.push_str(&script);
-                let output = omc
-                    .run_query_script(&prefix)
-                    .map_err(|e| e.to_string())?
-                    .output;
-                if output.contains("OMOLA_EDIT_FAIL") {
-                    return Err(output);
-                }
-                let begin = output
-                    .find("OMOLA_EDIT_BEGIN")
-                    .ok_or_else(|| format!("OMC did not return edited class:\n{output}"))?
-                    + "OMOLA_EDIT_BEGIN".len();
-                let end = output[begin..]
-                    .find("OMOLA_EDIT_END")
-                    .ok_or_else(|| format!("OMC returned an incomplete edited class:\n{output}"))?
-                    + begin;
-                Ok(output[begin..end].trim().to_owned())
-            });
+            let result =
+                edit::prepare_edit(&doc_text, &class, &ops).and_then(|(edited_source, script)| {
+                    let mut prefix = String::new();
+                    let pins = pinned(&libraries);
+                    omola_core::validate_library_pins(&pins).map_err(|e| e.to_string())?;
+                    for (name, version) in &pins {
+                        prefix.push_str(&format!(
+                            "loadModel({name}, {{\"{}\"}});\n",
+                            omola_core::escape_modelica_string(version)
+                        ));
+                    }
+                    let source_name = if file_name.is_empty() {
+                        format!("{class}.mo")
+                    } else {
+                        file_name
+                    };
+                    let load = format!(
+                        "loadString(\"{}\", \"{}\")",
+                        omola_core::escape_modelica_string(&edited_source),
+                        omola_core::escape_modelica_string(&source_name)
+                    );
+                    if ops
+                        .iter()
+                        .any(|op| matches!(op, edit::EditOp::RerouteConnection { .. }))
+                    {
+                        // Never run placement operations or return a new class if
+                        // OMC cannot load the proposed source with preserved wires.
+                        prefix.push_str(&format!(
+                            "omolaWireSourceLoaded := {load};\nif omolaWireSourceLoaded then\n"
+                        ));
+                        prefix.push_str(&script);
+                        prefix.push_str(
+                            "else print(\"OMOLA_EDIT_FAIL \" + getErrorString()); end if;\n",
+                        );
+                    } else {
+                        prefix.push_str(&format!("{load};\n"));
+                        prefix.push_str(&script);
+                    }
+                    let output = omc
+                        .run_query_script(&prefix)
+                        .map_err(|e| e.to_string())?
+                        .output;
+                    if output.contains("OMOLA_EDIT_FAIL") {
+                        return Err(output);
+                    }
+                    let begin = output
+                        .find("OMOLA_EDIT_BEGIN")
+                        .ok_or_else(|| format!("OMC did not return edited class:\n{output}"))?
+                        + "OMOLA_EDIT_BEGIN".len();
+                    let end = output[begin..].find("OMOLA_EDIT_END").ok_or_else(|| {
+                        format!("OMC returned an incomplete edited class:\n{output}")
+                    })? + begin;
+                    Ok(output[begin..end].trim().to_owned())
+                });
             send(Event::ModelEdited {
                 request_id,
                 class,
@@ -996,14 +1012,14 @@ fn simulate(
                 LogTab::Simulation,
                 LogLevel::Warning,
                 "Simulation stopped.".into(),
-            ))
+            ));
         }
         Err(error) => {
             return send(Event::Log(
                 LogTab::Translation,
                 LogLevel::Error,
                 error.to_string(),
-            ))
+            ));
         }
     };
     let Some(result_file) = result.result_file else {

@@ -113,7 +113,9 @@ pub fn move_component_ops(
                 || connection.from.starts_with(&format!("{component}."));
             let to =
                 connection.to == component || connection.to.starts_with(&format!("{component}."));
-            if !from && !to {
+            // A connection without visible authored geometry should remain
+            // unannotated; do not invent a new Line while moving a component.
+            if (!from && !to) || connection.points.len() < 2 {
                 continue;
             }
             let mut moved = c.clone();
@@ -126,13 +128,13 @@ pub fn move_component_ops(
                 continue;
             };
             let points = crate::diagram_view::orthogonal_route(a, b);
-            ops.push(crate::edit::EditOp::DeleteConnection {
+            if points == connection.points {
+                continue;
+            }
+            ops.push(crate::edit::EditOp::RerouteConnection {
                 from: connection.from.clone(),
                 to: connection.to.clone(),
-            });
-            ops.push(crate::edit::EditOp::AddConnection {
-                from: connection.from.clone(),
-                to: connection.to.clone(),
+                expected_points: connection.points.clone(),
                 points,
             });
         }
@@ -1328,9 +1330,48 @@ mod tests {
         let ops = move_component_ops(&d, "a", &placement);
         assert!(matches!(ops.as_slice(), [
             crate::edit::EditOp::SetPlacement { component, .. },
-            crate::edit::EditOp::DeleteConnection { from, to },
-            crate::edit::EditOp::AddConnection { from: added_from, to: added_to, points },
-        ] if component == "a" && from == "a.p" && to == "b.p" && added_from == from && added_to == to && points[0] == [4.0, 0.0] && points[1] == [10.0, 0.0]));
+            crate::edit::EditOp::RerouteConnection { from, to, expected_points, points },
+        ] if component == "a" && from == "a.p" && to == "b.p" && expected_points.as_slice() == [[0.0, 0.0], [10.0, 0.0]] && points[0] == [4.0, 0.0] && points[1] == [10.0, 0.0]));
+    }
+
+    #[test]
+    fn moving_authored_wire_from_instance_keeps_metadata_in_prepared_source() {
+        // A local author-controlled model and corresponding simulated OMC
+        // instance JSON. The actual parser, move intent and source preparation
+        // are used; native OMC roundtrip is tested separately.
+        let part = |name, origin: [f64; 2]| {
+            serde_json::json!({
+                "$kind":"component","name":name,
+                "type":{"name":"Part","elements":[{
+                    "$kind":"component","name":"p","type":{"name":"Pin","restriction":"connector"},
+                    "annotation":{"Placement":{"transformation":{"extent":[[-10,-10],[10,10]]}}}
+                }]},
+                "annotation":{"Placement":{"transformation":{"origin":origin,"extent":[[-10,-10],[10,10]]}}}
+            })
+        };
+        let instance = serde_json::json!({
+            "elements":[part("a",[0.,0.]),part("b",[30.,0.])],
+            "connections":[{"from":"a.p","to":"b.p","annotation":{"Line":{
+                "points":[[0,0],[0,10],[30,10],[30,0]],"color":[22,88,170]
+            }}}]
+        });
+        let diagram = parse_diagram(&instance, &BTreeMap::new()).unwrap();
+        assert_eq!(diagram.connections[0].color, [22, 88, 170]);
+        let mut placement = diagram.components[0].placement.clone();
+        placement.origin = [4., 0.];
+        let ops = move_component_ops(&diagram, "a", &placement);
+        let source = r#"model M
+  Part a;
+  Part b;
+equation
+  connect(a.p,b.p) "author description" annotation(Line(points={{0,0},{0,10},{30,10},{30,0}},color={22,88,170},pattern=LinePattern.Dash),__LocalNote="unchanged");
+end M;"#;
+        let expected = source.replace("{{0,0},{0,10},{30,10},{30,0}}", "{{4, 0}, {30, 0}}");
+        let (prepared, script) = crate::edit::prepare_edit(source, "M", &ops).unwrap();
+        assert_eq!(prepared, expected);
+        assert!(script.contains("updateComponent(a, Part, M,"));
+        assert!(!script.contains("deleteConnection"));
+        assert!(!script.contains("addConnection"));
     }
 
     #[test]

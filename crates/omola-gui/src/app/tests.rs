@@ -120,6 +120,64 @@ fn graphical_edit_snapshots_undo_twice_and_redo_once() {
 }
 
 #[test]
+fn graphical_wire_reroute_history_owns_one_snapshot_and_failed_preparation_owns_none() {
+    let mut app = history_app();
+    let original = r#"model A
+  Part a annotation(Placement(transformation(origin={0,0})));
+  Part b;
+equation
+  connect(a.p,b.p) "author wire" annotation(Line(points={{0,0},{30,0}},color={22,88,170}));
+end A;"#;
+    app.documents[0].text = original.into();
+    app.refresh_outline();
+    let placement = EditOp::SetPlacement {
+        component: "a".into(),
+        type_name: "Part".into(),
+        extent: [[-10., -10.], [10., 10.]],
+        origin: [4., 0.],
+        rotation: 0.,
+    };
+    let reroute = |expected_points| EditOp::RerouteConnection {
+        from: "a.p".into(),
+        to: "b.p".into(),
+        expected_points,
+        points: vec![[4., 0.], [30., 0.]],
+    };
+    let stale = vec![placement.clone(), reroute(vec![[1., 0.], [30., 0.]])];
+    let failed = crate::edit::prepare_edit(original, "A", &stale).unwrap_err();
+    assert!(app.apply_edit("A", stale));
+    // Simulate worker completion with the actual preparation error. No OMC
+    // action or native GUI interaction is implied by this state-level test.
+    app.handle_model_edited_event(Event::ModelEdited {
+        request_id: app.pending_edit.as_ref().unwrap().request_id,
+        class: "A".into(),
+        result: Err(failed),
+    });
+    assert_eq!(app.documents[0].text, original);
+    assert!(app.documents[0].undo.is_empty() && app.documents[0].redo.is_empty());
+    assert!(!app.documents[0].dirty);
+    assert!(app.pending_edit.is_none());
+    let ops = vec![placement, reroute(vec![[0., 0.], [30., 0.]])];
+    let (prepared, _) = crate::edit::prepare_edit(original, "A", &ops).unwrap();
+    // Simulated list(A) response contains the actual prepared wire plus the
+    // intended placement move; native OMC response is tested independently.
+    let response = prepared.replace("origin={0,0}", "origin={4,0}");
+    assert!(app.apply_edit("A", ops));
+    app.handle_model_edited_event(Event::ModelEdited {
+        request_id: app.pending_edit.as_ref().unwrap().request_id,
+        class: "A".into(),
+        result: Ok(response.clone()),
+    });
+    assert_eq!(app.documents[0].text, response);
+    assert_eq!(app.documents[0].undo, vec![original.to_owned()]);
+    assert!(app.documents[0].dirty);
+    app.undo();
+    assert_eq!(app.documents[0].text, original);
+    app.redo();
+    assert_eq!(app.documents[0].text, response);
+}
+
+#[test]
 fn new_graphical_edit_after_undo_clears_redo() {
     let mut app = history_app();
     apply_snapshot_edit(&mut app, "model A\n  Real x;\nend A;");

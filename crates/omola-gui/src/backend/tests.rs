@@ -214,11 +214,13 @@ fn translate_dependent_model_with_real_omc() {
     assert!(std::fs::read_to_string(init)
         .unwrap()
         .contains("fmiModelDescription"));
-    assert!(std::fs::read_dir(&build).unwrap().all(|entry| !entry
-        .unwrap()
-        .file_name()
-        .to_string_lossy()
-        .ends_with("_res.mat")));
+    assert!(std::fs::read_dir(&build).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with("_res.mat")
+    }));
     let output = std::process::Command::new(exe)
         .current_dir(&build)
         .arg("-r=explicit-run.mat")
@@ -944,6 +946,149 @@ fn wait_for<T>(worker: &Worker, secs: u64, mut pick: impl FnMut(Event) -> Option
         thread::sleep(Duration::from_millis(50));
     }
     panic!("timed out after {secs} s");
+}
+
+#[test]
+#[ignore = "requires pinned OpenModelica; executed by native OMC CI"]
+fn moving_connected_component_preserves_wire_annotation_with_real_omc() {
+    assert!(
+        std::env::var_os("OMOLA_OMC").is_some(),
+        "configured native OMC required"
+    );
+    let root = std::env::temp_dir().join(format!("omola-wire-preservation-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let source = r#"model WireM
+  connector Pin
+    Real v;
+    flow Real i;
+  end Pin;
+  model Part
+    Pin p annotation(Placement(transformation(extent={{-10,-10},{10,10}})));
+  end Part;
+  Part a annotation(Placement(transformation(origin={0,0}, extent={{-10,-10},{10,10}})));
+  Part b annotation(Placement(transformation(origin={30,0}, extent={{-10,-10},{10,10}})));
+equation
+  connect(a.p,b.p) "authored wire" annotation(
+    Line(points={{0,0},{0,10},{30,10},{30,0}}, color={22,88,170},
+         pattern=LinePattern.Dash, thickness=0.5, arrow={Arrow.None,Arrow.Open}),
+    __OmolaNote="local note");
+end WireM;"#;
+    let file = root.join("WireM.mo");
+    std::fs::write(&file, source).unwrap();
+    let mut document = crate::model::Document::open(file.clone()).unwrap();
+    let worker = Worker::spawn(root.join("work"), || {});
+    let load = |text: String, generation: u64| {
+        worker.submit(Job::LoadInstance {
+            class: "WireM".into(),
+            generation,
+            context: ClassContext {
+                other_sources: vec![],
+                libraries: vec![],
+                user_source: Some(text),
+            },
+        });
+        wait_for(&worker, 120, |event| match event {
+            Event::Instance(class, actual, result) if class == "WireM" && actual == generation => {
+                Some(result.expect("wire instance").diagram)
+            }
+            _ => None,
+        })
+    };
+    let old = load(document.text.clone(), 1);
+    assert_eq!(old.connections.len(), 1);
+    assert_eq!(old.connections[0].color, [22, 88, 170]);
+    assert_eq!(
+        old.connections[0].points,
+        vec![[0., 0.], [0., 10.], [30., 10.], [30., 0.]]
+    );
+    let mut placement = old
+        .components
+        .iter()
+        .find(|c| c.name == "a")
+        .unwrap()
+        .placement
+        .clone();
+    placement.origin = [4., 0.];
+    let ops = crate::diagram::move_component_ops(&old, "a", &placement);
+    assert!(matches!(
+        ops.as_slice(),
+        [
+            EditOp::SetPlacement { .. },
+            EditOp::RerouteConnection { .. }
+        ]
+    ));
+    worker.submit(Job::EditModel {
+        request_id: RequestId(41),
+        doc_text: document.text.clone(),
+        file_name: "WireM.mo".into(),
+        class: "WireM".into(),
+        ops,
+        libraries: vec![],
+    });
+    let edited = wait_for(&worker, 120, |event| match event {
+        Event::ModelEdited {
+            request_id: RequestId(41),
+            result,
+            ..
+        } => Some(result.expect("wire move")),
+        _ => None,
+    });
+    document.text = crate::model::replace_class_text(&document.text, "WireM", &edited)
+        .expect("graphical edit source");
+    document.save().unwrap();
+    let reopened = crate::model::Document::open(file).unwrap();
+    assert!(
+        reopened.text.contains("\"authored wire\""),
+        "wire description changed: {}",
+        reopened.text
+    );
+    assert!(
+        reopened.text.contains("\"local note\""),
+        "wire sibling annotation value changed"
+    );
+    let compact = reopened
+        .text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>();
+    for retained in [
+        "color={22,88,170}",
+        "pattern=LinePattern.Dash",
+        "thickness=0.5",
+        "arrow={Arrow.None,Arrow.Open}",
+        "__OmolaNote=\"localnote\"",
+    ] {
+        assert!(
+            compact.contains(retained),
+            "missing annotation or description {retained}: {}",
+            reopened.text
+        );
+    }
+    let new = load(reopened.text, 2);
+    assert_eq!(new.connections.len(), 1);
+    assert_eq!(new.connections[0].from, "a.p");
+    assert_eq!(new.connections[0].to, "b.p");
+    assert_eq!(new.connections[0].color, [22, 88, 170]);
+    assert_eq!(new.connections[0].points, vec![[4., 0.], [30., 0.]]);
+    assert_eq!(
+        new.components
+            .iter()
+            .find(|c| c.name == "a")
+            .unwrap()
+            .placement
+            .origin,
+        [4., 0.]
+    );
+    assert_eq!(
+        new.components
+            .iter()
+            .find(|c| c.name == "b")
+            .unwrap()
+            .placement
+            .origin,
+        [30., 0.]
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Modelica Standard Library 4.1.0 through the GUI worker: class index, the top-level
