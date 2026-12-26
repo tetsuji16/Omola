@@ -7,7 +7,7 @@ use crate::text_editor::EditorState;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DocumentId(u64);
 
 impl DocumentId {
@@ -109,17 +109,23 @@ impl Document {
     }
 
     /// Replace the buffer with the file content (the "Reload from disk" answer of G43).
+    #[cfg(test)]
     pub fn reload(&mut self) -> std::io::Result<()> {
         let Some(path) = &self.path else {
             return Ok(());
         };
         let text = std::fs::read_to_string(path)?;
+        self.accept_reload(text);
+        Ok(())
+    }
+
+    /// Commit exactly the bytes already read and validated by the app.
+    pub(crate) fn accept_reload(&mut self, text: String) {
         self.disk_stamp = Some(fingerprint(text.as_bytes()));
         self.text = text;
         self.dirty = false;
         self.undo.clear();
         self.redo.clear();
-        Ok(())
     }
 
     /// Title shown in the edit-window tab, e.g. `BouncingBall.mo*`.
@@ -534,6 +540,36 @@ pub(crate) fn tokenize_spanned(text: &str) -> Vec<(String, usize, usize)> {
         }
     }
     out
+}
+
+/// The workbench owns one editable source per qualified class. Compare
+/// proposed declarations with other open user documents, never library
+/// indexes (user-over-library shadowing is intentional).
+pub(crate) fn validate_user_namespace<'a>(
+    source: &str,
+    others: impl IntoIterator<Item = &'a Document>,
+) -> Result<(), String> {
+    let names: std::collections::BTreeSet<_> = scan_classes(source)
+        .into_iter()
+        .map(|class| class.qualified_name)
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    for other in others {
+        if let Some(class) = scan_classes(&other.text)
+            .into_iter()
+            .find(|class| names.contains(&class.qualified_name))
+        {
+            let owner = other
+                .path
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| other.title());
+            return Err(format!("class {} is already defined in open document {owner}. Close that document first or choose a different class name.", class.qualified_name));
+        }
+    }
+    Ok(())
 }
 
 /// The class to check/simulate by default: the first non-package class, else the first class.
