@@ -1209,7 +1209,7 @@ fn simulate(
     let mut messages = Vec::new();
     let libraries = session.libraries(&request.class);
     let result = omc().and_then(|omc| {
-        omc.simulate_class_with_sources(
+        omc.simulate_class_with_source_provenance(
             &session.opened,
             &request.class,
             SimulationConfig {
@@ -1229,7 +1229,7 @@ fn simulate(
         )
     });
     match result {
-        Ok(mut command) => {
+        Ok((mut command, source)) => {
             let Some(staged_result) = command.result_file.as_ref() else {
                 return Outcome::Done(false, vec!["simulation produced no result file".into()]);
             };
@@ -1253,14 +1253,9 @@ fn simulate(
                     ));
                 }
             }
-            let model = session
-                .opened
-                .last()
-                .cloned()
-                .unwrap_or_else(|| PathBuf::from(&request.class));
-            if let Err(error) = crate::results::write_run_metadata(
+            if let Err(error) = crate::results::write_script_run_metadata(
                 &command,
-                &model,
+                &source,
                 &request.class,
                 started_at_unix_ms,
                 &request.parameters,
