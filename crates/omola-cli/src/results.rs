@@ -215,6 +215,10 @@ fn inspect_csv(path: &Path) -> Result<String, BackendError> {
 }
 
 fn inspect_omc_mat(path: &Path) -> Result<String, BackendError> {
+    // Keep the OMC inspection output, but never let it reinterpret corrupt
+    // metadata in a layout the native reader recognizes.
+    omola_core::mat::read_supported_trajectory_file(path, &[])
+        .map_err(|err| BackendError::InvalidInput(format!("{}: {err}", path.display())))?;
     let omc = Omc::discover()?;
     let quoted_path = modelica_string(&path.canonicalize()?.to_string_lossy());
     let script = format!(
@@ -424,13 +428,16 @@ fn export_csv(args: &[String]) -> Result<String, BackendError> {
     }
 
     let trajectory = if is_csv {
-        omola_core::mat::read_csv_trajectory_file(&source)
+        omola_core::mat::read_csv_trajectory_file(&source).map(Some)
+    } else if is_dsres {
+        omola_core::mat::read_selected_trajectory_file(&source, &selection.candidates()).map(Some)
     } else {
-        omola_core::mat::read_selected_trajectory_file(&source, &selection.candidates())
-    };
+        omola_core::mat::read_supported_trajectory_file(&source, &selection.candidates())
+    }
+    .map_err(|err| BackendError::InvalidInput(format!("{}: {err}", source.display())))?;
     let mut csv = String::new();
     let (variables, row_count, method) = match trajectory {
-        Ok(trajectory) => {
+        Some(trajectory) => {
             let variables = selection.resolve(&available_names(&trajectory), false)?;
             write_result_headers(&mut csv, &variables);
             let rows = write_native_trajectory_rows(&mut csv, &source, &variables, &trajectory)?;
@@ -444,13 +451,7 @@ fn export_csv(args: &[String]) -> Result<String, BackendError> {
                 },
             )
         }
-        Err(err) if is_dsres || is_csv => {
-            return Err(BackendError::InvalidInput(format!(
-                "{}: {err}",
-                source.display()
-            )))
-        }
-        Err(_) => {
+        None => {
             selection.validate_fallback()?;
             let omc = Omc::discover()?;
             let source_path = modelica_string(&source.canonicalize()?.to_string_lossy());

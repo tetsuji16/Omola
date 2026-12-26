@@ -377,8 +377,27 @@ pub fn read_selected_trajectory_file(
     read_selected_trajectory(&bytes, Some(names), false)
 }
 
+/// Try the supported Atrajectory 1.1 layouts. Only an unrecognized layout
+/// returns None; once Aclass identifies a supported layout, malformed metadata
+/// or data must be reported instead of sent to another decoder.
+pub fn read_supported_trajectory_file(
+    path: &Path,
+    names: &[String],
+) -> Result<Option<TrajectoryResult>, MatError> {
+    let bytes =
+        fs::read(path).map_err(|e| MatError(format!("could not read {}: {e}", path.display())))?;
+    let mut cursor = Cursor {
+        bytes: &bytes,
+        pos: 0,
+    };
+    let Ok(transposed) = decode_layout(&mut cursor, false) else {
+        return Ok(None);
+    };
+    decode_body(cursor, Some(names), ReadPurpose::Viewing, transposed).map(Some)
+}
+
 /// Read a trajectory for an explicit scalar handoff. Unlike ordinary viewing,
-/// transferring values must never guess the clock or truncate malformed column indices.
+/// transferring values must never guess the clock or alias the abscissa.
 pub fn read_scalar_start_file(path: &Path, names: &[String]) -> Result<TrajectoryResult, MatError> {
     let bytes =
         fs::read(path).map_err(|e| MatError(format!("could not read {}: {e}", path.display())))?;
@@ -451,9 +470,12 @@ fn decode_selected(
     selected: Option<&[String]>,
     purpose: ReadPurpose,
 ) -> Result<TrajectoryResult, MatError> {
-    let first_only = purpose == ReadPurpose::FirstObservation;
-    let strict = purpose != ReadPurpose::Viewing;
     let mut cursor = Cursor { bytes, pos: 0 };
+    let transposed = decode_layout(&mut cursor, purpose != ReadPurpose::Viewing)?;
+    decode_body(cursor, selected, purpose, transposed)
+}
+
+fn decode_layout(cursor: &mut Cursor<'_>, strict: bool) -> Result<bool, MatError> {
     let aclass = cursor.matrix_with_text_limit("Aclass", strict.then_some(false))?;
     let class_rows = aclass.text_rows(false)?;
     if class_rows.first().map(String::as_str) != Some("Atrajectory") {
@@ -468,11 +490,21 @@ fn decode_selected(
         }
         None => return err("Aclass has no version row"),
     }
-    let transposed = match class_rows.get(3).map(String::as_str) {
-        Some("binTrans") => true,
-        Some("binNormal") | None => false,
-        Some(other) => return err(format!("unsupported Aclass storage `{other}`")),
-    };
+    match class_rows.get(3).map(String::as_str) {
+        Some("binTrans") => Ok(true),
+        Some("binNormal") | None => Ok(false),
+        Some(other) => err(format!("unsupported Aclass storage `{other}`")),
+    }
+}
+
+fn decode_body(
+    mut cursor: Cursor<'_>,
+    selected: Option<&[String]>,
+    purpose: ReadPurpose,
+    transposed: bool,
+) -> Result<TrajectoryResult, MatError> {
+    let first_only = purpose == ReadPurpose::FirstObservation;
+    let strict = purpose != ReadPurpose::Viewing;
     let names = cursor
         .matrix_with_text_limit("name", strict.then_some(transposed))?
         .text_rows(transposed)?;
@@ -496,13 +528,12 @@ fn decode_selected(
             "terminal queries require exactly one named time variable"
         });
     }
-    if strict
-        && (if transposed {
-            info.rows != 4 || info.cols != count
-        } else {
-            info.cols != 4 || info.rows != count
-        })
-    {
+    let valid_info_shape = if transposed {
+        info.rows == 4 && info.cols == count
+    } else {
+        info.cols == 4 && info.rows == count
+    };
+    if !valid_info_shape {
         return err("invalid dataInfo shape");
     }
     // dataInfo is 4 x n (binTrans: rows=4, cols=n) or n x 4 (binNormal).
@@ -516,11 +547,10 @@ fn decode_selected(
             .values
             .get(index)
             .ok_or_else(|| MatError("dataInfo is too small".into()))?;
-        if strict
-            && (!value.is_finite()
-                || value.fract() != 0.0
-                || value < i32::MIN as f64
-                || value > i32::MAX as f64)
+        if !value.is_finite()
+            || value.fract() != 0.0
+            || value < i32::MIN as f64
+            || value > i32::MAX as f64
         {
             return err("nonintegral or out-of-range dataInfo entry");
         }
@@ -1133,6 +1163,96 @@ pub(crate) mod tests {
                 assert_eq!(result.variables[0].description, "Time in [s]", "{label}");
             }
         }
+    }
+
+    // Keep the fixture independent of the reader: replace its integer dataInfo
+    // matrix with hand-authored numeric metadata, preserving every other matrix.
+    fn numeric_data_info(bytes: Vec<u8>, rows: usize, cols: usize, values: &[f64]) -> Vec<u8> {
+        let name_at = bytes
+            .windows(b"dataInfo\0".len())
+            .position(|part| part == b"dataInfo\0")
+            .unwrap();
+        let start = name_at - 20;
+        let data_at = name_at + b"dataInfo\0".len();
+        let old_rows = i32::from_le_bytes(bytes[start + 4..start + 8].try_into().unwrap());
+        let old_cols = i32::from_le_bytes(bytes[start + 8..start + 12].try_into().unwrap());
+        let end = data_at + (old_rows * old_cols) as usize * 4;
+        let mut out = bytes[..start].to_vec();
+        assert_eq!(values.len(), rows * cols);
+        header(&mut out, 0, rows, cols, "dataInfo");
+        for &value in values {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out.extend_from_slice(&bytes[end..]);
+        out
+    }
+
+    #[test]
+    fn viewing_and_selected_readers_reject_corrupt_data_info() {
+        let valid: [[f64; 4]; 6] = [
+            [0.0, 1.0, 0.0, -1.0],
+            [1.0, 2.0, 0.0, 0.0],
+            [1.0, -2.0, 0.0, 0.0],
+            [2.0, 2.0, 0.0, -1.0],
+            [2.0, -2.0, 0.0, -1.0],
+            [2.0, 3.0, 0.0, -1.0],
+        ];
+        let mut accepted = Vec::new();
+        for transposed in [true, false] {
+            let storage = |info: &[[f64; 4]]| -> Vec<f64> {
+                if transposed {
+                    info.iter().flatten().copied().collect()
+                } else {
+                    (0..4)
+                        .flat_map(|field| info.iter().map(move |row| row[field]))
+                        .collect()
+                }
+            };
+            let (rows, cols) = if transposed { (4, 6) } else { (6, 4) };
+            let fixture = dymola_style_file(transposed, false);
+            let check = |label: &str, bytes: &[u8], accepted: &mut Vec<String>| {
+                for selected in [None, Some(&["z".to_owned()][..])] {
+                    if read_selected_trajectory(bytes, selected, false).is_ok() {
+                        accepted.push(format!(
+                            "{label}: transposed={transposed}, selected={selected:?}"
+                        ));
+                    }
+                }
+            };
+            let bytes = numeric_data_info(fixture.clone(), rows, cols, &storage(&valid));
+            let result = read_trajectory(&bytes).unwrap();
+            assert_eq!(result.time, [0.0, 1.0, 2.0]);
+            assert_eq!(result.series("q").unwrap(), [-4.0, -4.0, -4.0]);
+            assert_eq!(result.series("y").unwrap(), [-1.0, -0.5, -0.25]);
+            // Corrupt even an unselected variable: selection cannot legitimize the file.
+            for (field, bad) in [
+                (0, 2.9),
+                (0, f64::NAN),
+                (0, f64::INFINITY),
+                (0, 3.0),
+                (1, 2.9),
+                (1, -2.9),
+                (1, f64::NAN),
+                (1, f64::NEG_INFINITY),
+                (1, 0.0),
+                (1, 4.0),
+                (1, 2147483648.0),
+            ] {
+                let mut info = valid;
+                info[3][field] = bad;
+                let bytes = numeric_data_info(fixture.clone(), rows, cols, &storage(&info));
+                check(&format!("field {field}={bad}"), &bytes, &mut accepted);
+            }
+            let mut extra = valid.to_vec();
+            extra.push([2.0, 2.0, 0.0, -1.0]);
+            let (extra_rows, extra_cols) = if transposed { (4, 7) } else { (7, 4) };
+            let bytes = numeric_data_info(fixture, extra_rows, extra_cols, &storage(&extra));
+            check("extra variable metadata", &bytes, &mut accepted);
+        }
+        assert!(
+            accepted.is_empty(),
+            "corrupt dataInfo accepted: {accepted:#?}"
+        );
     }
 
     #[test]
