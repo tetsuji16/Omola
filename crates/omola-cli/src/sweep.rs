@@ -330,17 +330,6 @@ fn run_value_rows(
             omola_core::validate_numeric_overrides(row, "start value")?;
         }
     }
-    let model = passthrough
-        .iter()
-        .find(|(key, _)| key == "--model")
-        .map(|(_, value)| value.clone())
-        .ok_or_else(|| BackendError::InvalidInput("missing --model PATH".into()))?;
-    let class = passthrough
-        .iter()
-        .find(|(key, _)| key == "--class")
-        .map(|(_, value)| value.clone())
-        .ok_or_else(|| BackendError::InvalidInput("missing --class Modelica.Class".into()))?;
-    omola_core::validate_class_name(&class)?;
     let summary_path = output.join("sweep.json");
     if summary_path.exists() {
         return Err(BackendError::InvalidInput(format!(
@@ -348,16 +337,25 @@ fn run_value_rows(
             summary_path.display()
         )));
     }
+    // A malformed invocation is not an attempted experiment. Share the
+    // ordinary simulation parser and settings validator before reserving any
+    // output; backend/type errors specific to an individual row are handled
+    // below and still belong in the sweep report.
+    let common_arguments: Vec<String> = passthrough
+        .iter()
+        .flat_map(|(key, value)| [key.clone(), value.clone()])
+        .collect();
+    let (_, class, values) = crate::required_with_values(&common_arguments, true)?;
+    omola_core::validate_class_name(&class)?;
+    crate::simulation_settings(&values)?;
+    let model = values["--model"].clone();
     fs::create_dir_all(output)?;
     let stem = class.rsplit('.').next().unwrap_or(&class).to_owned();
     let mut records = Vec::new();
     let mut report = String::new();
     for (number, run) in runs.iter().enumerate() {
         let name = format!("run-{:03}", number + 1);
-        let mut arguments: Vec<String> = passthrough
-            .iter()
-            .flat_map(|(key, value)| [key.clone(), value.clone()])
-            .collect();
+        let mut arguments = common_arguments.clone();
         arguments.push("--output".into());
         arguments.push(output.join(&name).join(&stem).display().to_string());
         if !run.is_empty() {

@@ -25,7 +25,10 @@ Each run is written to `sweep-out/run-001`, `run-002` and so on, with its result
 run-metadata sidecar, exactly as `omola simulate` writes them. `sweep-out/sweep.json`
 lists every run with its values, its status (`ok` or `failed`), its result file and the
 error of a failed run. A failed run does not stop the others, and the command exits with an
-error when any run failed. An existing `sweep.json` is never overwritten.
+error when any run failed. An existing `sweep.json` is never overwritten. Invalid
+common simulation settings are rejected before creating output or invoking the
+compiler; they are not recorded as failures of individual runs. The single and
+multi extended-model bridge calls follow the same preflight rule.
 
 `--start-time`, `--stop-time`, `--tolerance`, `--method`, `--number-of-intervals`,
 `--output-interval` and `--result-format` are passed to every run. `--max-runs` lowers the

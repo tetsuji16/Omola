@@ -337,3 +337,111 @@ fn malformed_initial_names_are_refused_before_any_runs() {
     assert!(!dir.join("invoked").exists());
     assert!(!dir.join("trace.txt").exists());
 }
+
+#[test]
+fn invalid_common_simulation_settings_do_not_manufacture_failed_run_artifacts() {
+    let (dir, fake) = fixture(true);
+    let mut created = Vec::new();
+    let invalid = [
+        (
+            vec!["--stop-time", "NaN"],
+            "--stop-time must be finite and non-negative",
+        ),
+        (
+            vec!["--start-time", "2", "--stop-time", "1"],
+            "start time must not be later than stop time",
+        ),
+        (
+            vec!["--method", "Heun"],
+            "unknown Dymola integration algorithm",
+        ),
+        (
+            vec!["--output-interval", "0.3", "--stop-time", "1"],
+            "requires a partial final interval",
+        ),
+        (
+            vec!["--result-format", "unavailable"],
+            "--result-format must be mat or csv",
+        ),
+    ];
+    let mut wrong_diagnostics = Vec::new();
+    for (case, (flags, expected)) in invalid.iter().enumerate() {
+        for route in ["single", "multi", "sweep"] {
+            let output = format!("{route}-{case}");
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_omola"));
+            cmd.current_dir(&dir).env("OMOLA_OMC", &fake);
+            if route == "sweep" {
+                cmd.args([
+                    "sweep",
+                    "--model",
+                    "M.mo",
+                    "--class",
+                    "M",
+                    "--parameter",
+                    "n=1,2",
+                    "--output",
+                    &output,
+                ]);
+            } else {
+                let function = if route == "single" {
+                    "Dymola.simulateExtendedModel"
+                } else {
+                    "Dymola.simulateMultiExtendedModel"
+                };
+                let values = if route == "single" { "1" } else { "1;2" };
+                cmd.args([
+                    "bridge",
+                    "call",
+                    "--function",
+                    function,
+                    "--model",
+                    "M.mo",
+                    "--class",
+                    "M",
+                    "--initial-names",
+                    "n",
+                    "--initial-values",
+                    values,
+                    "--output",
+                    &output,
+                ]);
+            }
+            let result = cmd.args(flags).output().unwrap();
+            assert!(
+                !result.status.success(),
+                "{route} {flags:?} must reject invalid settings"
+            );
+            let path = dir.join(&output);
+            let summary = path.join("sweep.json");
+            let rows = if summary.exists() {
+                read_summary(&dir, &output)["runs"]
+                    .as_array()
+                    .unwrap()
+                    .len()
+            } else {
+                0
+            };
+            eprintln!("{route} {flags:?}: status={:?}, output_exists={}, summary_rows={rows}, diagnostic={}",
+                result.status.code(),path.exists(),String::from_utf8_lossy(&result.stderr).lines().next().unwrap_or_default());
+            if path.exists() {
+                created.push((route, case, rows));
+            }
+            if !String::from_utf8_lossy(&result.stderr).contains(expected) {
+                wrong_diagnostics.push((route, case));
+            }
+        }
+    }
+    assert!(
+        !dir.join("invoked").exists(),
+        "common lexical/solver validation must precede compiler discovery"
+    );
+    assert!(!dir.join("trace.txt").exists());
+    assert!(
+        created.is_empty(),
+        "invalid invocation unexpectedly created run output: {created:?}"
+    );
+    assert!(
+        wrong_diagnostics.is_empty(),
+        "missing specific request diagnostic: {wrong_diagnostics:?}"
+    );
+}
