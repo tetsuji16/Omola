@@ -70,11 +70,16 @@ omola bridge call --function Dymola.simulateMultiExtendedModel --model FILE.mo \
 ```
 
 Each row of `initialValues` is one run, applied to `initialNames` as start values, as
-`simulateModel` with `initialNames` does. The runs and `sweep.json` are the same as for
-`omola sweep`. Dymola's `finalNames` argument and the matrix of final values that Dymola
-returns are not mapped: read the values from each run's result file, for example with
-`omola results plot` or the `.mat` reader. This is a partial mapping, not a Dymola
-implementation.
+`simulateModel` with `initialNames` does. The original numeric spellings are preserved
+through each run's generated-variable type validation, rather than being rounded and
+re-serialized first. Malformed or repeated initial names are rejected before any output
+or compiler invocation. In `sweep.json`, `requested_values` contains the exact strings of
+each nonempty initial-value row, including failed rows; the existing numeric `values`
+is a binary64 display projection. Successful run metadata also retains requested
+initial values. The optional `--final-names y,x` records ordered last stored samples
+and their time for successful rows. Failed rows carry diagnostics without fabricated
+final values, and later rows still execute. This is a partial mapping, not a native
+Dymola status or return matrix.
 
 ## GUI
 

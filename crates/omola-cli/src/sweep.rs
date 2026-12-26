@@ -58,6 +58,9 @@ struct Summary {
 struct RunRecord {
     run: String,
     values: BTreeMap<String, f64>,
+    /// Exact initialValues spellings; numeric values above remain a display projection.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    requested_values: BTreeMap<String, String>,
     status: &'static str,
     result_file: Option<String>,
     run_metadata: Option<String>,
@@ -289,9 +292,19 @@ pub(crate) fn run_single_with_final_values(
     output: &Path,
     final_names: &[String],
 ) -> Result<String, BackendError> {
+    run_initial_rows_with_final_values(passthrough, &[initial], output, final_names)
+}
+
+/// Dymola single/multi bridges share lexical numeric input and typed backend validation.
+pub(crate) fn run_initial_rows_with_final_values(
+    passthrough: &[(String, String)],
+    rows: &[Vec<(String, String)>],
+    output: &Path,
+    final_names: &[String],
+) -> Result<String, BackendError> {
     run_value_rows(
         passthrough,
-        &[initial],
+        rows,
         OverrideKind::Initial,
         output,
         final_names,
@@ -307,6 +320,16 @@ fn run_value_rows(
     final_names: &[String],
     objective: Option<&Objective>,
 ) -> Result<String, BackendError> {
+    // All initial rows share the same lexical naming rules as a single
+    // extended simulation. Refuse malformed/duplicate names before an
+    // output directory is created, rather than collapse duplicate names
+    // when recording requested_values for a failed run. Typed Integer/enum
+    // validation still occurs separately for each run in the backend.
+    if kind == OverrideKind::Initial {
+        for row in runs {
+            omola_core::validate_numeric_overrides(row, "start value")?;
+        }
+    }
     let model = passthrough
         .iter()
         .find(|(key, _)| key == "--model")
@@ -357,7 +380,19 @@ fn run_value_rows(
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let label = sweep::run_label(&numeric_run);
+        let requested_values: BTreeMap<String, String> = if kind == OverrideKind::Initial {
+            run.iter().cloned().collect()
+        } else {
+            BTreeMap::new()
+        };
+        let label = if kind == OverrideKind::Initial {
+            run.iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            sweep::run_label(&numeric_run)
+        };
         let values = numeric_run.into_iter().collect();
         match crate::simulate_result(&arguments) {
             Ok((result, metadata)) => {
@@ -403,6 +438,7 @@ fn run_value_rows(
                 records.push(RunRecord {
                     run: name,
                     values,
+                    requested_values,
                     status,
                     result_file,
                     run_metadata: Some(metadata.display().to_string()),
@@ -420,6 +456,7 @@ fn run_value_rows(
                 records.push(RunRecord {
                     run: name,
                     values,
+                    requested_values,
                     status: "failed",
                     result_file: None,
                     run_metadata: None,
