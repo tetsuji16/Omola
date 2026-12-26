@@ -204,19 +204,14 @@ pub(crate) fn inspect(path: &Path) -> Result<String, BackendError> {
 }
 
 fn inspect_csv(path: &Path) -> Result<String, BackendError> {
-    let text = fs::read_to_string(path).map_err(|error| {
-        BackendError::InvalidInput(format!("could not read CSV {}: {error}", path.display()))
-    })?;
-    let records = parse_csv(&text).map_err(|message| {
-        BackendError::InvalidInput(format!("invalid CSV {}: {message}", path.display()))
-    })?;
-    let (headers, row_count) = validate_csv_records(&records).map_err(|message| {
-        BackendError::InvalidInput(format!("invalid CSV {}: {message}", path.display()))
+    let data = omola_core::mat::read_csv_trajectory_file(path).map_err(|error| {
+        BackendError::InvalidInput(format!("invalid CSV {}: {}", path.display(), error.0))
     })?;
     Ok(format!(
-        "Format: Omola CSV\nFile: {}\nRows: {row_count}\nTime column: time\nVariables: {}\nMissing values: rejected\nUnits: not available in CSV\n",
+        "Format: Omola CSV\nFile: {}\nRows: {}\nTime column: time\nVariables: {}\nMissing values: rejected\nUnits: not available in CSV\n",
         path.display(),
-        headers.iter().skip(1).cloned().collect::<Vec<_>>().join(", ")
+        data.time.len(),
+        data.variables.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(", ")
     ))
 }
 
@@ -614,120 +609,6 @@ fn read_mat_rows(
         .collect())
 }
 
-fn parse_csv(text: &str) -> Result<Vec<Vec<String>>, String> {
-    let mut records = Vec::new();
-    let mut record = Vec::new();
-    let mut field = String::new();
-    let mut chars = text.chars().peekable();
-    let mut quoted = false;
-    let mut closed_quote = false;
-    while let Some(ch) = chars.next() {
-        if quoted {
-            match ch {
-                '"' if chars.peek() == Some(&'"') => {
-                    chars.next();
-                    field.push('"');
-                }
-                '"' => {
-                    quoted = false;
-                    closed_quote = true;
-                }
-                value => field.push(value),
-            }
-        } else {
-            match ch {
-                '"' if field.is_empty() && !closed_quote => quoted = true,
-                '"' => return Err("quote inside an unquoted field".into()),
-                ',' => {
-                    record.push(std::mem::take(&mut field));
-                    closed_quote = false;
-                }
-                '\n' => {
-                    record.push(std::mem::take(&mut field));
-                    records.push(std::mem::take(&mut record));
-                    closed_quote = false;
-                }
-                '\r' if chars.peek() == Some(&'\n') => {
-                    chars.next();
-                    record.push(std::mem::take(&mut field));
-                    records.push(std::mem::take(&mut record));
-                    closed_quote = false;
-                }
-                value if closed_quote && !value.is_whitespace() => {
-                    return Err("unexpected data after a closing quote".into())
-                }
-                _value if closed_quote => {}
-                value => field.push(value),
-            }
-        }
-    }
-    if quoted {
-        return Err("unterminated quoted field".into());
-    }
-    if !field.is_empty() || !record.is_empty() || closed_quote {
-        record.push(field);
-        records.push(record);
-    }
-    if records
-        .iter()
-        .any(|record| record.len() == 1 && record[0].is_empty())
-    {
-        return Err("blank records are not allowed".into());
-    }
-    Ok(records)
-}
-
-fn validate_csv_records(records: &[Vec<String>]) -> Result<(Vec<String>, usize), String> {
-    let headers = records.first().ok_or("CSV is empty")?;
-    if headers.len() < 2 || headers.first().map(String::as_str) != Some("time") {
-        return Err("the first column must be `time` and at least one variable is required".into());
-    }
-    if headers.iter().any(String::is_empty) {
-        return Err("headers must not be empty".into());
-    }
-    if headers.iter().collect::<BTreeSet<_>>().len() != headers.len() {
-        return Err("headers must be unique".into());
-    }
-    if records.len() < 2 {
-        return Err("CSV has no data rows".into());
-    }
-    let mut times = Vec::with_capacity(records.len() - 1);
-    for (index, row) in records.iter().skip(1).enumerate() {
-        if row.len() != headers.len() {
-            return Err(format!(
-                "row {} has {} fields; expected {}",
-                index + 2,
-                row.len(),
-                headers.len()
-            ));
-        }
-        if row.iter().any(|field| field.trim().is_empty()) {
-            return Err(format!("row {} contains a missing value", index + 2));
-        }
-        let time = row[0]
-            .parse::<f64>()
-            .ok()
-            .filter(|number| number.is_finite())
-            .ok_or_else(|| format!("row {} has an invalid time value", index + 2))?;
-        for (column, value) in row.iter().enumerate().skip(1) {
-            if value
-                .parse::<f64>()
-                .ok()
-                .is_none_or(|number| !number.is_finite())
-            {
-                return Err(format!(
-                    "row {} variable `{}` is not a finite number",
-                    index + 2,
-                    headers[column]
-                ));
-            }
-        }
-        times.push(time);
-    }
-    validate_time_values(times.iter().copied())?;
-    Ok((headers.clone(), times.len()))
-}
-
 fn validate_time_values(values: impl IntoIterator<Item = f64>) -> Result<(), String> {
     let mut previous = f64::NEG_INFINITY;
     for time in values {
@@ -934,11 +815,16 @@ mod tests {
                 "2".into(),
             ],
         );
-        let records = parse_csv(&text).unwrap();
-        let (headers, rows) = validate_csv_records(&records).unwrap();
-        assert_eq!(headers, ["time", "plant, output", "a\"b"]);
-        assert_eq!(rows, 1);
-        assert_eq!(records[1][1].parse::<f64>().unwrap(), 1.2345678901234567);
+        let data = omola_core::mat::read_csv_trajectory(&text).unwrap();
+        assert_eq!(
+            data.variables
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect::<Vec<_>>(),
+            ["plant, output", "a\"b"]
+        );
+        assert_eq!(data.time, [0.0]);
+        assert_eq!(data.series("plant, output").unwrap(), [1.2345678901234567]);
     }
 
     #[test]
@@ -969,15 +855,16 @@ mod tests {
     #[test]
     fn csv_missing_values_and_non_monotonic_time_are_rejected() {
         for invalid in ["time,x\n0,\n", "time,x\n0,1\n2,3\n1,4\n"] {
-            let error = validate_csv_records(&parse_csv(invalid).unwrap()).unwrap_err();
+            let error = omola_core::mat::read_csv_trajectory(invalid).unwrap_err().0;
             assert!(error.contains("missing") || error.contains("monotonic"));
         }
     }
 
     #[test]
     fn quoted_names_and_crlf_are_parsed() {
-        let parsed = parse_csv("time,\"long, name\"\r\n0,1\r\n").unwrap();
-        assert_eq!(parsed[0], ["time", "long, name"]);
+        let parsed =
+            omola_core::mat::read_csv_trajectory("time,\"long, name\"\r\n0,1\r\n").unwrap();
+        assert_eq!(parsed.series("long, name").unwrap(), [1.0]);
     }
 
     #[test]
