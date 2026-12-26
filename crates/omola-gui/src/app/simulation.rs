@@ -4,7 +4,7 @@ use super::*;
 
 impl OmolaApp {
     pub fn check(&mut self) {
-        let Some(class) = self.active.clone() else {
+        let Some(class) = self.active_class().map(str::to_owned) else {
             return self.error(LogTab::Syntax, "No model is open.".into());
         };
         self.log_tab = LogTab::Syntax;
@@ -30,7 +30,7 @@ impl OmolaApp {
                 "A parameter sweep is running; stop it first.".into(),
             );
         }
-        let Some(class) = self.active.clone() else {
+        let Some(class) = self.active_class().map(str::to_owned) else {
             return self.error(LogTab::Translation, "No model is open.".into());
         };
         self.submit_simulation(class, Vec::new());
@@ -94,7 +94,7 @@ impl OmolaApp {
 
     /// Translate the active model (`buildModel`) without simulating it (G46).
     pub fn translate(&mut self) {
-        let Some(class) = self.active.clone() else {
+        let Some(class) = self.active_class().map(str::to_owned) else {
             return self.error(LogTab::Translation, "No model is open.".into());
         };
         if self.restriction_of(&class).as_deref() == Some("package") {
@@ -114,13 +114,17 @@ impl OmolaApp {
 
     /// Whether "Save in Model" can run: a user model is active and no edit is pending.
     pub fn can_store_setup(&self) -> bool {
-        self.pending_edit.is_none() && self.active.as_ref().is_some_and(|c| self.is_user_class(c))
+        self.pending_edit.is_none() && self.active_class().is_some_and(|c| self.is_user_class(c))
     }
 
     /// Write the general setup into the `experiment` annotation of the active user
     /// model (G48). Other annotations are kept: the edit goes through the OMC API.
     pub fn save_setup_in_model(&mut self) {
-        let Some(class) = self.active.clone().filter(|c| self.is_user_class(c)) else {
+        let Some(class) = self
+            .active_class()
+            .map(str::to_owned)
+            .filter(|c| self.is_user_class(c))
+        else {
             return self.error(
                 LogTab::Syntax,
                 "Only a user model can store the simulation setup.".into(),
@@ -171,7 +175,7 @@ impl OmolaApp {
             return;
         };
         if restriction == "package"
-            || self.active.as_deref() != Some(class)
+            || self.active_class() != Some(class)
             || self.setup_edited_by_user
             || self.setup_from.as_deref() == Some(class)
         {

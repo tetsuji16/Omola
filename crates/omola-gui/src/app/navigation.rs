@@ -3,74 +3,109 @@
 use super::*;
 
 impl OmolaApp {
-    /// Show a class in the edit window (new tab if needed) and record history.
+    /// Show a class in the edit window and record history.
     pub fn open_class(&mut self, class: &str) {
-        self.navigate(class);
-        if self
-            .history
-            .get(self.history_pos.wrapping_sub(1))
-            .map(String::as_str)
-            != Some(class)
-            || self.history.is_empty()
-        {
+        self.open_target(ModelTarget::Class(class.to_owned()));
+    }
+
+    fn edit_target_for_class(&self, class: &str) -> ModelTarget {
+        match self.doc_of(class) {
+            Some(doc) if !self.class_has_boundary(doc, class) => {
+                ModelTarget::Draft(self.documents[doc].id)
+            }
+            _ => ModelTarget::Class(class.to_owned()),
+        }
+    }
+
+    pub fn open_target(&mut self, target: ModelTarget) {
+        let target = match target {
+            ModelTarget::Class(class) => self.edit_target_for_class(&class),
+            target => target,
+        };
+        if !self.navigate(&target) {
+            return;
+        }
+        if self.history.get(self.history_pos.wrapping_sub(1)) != Some(&target) {
             self.history.truncate(self.history_pos);
-            self.history.push(class.to_owned());
+            self.history.push(target);
             self.history_pos = self.history.len();
         }
     }
 
-    pub(super) fn navigate(&mut self, class: &str) {
-        if !self.model_tabs.iter().any(|t| t == class) {
-            // Replace the active tab (like single-clicking in the package browser),
-            // unless it is a user model, which keeps its own tab.
+    pub(super) fn navigate(&mut self, target: &ModelTarget) -> bool {
+        if matches!(target, ModelTarget::Draft(_)) && self.document_for_target(target).is_none() {
+            return false;
+        }
+        if !self.model_tabs.contains(target) {
+            // Replace a library tab only; a user document, including a draft, owns its tab.
             match self
                 .active
                 .as_ref()
                 .and_then(|a| self.model_tabs.iter().position(|t| t == a))
             {
-                Some(i) if !self.is_user_class(&self.model_tabs[i]) => {
-                    self.model_tabs[i] = class.to_owned()
+                Some(i) if self.document_for_target(&self.model_tabs[i]).is_none() => {
+                    self.model_tabs[i] = target.clone()
                 }
-                _ => self.model_tabs.push(class.to_owned()),
+                _ => self.model_tabs.push(target.clone()),
             }
         }
-        let changed = self.active.as_deref() != Some(class);
-        self.active = Some(class.to_owned());
+        let changed = self.active.as_ref() != Some(target);
+        self.active = Some(target.clone());
         if changed {
             self.reset_diagram_view();
             self.clear_diagram_interaction();
+            self.pending_editor_event = None;
         }
+        let Some(class) = target.class() else {
+            self.tab = RibbonTab::Text;
+            return true;
+        };
         if let Some(Loadable::Ready(page)) = self.docs.get(class) {
             let restriction = page.doc.restriction.clone();
             let experiment = page.doc.experiment;
             self.apply_experiment(class, &restriction, experiment);
         }
-        // Expand the package browser down to the class.
         let mut prefix = String::new();
         for part in class.split('.') {
             if !prefix.is_empty() {
-                self.expanded.insert(prefix.clone());
                 prefix.push('.');
             }
             prefix.push_str(part);
+            self.expanded.insert(prefix.clone());
         }
         self.request_doc(class);
         self.request_components(class);
         if self.tab == RibbonTab::Text {
             self.request_text(class);
         }
+        true
     }
 
     pub fn open_in_new_tab(&mut self, class: &str) {
-        if !self.model_tabs.iter().any(|t| t == class) {
-            self.model_tabs.push(class.to_owned());
-        }
-        self.open_class(class);
+        self.open_target_in_new_tab(self.edit_target_for_class(class));
     }
 
+    pub(super) fn open_target_in_new_tab(&mut self, target: ModelTarget) {
+        if !self.model_tabs.contains(&target) {
+            self.model_tabs.push(target.clone());
+        }
+        self.open_target(target);
+    }
+
+    #[cfg(test)]
     pub fn close_tab(&mut self, class: &str) {
-        self.model_tabs.retain(|t| t != class);
-        if self.active.as_deref() == Some(class) {
+        self.close_target(&ModelTarget::Class(class.to_owned()));
+    }
+
+    pub fn close_target(&mut self, target: &ModelTarget) {
+        if matches!(target, ModelTarget::Draft(_)) {
+            if let Some(doc) = self.document_for_target(target) {
+                self.request_close_document(doc);
+                return;
+            }
+        }
+        self.model_tabs.retain(|t| t != target);
+        if self.active.as_ref() == Some(target) {
             if let Some(next) = self.model_tabs.last().cloned() {
                 self.navigate(&next);
             } else {
@@ -87,6 +122,23 @@ impl OmolaApp {
         self.diagram_drag = None;
         self.connection_drag = None;
         self.pending_placement = None;
+    }
+
+    /// A source edit can merge several class history targets into a single
+    /// draft; keep one entry per adjacent run, with its current cursor.
+    pub(super) fn compact_history(&mut self) {
+        let mut compact = Vec::with_capacity(self.history.len());
+        let mut position = 0;
+        for (i, target) in std::mem::take(&mut self.history).into_iter().enumerate() {
+            if compact.last() != Some(&target) {
+                compact.push(target);
+            }
+            if i < self.history_pos {
+                position = compact.len();
+            }
+        }
+        self.history = compact;
+        self.history_pos = position;
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -400,7 +452,7 @@ impl OmolaApp {
             Layer::Documentation => self.tab = RibbonTab::Documentation,
             Layer::Text => {
                 self.tab = RibbonTab::Text;
-                if let Some(active) = self.active.clone() {
+                if let Some(active) = self.active_class().map(str::to_owned) {
                     self.request_text(&active);
                 }
             }
@@ -416,7 +468,11 @@ impl OmolaApp {
         };
         match &self.active {
             None => format!("Omola - Modelica Workbench - [{layer}]"),
-            Some(class) => {
+            Some(ModelTarget::Draft(owner)) => {
+                let label = self.target_label(&ModelTarget::Draft(*owner));
+                format!("{label} - Draft - [{layer}]")
+            }
+            Some(ModelTarget::Class(class)) => {
                 let read_only = if self.is_user_class(class) {
                     ""
                 } else {

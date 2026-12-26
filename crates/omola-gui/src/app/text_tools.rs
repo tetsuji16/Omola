@@ -36,12 +36,7 @@ pub fn replace_all(text: &str, needle: &str, replacement: &str) -> (String, usiz
 impl OmolaApp {
     /// Document of the active class when it is a user model (library text is read-only).
     pub fn editable_text_doc(&self) -> Option<usize> {
-        let class = self.active.as_ref()?;
-        if self.is_user_class(class) {
-            self.doc_of(class)
-        } else {
-            None
-        }
+        self.active_doc()
     }
 
     pub fn open_goto_line_dialog(&mut self) {

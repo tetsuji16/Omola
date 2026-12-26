@@ -255,7 +255,7 @@ impl OmolaApp {
         self.plot_options = false;
         self.ribbon_collapsed = false;
         if tab == RibbonTab::Text {
-            if let Some(active) = self.active.clone() {
+            if let Some(active) = self.active_class().map(str::to_owned) {
                 self.request_text(&active);
             }
         }
@@ -622,14 +622,18 @@ impl OmolaApp {
         let mut chosen = None;
         egui::Popup::menu(response).show(|ui| {
             let mut seen = std::collections::BTreeSet::new();
-            for class in self.history.iter().rev() {
-                if seen.insert(class.clone()) && ui.button(class).clicked() {
-                    chosen = Some(class.clone());
+            for target in self.history.iter().rev() {
+                let label = target
+                    .class()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| self.target_label(target));
+                if seen.insert(target.clone()) && ui.button(label).clicked() {
+                    chosen = Some(target.clone());
                 }
             }
         });
         if let Some(class) = chosen {
-            self.open_class(&class);
+            self.open_target(class);
         }
     }
 
@@ -708,10 +712,7 @@ impl OmolaApp {
                 }
             });
         });
-        let delete_enabled = self
-            .active
-            .as_deref()
-            .is_some_and(|c| self.is_user_class(c))
+        let delete_enabled = self.active_class().is_some_and(|c| self.is_user_class(c))
             && self.selected_component.is_some();
         if clipboard_group(ui, false, false, delete_enabled).1 {
             self.delete_selected_component();
@@ -839,11 +840,12 @@ impl OmolaApp {
     }
 
     fn text_ribbon(&mut self, ui: &mut egui::Ui) {
-        let editable = self.active.as_ref().is_some_and(|c| self.is_user_class(c));
-        let copy_enabled = self.active.as_deref().is_some_and(|class| {
-            self.doc_of(class).is_some()
-                || matches!(self.texts.get(class), Some(Loadable::Ready(_)))
-        });
+        let editable = self.editable_text_doc().is_some();
+        let copy_enabled = editable
+            || self.active_class().is_some_and(|class| {
+                self.doc_of(class).is_some()
+                    || matches!(self.texts.get(class), Some(Loadable::Ready(_)))
+            });
         self.model_group(ui, false);
         group(ui, "History", |ui| {
             column(ui, |ui| {

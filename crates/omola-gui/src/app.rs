@@ -13,7 +13,7 @@ use crate::diagram::Placement;
 use crate::edit::EditOp;
 use crate::html::{self, Block};
 use crate::library::{self, ClassDoc, LibrarySpec, LoadedLibrary};
-use crate::model::{default_class, scan_classes, ClassEntry as UserClass, Document};
+use crate::model::{default_class, scan_classes, ClassEntry as UserClass, Document, DocumentId};
 use crate::text_editor::{location_is_for, parse_omc_locations, SourceLocation};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -249,73 +249,7 @@ pub struct RenameDialog {
 }
 
 pub fn component_name_error(new: &str, existing: &[String], old: &str) -> Option<&'static str> {
-    const KEYWORDS: &[&str] = &[
-        "algorithm",
-        "and",
-        "annotation",
-        "block",
-        "break",
-        "class",
-        "connect",
-        "connector",
-        "constant",
-        "der",
-        "discrete",
-        "each",
-        "else",
-        "elseif",
-        "elsewhen",
-        "encapsulated",
-        "end",
-        "enumeration",
-        "equation",
-        "expandable",
-        "extends",
-        "external",
-        "false",
-        "final",
-        "flow",
-        "for",
-        "function",
-        "if",
-        "import",
-        "impure",
-        "in",
-        "initial",
-        "inner",
-        "input",
-        "loop",
-        "model",
-        "not",
-        "operator",
-        "or",
-        "outer",
-        "output",
-        "package",
-        "parameter",
-        "partial",
-        "protected",
-        "public",
-        "pure",
-        "record",
-        "redeclare",
-        "replaceable",
-        "return",
-        "stream",
-        "then",
-        "true",
-        "type",
-        "when",
-        "while",
-        "within",
-    ];
-    let mut chars = new.chars();
-    if !matches!(chars.next(),Some(c) if c=='_'||c.is_ascii_alphabetic())
-        || !chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
-    {
-        return Some("Not a valid Modelica identifier");
-    }
-    if KEYWORDS.contains(&new) {
+    if !crate::model::is_identifier(new) {
         return Some("Not a valid Modelica identifier");
     }
     if new != old && existing.iter().any(|n| n == new) {
@@ -411,6 +345,31 @@ pub struct PendingModelEdit {
     pub rename_selection: Option<(String, String)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ModelTarget {
+    Class(String),
+    Draft(DocumentId),
+}
+
+impl ModelTarget {
+    pub fn class(&self) -> Option<&str> {
+        match self {
+            Self::Class(class) => Some(class),
+            Self::Draft(_) => None,
+        }
+    }
+}
+impl From<String> for ModelTarget {
+    fn from(class: String) -> Self {
+        Self::Class(class)
+    }
+}
+impl From<&str> for ModelTarget {
+    fn from(class: &str) -> Self {
+        Self::Class(class.to_owned())
+    }
+}
+
 pub struct OmolaApp {
     pub tab: RibbonTab,
     pub graphics_layer: Layer,
@@ -424,10 +383,10 @@ pub struct OmolaApp {
     pub package_filter: String,
     /// Cached Package Browser matches for the normalized query.
     pub package_search_cache: Option<(String, Vec<String>)>,
-    /// Open model tabs (qualified class names) and the active one.
-    pub model_tabs: Vec<String>,
-    pub active: Option<String>,
-    pub history: Vec<String>,
+    /// A parsed class or a document without a class in its current source.
+    pub model_tabs: Vec<ModelTarget>,
+    pub active: Option<ModelTarget>,
+    pub history: Vec<ModelTarget>,
     pub history_pos: usize,
     pub docs: BTreeMap<String, Loadable<DocPage>>,
     pub texts: BTreeMap<String, Loadable<String>>,
@@ -616,7 +575,7 @@ impl OmolaApp {
         }
         // Like a fresh workbench session: an empty model "Unnamed" is always available.
         let unnamed = app.add_unnamed();
-        app.model_tabs.push(unnamed);
+        app.model_tabs.push(unnamed.into());
 
         // Restore persisted state if available.
         let persisted = cc
@@ -848,7 +807,7 @@ impl OmolaApp {
                         None => self.libraries.push(state),
                     }
                     // Re-request documentation that waited for this index.
-                    if let Some(active) = self.active.clone() {
+                    if let Some(active) = self.active_class().map(str::to_owned) {
                         if !self.docs.contains_key(&active) {
                             self.request_doc(&active);
                         }

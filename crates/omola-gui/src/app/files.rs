@@ -35,10 +35,8 @@ impl OmolaApp {
             .iter()
             .position(|d| d.path.as_deref().is_some_and(|own| same_file(own, &path)))
         {
-            let first = self.first_class_of(i);
-            if let Some(class) = first {
-                self.open_in_new_tab(&class);
-            }
+            let target = self.document_edit_target(i);
+            self.open_target_in_new_tab(target);
             return;
         }
         match Document::open(path.clone()) {
@@ -57,9 +55,9 @@ impl OmolaApp {
                 self.refresh_outline();
                 self.info(LogTab::Syntax, format!("Opened {}", path.display()));
                 push_recent(&mut self.recent_files, path);
-                if let Some(class) = self.first_class_of(self.documents.len() - 1) {
-                    self.open_in_new_tab(&class);
-                }
+                let i = self.documents.len() - 1;
+                let target = self.document_edit_target(i);
+                self.open_target_in_new_tab(target);
             }
             Err(e) => self.error(
                 LogTab::Syntax,
@@ -77,6 +75,20 @@ impl OmolaApp {
             .map(|(c, _)| c.clone())
             .collect();
         default_class(&classes)
+    }
+
+    /// The outline is deliberately permissive while typing, but only a
+    /// declaration with a recognizable closing boundary can own class views.
+    /// This is a structural gate, not a substitute for OMC syntax checking.
+    pub(super) fn document_edit_target(&self, doc: usize) -> ModelTarget {
+        self.first_class_of(doc)
+            .filter(|class| self.class_has_boundary(doc, class))
+            .map(ModelTarget::Class)
+            .unwrap_or(ModelTarget::Draft(self.documents[doc].id))
+    }
+
+    pub(super) fn class_has_boundary(&self, doc: usize, class: &str) -> bool {
+        crate::model::class_range(&self.documents[doc].text, class).is_some()
     }
 
     /// Save the document of the active class (asks for a path if it was never saved).
@@ -205,12 +217,10 @@ impl OmolaApp {
     /// File > Close: close the document of the active user model, or the tab of a
     /// library class.
     pub fn close_active(&mut self) {
-        let Some(class) = self.active.clone() else {
-            return;
-        };
-        match self.doc_of(&class) {
-            Some(doc) if self.is_user_class(&class) => self.request_close_document(doc),
-            _ => self.close_tab(&class),
+        if let Some(doc) = self.active_doc() {
+            self.request_close_document(doc);
+        } else if let Some(target) = self.active.clone() {
+            self.close_target(&target);
         }
     }
 
@@ -244,13 +254,15 @@ impl OmolaApp {
             return self.error(LogTab::Syntax, "A model edit is still running.".into());
         }
         let title = self.documents[doc].title().trim_end_matches('*').to_owned();
-        let active_closed = self
-            .active
-            .as_ref()
-            .is_some_and(|a| classes.iter().any(|c| c == a));
+        let owner = self.documents[doc].id;
+        let active_closed = self.active_doc() == Some(doc);
+        let owns = |target: &ModelTarget| match target {
+            ModelTarget::Class(class) => classes.contains(class),
+            ModelTarget::Draft(id) => *id == owner,
+        };
+        self.model_tabs.retain(|target| !owns(target));
         self.invalidate_model_dialogs(&classes);
         for class in &classes {
-            self.model_tabs.retain(|t| t != class);
             self.docs.remove(class);
             self.icons.remove(class);
             self.model_diagrams.remove(class);
@@ -259,8 +271,17 @@ impl OmolaApp {
         for class in &classes {
             self.forget_instance(class);
         }
-        self.history.retain(|c| !classes.contains(c));
-        self.history_pos = self.history_pos.min(self.history.len());
+        // Keep the cursor on the same retained history entry when older
+        // entries disappear; simply clamping used to jump over entries.
+        let removed_before = self
+            .history
+            .iter()
+            .take(self.history_pos)
+            .filter(|target| owns(target))
+            .count();
+        self.history.retain(|target| !owns(target));
+        self.history_pos = self.history_pos.saturating_sub(removed_before);
+        self.compact_history();
         self.documents.remove(doc);
         // Document indices changed: questions about a document are no longer valid.
         self.pending_close = None;
@@ -283,7 +304,7 @@ impl OmolaApp {
             self.active = None;
             self.clear_diagram_interaction();
             if let Some(next) = self.model_tabs.last().cloned() {
-                self.open_class(&next);
+                self.open_target(next);
             }
         }
         self.info(LogTab::Syntax, format!("Closed {title}"));
@@ -513,7 +534,7 @@ impl OmolaApp {
             .map(|(c, _)| c.qualified_name.clone())
             .collect();
         self.invalidate_model_dialogs(&edited);
-        self.stale_instances.extend(edited);
+        self.stale_instances.extend(edited.iter().cloned());
         self.refresh_outline();
         // User-defined icons can change with the source, including nested component types.
         // Invalidate both old and current names so Diagram and Icon reload fresh graphics.
@@ -524,13 +545,54 @@ impl OmolaApp {
         for class in &self.user_classes {
             self.icons.remove(&class.qualified_name);
         }
-        if let Some(active) = self.active.clone() {
-            if !self.is_user_class(&active) && self.restriction_of(&active).is_none() {
-                // The class was renamed in the editor: follow the document's first class.
-                if let Some(first) = self.first_class_of(doc) {
-                    self.model_tabs.retain(|t| t != &active);
-                    self.open_in_new_tab(&first);
-                }
+        // Resolve names from the edited document's previous outline, not from
+        // the global namespace after the edit. A library may expose the old
+        // name, but it must never replace the user's source editor.
+        let Some(owner) = self.documents.get(doc).map(|d| d.id) else {
+            return;
+        };
+        let fallback = self.document_edit_target(doc);
+        // Scan only referenced classes, rather than re-lexing for every class
+        // in a potentially large package.
+        let referenced: BTreeSet<&str> = self
+            .model_tabs
+            .iter()
+            .chain(&self.history)
+            .chain(self.active.iter())
+            .filter_map(ModelTarget::class)
+            .collect();
+        let removed: BTreeSet<String> = edited
+            .into_iter()
+            .filter(|name| referenced.contains(name.as_str()))
+            .filter(|name| self.doc_of(name) != Some(doc) || !self.class_has_boundary(doc, name))
+            .collect();
+        let remap = |target: &mut ModelTarget| {
+            let vanished = match target {
+                ModelTarget::Class(class) => removed.contains(class),
+                ModelTarget::Draft(id) => *id == owner,
+            };
+            if vanished {
+                *target = fallback.clone();
+            }
+        };
+        let old_active = self.active.clone();
+        for tab in &mut self.model_tabs {
+            remap(tab);
+        }
+        let mut unique = BTreeSet::new();
+        self.model_tabs.retain(|tab| unique.insert(tab.clone()));
+        for target in &mut self.history {
+            remap(target);
+        }
+        self.compact_history();
+        if let Some(active) = self.active.as_mut() {
+            remap(active);
+        }
+        if self.active != old_active {
+            if let Some(target) = self.active.clone() {
+                // navigate observes the change so no old view selection stays live.
+                self.active = old_active;
+                self.navigate(&target);
             }
         }
     }

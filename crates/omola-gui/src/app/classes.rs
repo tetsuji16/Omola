@@ -64,9 +64,37 @@ impl OmolaApp {
         owners.all(|other| other == owner).then_some(owner)
     }
 
-    /// The document of the active class, if it is a user class.
+    /// Editable document of the active parsed class or incomplete draft.
     pub fn active_doc(&self) -> Option<usize> {
-        self.active.as_deref().and_then(|c| self.doc_of(c))
+        self.active
+            .as_ref()
+            .and_then(|target| self.document_for_target(target))
+    }
+
+    pub fn active_class(&self) -> Option<&str> {
+        self.active.as_ref().and_then(ModelTarget::class)
+    }
+
+    pub fn document_for_target(&self, target: &ModelTarget) -> Option<usize> {
+        match target {
+            ModelTarget::Class(class) => self.doc_of(class),
+            ModelTarget::Draft(owner) => self.documents.iter().position(|doc| doc.id == *owner),
+        }
+    }
+
+    /// A draft is a document, never a pretend class.
+    pub fn target_label(&self, target: &ModelTarget) -> String {
+        match target {
+            ModelTarget::Class(class) => crate::model::tab_label(
+                class,
+                self.document_for_target(target)
+                    .is_some_and(|i| self.documents[i].dirty),
+            ),
+            ModelTarget::Draft(_) => self
+                .document_for_target(target)
+                .map(|i| self.documents[i].title())
+                .unwrap_or_else(|| "Closed draft".into()),
+        }
     }
 
     /// Context for OMC queries about `class`: loaded libraries plus the user buffer if needed.

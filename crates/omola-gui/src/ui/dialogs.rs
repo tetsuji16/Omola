@@ -129,7 +129,7 @@ impl OmolaApp {
             .show(ctx, |ui| {
                 ui.label(format!(
                     "Model: {}",
-                    self.active.clone().unwrap_or_else(|| "-".into())
+                    self.active_class().map(str::to_owned).unwrap_or_else(|| "-".into())
                 ));
                 let mut remove = None;
                 egui::Grid::new("sweep_fields")
@@ -471,7 +471,7 @@ impl OmolaApp {
             .show(ctx, |ui| {
                 ui.label(format!(
                     "Model: {}",
-                    self.active.clone().unwrap_or_else(|| "-".into())
+                    self.active_class().map(str::to_owned).unwrap_or_else(|| "-".into())
                 ));
                 ui.separator();
                 ui.strong("General");
