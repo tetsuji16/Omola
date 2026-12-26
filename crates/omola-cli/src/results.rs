@@ -1118,6 +1118,30 @@ mod tests {
     }
 
     #[test]
+    fn clipped_plot_never_replaces_previous_svg_or_creates_new_output() {
+        let dir = omola_core::TempDir::new_in(&std::env::temp_dir(), "omola-legend-fit").unwrap();
+        let csv = dir.path().join("result.csv");
+        let names: Vec<_> = (0..20).map(|i| format!("x{i}")).collect();
+        let row = (0..20).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        fs::write(
+            &csv,
+            format!("time,{}\n0,{row}\n1,{row}\n", names.join(",")),
+        )
+        .unwrap();
+        let previous = dir.path().join("previous.svg");
+        plot_to_svg(&csv, &names, &previous, (640, 250)).unwrap();
+        let original = fs::read(&previous).unwrap();
+        let new_output = dir.path().join("new/plot.svg");
+        for output in [&previous, &new_output] {
+            let error = plot_to_svg(&csv, &names, output, (640, 150)).unwrap_err();
+            assert!(error.to_string().contains("legend and chart"), "{error}");
+        }
+        assert_eq!(fs::read(previous).unwrap(), original);
+        assert!(!new_output.exists());
+        assert!(!new_output.parent().unwrap().exists());
+    }
+
+    #[test]
     fn plot_writes_svg_from_csv_and_names_missing_variables() {
         let dir = std::env::temp_dir().join(format!("omola-plot-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

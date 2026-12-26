@@ -225,6 +225,7 @@ pub enum PlotError {
     NoSamples,
     InvalidVariableName,
     AxisLabelsDoNotFit,
+    LegendDoesNotFit,
 }
 
 impl fmt::Display for PlotError {
@@ -254,6 +255,10 @@ impl fmt::Display for PlotError {
                 f,
                 "plot is too small for the numeric axis labels; use a larger size"
             ),
+            PlotError::LegendDoesNotFit => write!(
+                f,
+                "plot is too small for the legend and chart; increase the image width or height, or select fewer variables"
+            ),
         }
     }
 }
@@ -264,6 +269,29 @@ const RIGHT: f64 = 16.0;
 const TOP: f64 = 12.0;
 const BOTTOM: f64 = 40.0;
 const LEGEND_ROW: f64 = 18.0;
+
+// SVG uses an 11px sans-serif font. Like the numeric-axis estimate below,
+// reserve conservative glyph advances rather than assume every label fits
+// the default column. The padding separates neighbouring labels and swatches.
+fn legend_item_width(name: &str) -> f64 {
+    let text: f64 = name
+        .chars()
+        .map(|ch| match ch {
+            'W' | 'M' | 'w' | 'm' => 12.0,
+            ' ' | 'i' | 'l' | 'I' | 'j' | 't' | 'f' | 'r' | '.' | ':' | ',' | ';' | '!' | '|'
+            | '\'' | '`' | '\t' | '\n' | '\r' => 5.5,
+            _ if ch.is_ascii_uppercase() => 10.0,
+            _ if ch.is_ascii_lowercase() || ch.is_ascii_digit() => 8.0,
+            // Symbols such as = and # can be wider than ordinary letters.
+            _ if ch.is_ascii() => 12.0,
+            // Non-Latin and fallback/emoji glyphs may exceed the nominal
+            // font size; budget extra space rather than clip the full label.
+            _ => 16.0,
+        })
+        .sum();
+    // The text starts 28px after the swatch's left edge.
+    28.0 + text + 8.0
+}
 
 /// Draw `variables` of `result` against time as a standalone SVG document.
 ///
@@ -313,15 +341,30 @@ pub fn render_svg(
 
     let (w, h) = (f64::from(width), f64::from(height));
     let (x0, x1) = nondegenerate_range(x_lo, x_hi);
+    let legend_width = variables
+        .iter()
+        .map(|name| legend_item_width(name))
+        .fold(0.0, f64::max);
     let mut left = LEFT;
     let (legend_columns, frame, y0, y1, y_major) = loop {
-        if w - RIGHT - left < 40.0 {
+        let available = w - RIGHT - left;
+        if available < 40.0 {
             return Err(PlotError::AxisLabelsDoNotFit);
         }
-        let columns = ((w - left - RIGHT) / 160.0).floor().max(1.0) as usize;
+        if legend_width > available {
+            return Err(PlotError::LegendDoesNotFit);
+        }
+        let columns = (available / 160.0_f64.max(legend_width)).floor().max(1.0) as usize;
         let rows = variables.len().div_ceil(columns);
         let top = TOP + rows as f64 * LEGEND_ROW + 4.0;
-        let frame = (left, top, w - RIGHT, (h - BOTTOM).max(top + 40.0));
+        // Keep the chart and its bottom-axis labels inside the requested
+        // SVG viewport. Expanding fy1 to fit the legend can clip the entire
+        // chart or overlap the time label, while still returning success.
+        let bottom = h - BOTTOM;
+        if bottom - top < 40.0 {
+            return Err(PlotError::LegendDoesNotFit);
+        }
+        let frame = (left, top, w - RIGHT, bottom);
         let (y0, y1, major) = nice_range(y_lo, y_hi, ((frame.3 - frame.1) / 50.0) as f32);
         let label_width = ticks(y0, y1, major)
             .iter()
@@ -669,6 +712,40 @@ mod tests {
             PlotError::AxisLabelsDoNotFit
         );
         assert!(render_svg(&extreme, &["x".into()], 640, 400).is_ok());
+    }
+
+    #[test]
+    fn legend_layout_keeps_minimum_chart_and_bottom_axis_inside_viewport() {
+        let mut many = result();
+        many.time = vec![0.0, 1.0];
+        many.values.clear();
+        many.variables.clear();
+        let names: Vec<String> = (0..60).map(|i| format!("x{i}")).collect();
+        for (i, name) in names.iter().enumerate() {
+            many.variables.push(ResultVariable {
+                name: name.clone(),
+                description: String::new(),
+                is_parameter: false,
+            });
+            many.values.push(vec![i as f64, i as f64 + 1.0]);
+        }
+        for (count, width, height) in [
+            (15, 640, 150),
+            (20, 640, 150),
+            (60, 640, 400),
+            (4, 200, 150),
+        ] {
+            assert_eq!(
+                render_svg(&many, &names[..count], width, height).unwrap_err(),
+                PlotError::LegendDoesNotFit,
+                "{count} variables at {width}x{height}",
+            );
+        }
+        // Nine curves at 640x150 leave exactly the minimum chart height.
+        for (count, width, height) in [(1, 640, 150), (9, 640, 150), (20, 640, 250), (60, 640, 500)]
+        {
+            assert!(render_svg(&many, &names[..count], width, height).is_ok());
+        }
     }
 
     #[test]
