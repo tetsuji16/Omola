@@ -231,43 +231,56 @@ pub fn read_csv_trajectory_file(path: &Path) -> Result<TrajectoryResult, MatErro
 
 /// Decode a CSV result already loaded into memory.
 pub fn read_csv_trajectory(text: &str) -> Result<TrajectoryResult, MatError> {
-    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
-    let header = lines
-        .next()
-        .ok_or_else(|| MatError("CSV is empty".into()))?;
-    let headers = csv_fields(header)?;
+    let mut chars = text.chars().peekable();
+    let headers = csv_record(&mut chars)?.ok_or_else(|| MatError("CSV is empty".into()))?;
     if headers.first().map(String::as_str) != Some("time") || headers.len() < 2 {
-        return Err(MatError(
-            "the first CSV column must be `time` and at least one variable is required".into(),
-        ));
+        return err("the first CSV column must be `time` and at least one variable is required");
+    }
+    if headers.iter().any(String::is_empty) {
+        return err("CSV headers must not be empty");
+    }
+    if headers
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .len()
+        != headers.len()
+    {
+        return err("CSV headers must be unique");
     }
     let mut time = Vec::new();
     let mut values: Vec<Vec<f64>> = vec![Vec::new(); headers.len() - 1];
-    for (index, line) in lines.enumerate() {
-        let line_number = index + 2;
-        let fields = csv_fields(line)?;
+    while let Some(fields) = csv_record(&mut chars)? {
+        let record_number = time.len() + 2;
         if fields.len() != headers.len() {
-            return Err(MatError(format!(
-                "CSV line {line_number} has {} fields; expected {}",
+            return err(format!(
+                "CSV record {record_number} has {} fields; expected {}",
                 fields.len(),
                 headers.len()
-            )));
+            ));
         }
         let mut numbers = Vec::with_capacity(fields.len());
         for (column, field) in fields.iter().enumerate() {
+            if field.trim().is_empty() {
+                return err(format!(
+                    "CSV record {record_number} contains a missing value"
+                ));
+            }
             let number = field.trim().parse::<f64>().map_err(|_| {
                 MatError(format!(
-                    "CSV line {line_number} column `{}` is not a number",
+                    "CSV record {record_number} column `{}` is not a number",
                     headers[column]
                 ))
             })?;
             if !number.is_finite() {
-                return Err(MatError(format!(
-                    "CSV line {line_number} column `{}` is not finite",
+                return err(format!(
+                    "CSV record {record_number} column `{}` is not finite",
                     headers[column]
-                )));
+                ));
             }
             numbers.push(number);
+        }
+        if time.last().is_some_and(|&previous| numbers[0] < previous) {
+            return err("CSV time values must be finite and monotonic non-decreasing");
         }
         time.push(numbers[0]);
         for (column, value) in numbers.into_iter().skip(1).enumerate() {
@@ -275,7 +288,7 @@ pub fn read_csv_trajectory(text: &str) -> Result<TrajectoryResult, MatError> {
         }
     }
     if time.is_empty() {
-        return Err(MatError("CSV has no data rows".into()));
+        return err("CSV has no data rows");
     }
     let variables = headers
         .into_iter()
@@ -293,57 +306,64 @@ pub fn read_csv_trajectory(text: &str) -> Result<TrajectoryResult, MatError> {
     })
 }
 
-/// Split one CSV record into fields, honouring the RFC 4180 quoting OpenModelica
-/// uses for names that contain a comma, a quote, or a newline (`"plant, output"`,
-/// `"a""b"`). A bare `split(',')` would turn such a name into two columns and make
-/// every following row look ragged.
-fn csv_fields(line: &str) -> Result<Vec<String>, MatError> {
-    let mut fields = Vec::new();
+/// Decode a complete CSV record, not a physical line. Quoted names can contain
+/// LF/CRLF, escaped double quotes and commas. As in the former CLI inspection
+/// parser, whitespace after a closing quote is accepted, but embedded quotes
+/// in unquoted fields and blank records are rejected. Decode one record at a
+/// time so reading a trajectory does not retain a second table of strings.
+fn csv_record(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Result<Option<Vec<String>>, MatError> {
+    if chars.peek().is_none() {
+        return Ok(None);
+    }
+    let mut record = Vec::new();
     let mut field = String::new();
-    let mut chars = line.chars().peekable();
-    loop {
-        match chars.peek() {
-            None => {
-                fields.push(std::mem::take(&mut field));
-                return Ok(fields);
-            }
-            Some(',') => {
-                chars.next();
-                fields.push(std::mem::take(&mut field));
-            }
-            Some('"') => {
-                chars.next();
-                loop {
-                    match chars.next() {
-                        None => {
-                            return Err(MatError("CSV record ends inside a quoted field".into()))
-                        }
-                        Some('"') if chars.peek() == Some(&'"') => {
-                            chars.next();
-                            field.push('"');
-                        }
-                        Some('"') => break,
-                        Some(other) => field.push(other),
-                    }
+    let mut quoted = false;
+    let mut closed_quote = false;
+    while let Some(ch) = chars.next() {
+        if quoted {
+            match ch {
+                '"' if chars.peek() == Some(&'"') => {
+                    chars.next();
+                    field.push('"');
                 }
-                match chars.next() {
-                    None => {
-                        fields.push(std::mem::take(&mut field));
-                        return Ok(fields);
-                    }
-                    Some(',') => fields.push(std::mem::take(&mut field)),
-                    Some(other) => {
-                        return Err(MatError(format!("CSV has `{other}` after a closing quote")))
-                    }
+                '"' => {
+                    quoted = false;
+                    closed_quote = true;
                 }
+                value => field.push(value),
             }
-            Some(_) => {
-                if let Some(character) = chars.next() {
-                    field.push(character);
+        } else {
+            match ch {
+                '"' if field.is_empty() && !closed_quote => quoted = true,
+                '"' => return err("CSV has a quote inside an unquoted field"),
+                ',' => {
+                    record.push(std::mem::take(&mut field));
+                    closed_quote = false;
                 }
+                '\n' => break,
+                '\r' if chars.peek() == Some(&'\n') => {
+                    chars.next();
+                    break;
+                }
+                '\r' => return err("CSV has a bare carriage return outside a quoted field"),
+                value if closed_quote && !value.is_whitespace() => {
+                    return err("CSV has unexpected data after a closing quote");
+                }
+                _ if closed_quote => {}
+                value => field.push(value),
             }
         }
     }
+    if quoted {
+        return err("CSV has an unterminated quoted field");
+    }
+    record.push(field);
+    if record.len() == 1 && record[0].is_empty() {
+        return err("CSV blank records are not allowed");
+    }
+    Ok(Some(record))
 }
 
 /// Read the time grid and only the requested variable series. This avoids expanding

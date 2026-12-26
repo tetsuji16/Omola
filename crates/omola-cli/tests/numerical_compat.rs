@@ -659,17 +659,14 @@ fn timed_clock_synthetic_reader_controls_preserve_event_sides() {
     assert_eq!(mat_evidence.rows, 13);
     assert_eq!(mat_evidence.queried_equal_time_events, 4);
     let duplicate = csv.replace("time,ticks,x", "time,ticks,ticks");
-    assert!(checked_clock_result(
-        &omola_core::mat::read_csv_trajectory(&duplicate).unwrap(),
-        "csv"
-    )
-    .is_err());
+    assert!(omola_core::mat::read_csv_trajectory(&duplicate).is_err());
     let duplicate_time = csv.replace("time,ticks,x", "time,time,x");
-    assert!(checked_clock_result(
-        &omola_core::mat::read_csv_trajectory(&duplicate_time).unwrap(),
-        "csv"
-    )
-    .is_err());
+    assert!(omola_core::mat::read_csv_trajectory(&duplicate_time).is_err());
+    let mut ambiguous = csv_trace.clone();
+    ambiguous.variables[1].name = "ticks".into();
+    assert!(checked_clock_result(&ambiguous, "csv").is_err());
+    ambiguous.variables[1].name = "time".into();
+    assert!(checked_clock_result(&ambiguous, "csv").is_err());
     assert!(checked_clock_result(&csv_trace, "mat").is_err());
 }
 
@@ -717,6 +714,116 @@ fn timed_discrete_clock_events_and_continuous_integral_match_analytic_trace() {
         let evidence = checked_clock_result(&trace, format)
             .unwrap_or_else(|why| panic!("{format} timed-event conformance: {why}"));
         assert!(evidence.queried_equal_time_events > 0, "{format}: no exact repeated event timestamp with both sides; public Before/After behavior was not measured");
+        if format == "csv" {
+            // The shared reader is exercised against a native OMC file through
+            // all three public CLI routes, not just the in-process oracle.
+            let run_result = |tail: &[&str]| {
+                let output = Command::new(env!("CARGO_BIN_EXE_omola"))
+                    .current_dir(&dir)
+                    .args(["results", tail[0]])
+                    .arg(&path)
+                    .args(&tail[1..])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{tail:?}: {output:?}");
+                output
+            };
+            let native_before = fs::read(&path).unwrap();
+            let inspect = run_result(&["inspect"]);
+            assert!(String::from_utf8(inspect.stdout)
+                .unwrap()
+                .contains(&format!("Rows: {}\n", trace.time.len())));
+            assert!(!dir.join("clock-native.svg").exists());
+            assert!(!dir.join("clock-native-query.csv").exists());
+            run_result(&[
+                "plot",
+                "--variables",
+                "ticks,x",
+                "--output",
+                "clock-native.svg",
+            ]);
+            assert_eq!(
+                fs::read_to_string(dir.join("clock-native.svg"))
+                    .unwrap()
+                    .matches("<polyline")
+                    .count(),
+                2
+            );
+            run_result(&[
+                "query",
+                "--variables",
+                "ticks,x",
+                "--output",
+                "clock-native-query.csv",
+                "--range",
+                "0,1",
+            ]);
+            let queried =
+                omola_core::mat::read_csv_trajectory_file(&dir.join("clock-native-query.csv"))
+                    .unwrap();
+            for (original, selected) in [
+                (trace.time.as_slice(), queried.time.as_slice()),
+                (
+                    trace.series("ticks").unwrap(),
+                    queried.series("ticks").unwrap(),
+                ),
+                (trace.series("x").unwrap(), queried.series("x").unwrap()),
+            ] {
+                assert_eq!(
+                    original.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    selected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                );
+            }
+            let mut checked = 0;
+            for (index, event) in evidence.events.iter().enumerate() {
+                let (Some((_, pre_last)), Some((post_first, _))) = (event.pre, event.post) else {
+                    unreachable!("oracle verified every side");
+                };
+                if pre_last != post_first {
+                    continue;
+                }
+                let when = pre_last.to_string();
+                for (side, expected_ticks, row) in [
+                    (
+                        "before",
+                        index as f64,
+                        trace.time.partition_point(|&t| t < pre_last),
+                    ),
+                    (
+                        "after",
+                        (index + 1) as f64,
+                        trace.time.partition_point(|&t| t <= pre_last) - 1,
+                    ),
+                ] {
+                    let output = format!("clock-native-{index}-{side}.csv");
+                    assert!(!dir.join(&output).exists());
+                    run_result(&[
+                        "query",
+                        "--variables",
+                        "ticks,x",
+                        "--output",
+                        &output,
+                        "--at",
+                        &when,
+                        "--event-side",
+                        side,
+                        "--interpolation",
+                        "hold",
+                    ]);
+                    let result =
+                        omola_core::mat::read_csv_trajectory_file(&dir.join(&output)).unwrap();
+                    assert_eq!(result.time, [pre_last]);
+                    assert_eq!(result.series("ticks").unwrap(), [expected_ticks]);
+                    assert_eq!(
+                        result.series("x").unwrap()[0].to_bits(),
+                        trace.series("x").unwrap()[row].to_bits()
+                    );
+                }
+                checked += 1;
+            }
+            assert_eq!(checked, evidence.queried_equal_time_events);
+            assert_eq!(fs::read(&path).unwrap(), native_before);
+        }
         let metadata_bytes = fs::read(&metadata).unwrap();
         let metadata_json: Value = serde_json::from_slice(&metadata_bytes).unwrap();
         assert_eq!(metadata_json["class"], "TimedClock");
