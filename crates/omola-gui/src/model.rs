@@ -490,7 +490,7 @@ pub fn replace_class_text(text: &str, qualified: &str, source: &str) -> Option<S
     Some(updated)
 }
 
-fn tokenize_spanned(text: &str) -> Vec<(String, usize, usize)> {
+pub(crate) fn tokenize_spanned(text: &str) -> Vec<(String, usize, usize)> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut out = Vec::new();
     let mut i = 0;
