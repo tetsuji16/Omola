@@ -1604,6 +1604,11 @@ exit()
                 1,
                 "partial final interval",
             ),
+            (
+                "simulateModel(\"Ball\", stopTime=0.30000000000000004, outputInterval=1e-1)",
+                1,
+                "partial final interval",
+            ),
             ("simulateModel(\"Ball\", method=\"Heun\")", 1, "Heun"),
             (
                 "simulateModel(\"Ball\", fixedstepsize=0.1)",
