@@ -54,8 +54,24 @@ pub struct TableCell {
     pub blocks: Vec<Block>,
 }
 
+// HTML collapsible whitespace is deliberately narrower than Unicode whitespace.
+// NBSP, ideographic space, and other typographic spaces are authored content.
+fn html_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0c')
+}
+
 /// Parse an HTML fragment (with or without `<html>`/`<body>`) into blocks.
 pub fn parse(html: &str) -> Vec<Block> {
+    // HTML input normalizes raw CRLF and CR to LF before tokenization.
+    // Do this before entity decoding, so an explicit &#13; remains a CR.
+    // The source viewer still receives the original annotation string.
+    let normalized;
+    let html = if html.contains('\r') {
+        normalized = html.replace("\r\n", "\n").replace('\r', "\n");
+        normalized.as_str()
+    } else {
+        html
+    };
     let tokens = tokenize(html);
     let mut parser = Parser { tokens, pos: 0 };
     parser.blocks_until(&[])
@@ -81,7 +97,16 @@ pub fn plain_text(blocks: &[Block]) -> String {
                 for row in rows {
                     let cells: Vec<String> = row
                         .iter()
-                        .map(|c| plain_text(&c.blocks).trim().to_owned())
+                        .map(|c| {
+                            let mut content = plain_text(&c.blocks);
+                            // Each nonempty block contributes a structural
+                            // terminal LF. Remove only one for the cell
+                            // separator; authored preformatted text stays.
+                            if content.ends_with('\n') {
+                                content.pop();
+                            }
+                            content
+                        })
                         .collect();
                     out.push_str(&cells.join("\t"));
                     out.push('\n');
@@ -466,7 +491,7 @@ impl Parser {
                         || stop.contains(&"tr") && name == "tr"
                         || stop.contains(&"dd") && (name == "dt" || name == "dd") =>
                 {
-                    break
+                    break;
                 }
                 Token::Text(text) => {
                     self.pos += 1;
@@ -553,7 +578,9 @@ impl Parser {
                             inline.flush(&mut blocks);
                             let text = self.raw_text_until("pre");
                             let text = text.strip_prefix('\n').unwrap_or(&text);
-                            blocks.push(Block::Preformatted(text.trim_end().to_owned()));
+                            // The initial LF is the existing HTML preamble convention;
+                            // all remaining characters are authored preformatted text.
+                            blocks.push(Block::Preformatted(text.to_owned()));
                         }
                         "tr" | "td" | "th" => {
                             // Table parts outside a table: keep their text.
@@ -605,7 +632,7 @@ impl Parser {
                     self.consume_close("li");
                     items.push(item);
                 }
-                Token::Text(t) if t.trim().is_empty() => self.pos += 1,
+                Token::Text(t) if t.chars().all(html_space) => self.pos += 1,
                 _ => {
                     // Content directly inside <ul>: make it an item.
                     let item = self.blocks_until(&["li", list]);
@@ -715,7 +742,7 @@ impl InlineBuilder {
         let mut collapsed = String::with_capacity(raw.len());
         let mut last_space = self.ends_with_space();
         for c in raw.chars() {
-            if c.is_whitespace() && c != '\u{a0}' {
+            if html_space(c) {
                 if !last_space {
                     collapsed.push(' ');
                 }
@@ -757,7 +784,7 @@ impl InlineBuilder {
 
     fn line_break(&mut self) {
         if let Some(Inline::Text { text, .. }) = self.inlines.last_mut() {
-            let trimmed = text.trim_end().len();
+            let trimmed = text.trim_end_matches(html_space).len();
             text.truncate(trimmed);
         }
         self.inlines.push(Inline::LineBreak);
@@ -802,10 +829,10 @@ impl InlineBuilder {
             inlines.pop();
         }
         if let Some(Inline::Text { text, .. }) = inlines.first_mut() {
-            *text = text.trim_start().to_owned();
+            *text = text.trim_start_matches(html_space).to_owned();
         }
         if let Some(Inline::Text { text, .. }) = inlines.last_mut() {
-            *text = text.trim_end().to_owned();
+            *text = text.trim_end_matches(html_space).to_owned();
         }
         inlines.retain(|i| !matches!(i, Inline::Text { text, .. } if text.is_empty()));
         if !inlines.is_empty() {
@@ -824,6 +851,149 @@ mod tests {
             style: Style::default(),
             link: None,
         }
+    }
+
+    #[test]
+    fn authored_unicode_spaces_survive_documentation_display() {
+        assert_eq!(
+            parse("<p>\u{a0}α\u{a0}</p>"),
+            vec![Block::Paragraph(vec![text("\u{a0}α\u{a0}")])]
+        );
+        assert_eq!(
+            parse("<p>&nbsp;α&nbsp;</p>"),
+            vec![Block::Paragraph(vec![text("\u{a0}α\u{a0}")])]
+        );
+        assert_eq!(
+            parse("<p>x&nbsp;<br>y</p>"),
+            vec![Block::Paragraph(vec![
+                text("x\u{a0}"),
+                Inline::LineBreak,
+                text("y")
+            ])]
+        );
+        assert_eq!(
+            parse("<p>　測定　値　</p>"),
+            vec![Block::Paragraph(vec![text("　測定　値　")])]
+        );
+        assert_eq!(
+            parse("<p><b>&nbsp;A&nbsp;</b><i>B&nbsp;</i></p>"),
+            vec![Block::Paragraph(vec![
+                Inline::Text {
+                    text: "\u{a0}A\u{a0}".into(),
+                    style: Style {
+                        bold: true,
+                        ..Style::default()
+                    },
+                    link: None
+                },
+                Inline::Text {
+                    text: "B\u{a0}".into(),
+                    style: Style {
+                        italic: true,
+                        ..Style::default()
+                    },
+                    link: None
+                }
+            ])]
+        );
+        assert_eq!(
+            parse("<p>&nbsp;</p><p>　</p>"),
+            vec![
+                Block::Paragraph(vec![text("\u{a0}")]),
+                Block::Paragraph(vec![text("　")])
+            ]
+        );
+        assert_eq!(
+            parse("<ul>&nbsp;</ul>"),
+            vec![Block::List {
+                ordered: false,
+                items: vec![vec![Block::Paragraph(vec![text("\u{a0}")])]]
+            }]
+        );
+        let table = parse("<table><tr><td>&nbsp;V&nbsp;</td><td>　値　</td></tr></table>");
+        assert_eq!(plain_text(&table), "\u{a0}V\u{a0}\t　値　\n");
+        for spacing in ['\u{2002}', '\u{2003}', '\u{2009}', '\u{202f}'] {
+            let authored = format!("{spacing}V{spacing}m{spacing}");
+            assert_eq!(
+                parse(&format!("<p>{authored}</p>")),
+                vec![Block::Paragraph(vec![text(&authored)])]
+            );
+        }
+    }
+
+    #[test]
+    fn preformatted_documentation_preserves_authored_trailing_space_and_lines() {
+        assert_eq!(
+            parse("<pre>\n  a  \n  b  \n\n</pre>"),
+            vec![Block::Preformatted("  a  \n  b  \n\n".into())]
+        );
+        assert_eq!(
+            parse("<pre><code>V&nbsp;\n　</code></pre>"),
+            vec![Block::Preformatted("V\u{a0}\n　".into())]
+        );
+        assert_eq!(
+            parse("<pre>\n\n  a</pre>"),
+            vec![Block::Preformatted("\n  a".into())]
+        );
+    }
+
+    #[test]
+    fn table_plain_text_removes_only_the_structural_separator() {
+        let table = parse(
+            "<table><tr><td><pre>  x  \n\n</pre></td><td> y </td></tr><tr><td></td><td>z</td></tr></table>",
+        );
+        assert_eq!(plain_text(&table), "  x  \n\n\ty\n\tz\n");
+        let nested = parse(
+            "<table><tr><td><blockquote><pre>\tV  \n</pre></blockquote></td><td>&nbsp;M&nbsp;</td></tr></table>",
+        );
+        assert_eq!(plain_text(&nested), "\tV  \n\t\u{a0}M\u{a0}\n");
+        let mixed = parse(
+            "<table><tr><td><p>A</p><pre> B  </pre></td><td><p>C</p><p>D</p></td></tr></table>",
+        );
+        assert_eq!(plain_text(&mixed), "A\n B  \tC\nD\n");
+    }
+
+    #[test]
+    fn preformatted_html_normalizes_raw_platform_newlines_before_parsing() {
+        assert_eq!(
+            parse("<pre>\r\n  a  \r\n\r\n</pre>"),
+            vec![Block::Preformatted("  a  \n\n".into())]
+        );
+        assert_eq!(
+            parse("<pre>\r\r  a\r</pre>"),
+            vec![Block::Preformatted("\n  a\n".into())]
+        );
+        assert_eq!(
+            parse("<pre>&#13;A&#13;</pre>"),
+            vec![Block::Preformatted("\rA\r".into())]
+        );
+    }
+
+    #[test]
+    fn ordinary_html_formatting_whitespace_still_collapses_and_trims() {
+        assert_eq!(
+            parse("<p>  x\t\r\n\x0c  y  </p>"),
+            vec![Block::Paragraph(vec![text("x y")])]
+        );
+        assert_eq!(
+            parse("<p> x <br>  y </p>"),
+            vec![Block::Paragraph(vec![
+                text("x"),
+                Inline::LineBreak,
+                text("y")
+            ])]
+        );
+        assert_eq!(parse("<p>  \n\t  </p>"), Vec::new());
+        assert_eq!(
+            parse("<ul> \n<li>x</li> \n<li>y</li> \n</ul>"),
+            vec![Block::List {
+                ordered: false,
+                items: vec![
+                    vec![Block::Paragraph(vec![text("x")])],
+                    vec![Block::Paragraph(vec![text("y")])]
+                ]
+            }]
+        );
     }
 
     #[test]
@@ -955,7 +1125,9 @@ mod attribute_solidus_regression {
 
     #[test]
     fn trailing_solidus_is_part_of_unquoted_url_not_the_tag() {
-        let blocks = parse("<p><a href=https://example.test/path/>link</a> <img src=modelica://P/Resources/image/> after</p>");
+        let blocks = parse(
+            "<p><a href=https://example.test/path/>link</a> <img src=modelica://P/Resources/image/> after</p>",
+        );
         let Block::Paragraph(inlines) = &blocks[0] else {
             panic!("expected paragraph")
         };
