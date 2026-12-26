@@ -45,7 +45,10 @@ pub enum Block {
         items: Vec<Vec<Block>>,
     },
     Table(Vec<Vec<TableCell>>),
-    Preformatted(String),
+    Preformatted {
+        text: String,
+        link: Option<String>,
+    },
     Rule,
     Quote(Vec<Block>),
 }
@@ -75,7 +78,13 @@ pub fn parse(html: &str) -> Vec<Block> {
         html
     };
     let tokens = tokenize(html);
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        anchors: Vec::new(),
+        next_anchor_id: 0,
+        block_scope: 0,
+    };
     parser.blocks_until(&[])
 }
 
@@ -114,8 +123,8 @@ pub fn plain_text(blocks: &[Block]) -> String {
                     out.push('\n');
                 }
             }
-            Block::Preformatted(t) => {
-                out.push_str(t);
+            Block::Preformatted { text, .. } => {
+                out.push_str(text);
                 out.push('\n');
             }
             Block::Rule => out.push_str("----\n"),
@@ -434,6 +443,18 @@ fn entity(name: &str) -> Option<String> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// Anchors belong to the token stream, not the paragraph being built.
+    /// Child block parsers inherit them; locally unclosed anchors are
+    /// discarded when the child exits, preventing malformed scope leakage.
+    anchors: Vec<Anchor>,
+    next_anchor_id: usize,
+    block_scope: usize,
+}
+
+struct Anchor {
+    id: usize,
+    href: Option<String>,
+    scope: usize,
 }
 
 const BLOCK_TAGS: &[&str] = &[
@@ -478,8 +499,39 @@ impl Parser {
         self.tokens.get(self.pos)
     }
 
+    fn anchor(&self) -> Option<&str> {
+        self.anchors
+            .last()
+            .and_then(|anchor| anchor.href.as_deref())
+    }
+
+    fn open_anchor(&mut self, attrs: &[(String, String)], self_closing: bool) -> Option<usize> {
+        if self_closing {
+            return None;
+        }
+        let href = attrs
+            .iter()
+            .find(|(name, _)| name == "href")
+            .map(|(_, value)| value.clone())
+            .or_else(|| self.anchor().map(str::to_owned));
+        let id = self.next_anchor_id;
+        self.next_anchor_id += 1;
+        self.anchors.push(Anchor {
+            id,
+            href,
+            scope: self.block_scope,
+        });
+        Some(id)
+    }
+
+    fn remove_anchors(&mut self, ids: &[usize]) {
+        self.anchors.retain(|anchor| !ids.contains(&anchor.id));
+    }
+
     /// Parse blocks until a closing tag in `stop` (not consumed) or the end.
     fn blocks_until(&mut self, stop: &[&str]) -> Vec<Block> {
+        self.block_scope += 1;
+        let scope = self.block_scope;
         let mut blocks = Vec::new();
         let mut inline = InlineBuilder::default();
         while let Some(token) = self.peek().cloned() {
@@ -497,7 +549,7 @@ impl Parser {
                 }
                 Token::Text(text) => {
                     self.pos += 1;
-                    inline.text(&text);
+                    inline.text(&text, self.anchor());
                 }
                 Token::Open {
                     name,
@@ -507,7 +559,11 @@ impl Parser {
                     self.pos += 1;
                     match name.as_str() {
                         "br" => inline.line_break(),
-                        "img" => inline.image(image_ref(&attrs)),
+                        "img" => inline.image(image_ref(&attrs), self.anchor()),
+                        "a" => {
+                            let id = self.open_anchor(&attrs, self_closing);
+                            inline.open_inline(&name, self_closing, id);
+                        }
                         "hr" => {
                             inline.flush(&mut blocks);
                             blocks.push(Block::Rule);
@@ -582,18 +638,34 @@ impl Parser {
                             let text = text.strip_prefix('\n').unwrap_or(&text);
                             // The initial LF is the existing HTML preamble convention;
                             // all remaining characters are authored preformatted text.
-                            blocks.push(Block::Preformatted(text.to_owned()));
+                            blocks.push(Block::Preformatted {
+                                text: text.to_owned(),
+                                link: self.anchor().map(str::to_owned),
+                            });
                         }
                         "tr" | "td" | "th" => {
                             // Table parts outside a table: keep their text.
                         }
-                        other => inline.open_inline(other, &attrs, self_closing),
+                        other => inline.open_inline(other, self_closing, None),
                     }
                 }
                 Token::Close(name) => {
                     self.pos += 1;
-                    if !is_block(&name) {
-                        inline.close_inline(&name);
+                    if name == "a" {
+                        // An explicit close consumes the currently active
+                        // anchor, whether local or inherited. A stale local
+                        // style frame may remain when a child closed its
+                        // anchor; it must never consume another active href.
+                        if let Some(anchor) = self.anchors.pop() {
+                            let removed = inline.close_anchor(anchor.id);
+                            self.remove_anchors(&removed);
+                        }
+                    } else if !is_block(&name) {
+                        // Preserve the forgiving local style stack's
+                        // truncation semantics, but remove exact anchor IDs
+                        // rather than a depth/count that could target an outer link.
+                        let removed = inline.close_inline(&name);
+                        self.remove_anchors(&removed);
                     } else if name == "p" || name == "div" {
                         inline.flush(&mut blocks);
                     }
@@ -601,6 +673,11 @@ impl Parser {
             }
         }
         inline.flush(&mut blocks);
+        // Do not let an unclosed anchor introduced within this block escape
+        // into its siblings. An explicitly closed inherited anchor stays
+        // closed, even if the input has malformed crossing tags.
+        self.anchors.retain(|anchor| anchor.scope < scope);
+        self.block_scope -= 1;
         blocks
     }
 
@@ -729,18 +806,24 @@ fn image_ref(attrs: &[(String, String)]) -> ImageRef {
 #[derive(Default)]
 struct InlineBuilder {
     inlines: Vec<Inline>,
-    stack: Vec<(String, Style, Option<String>)>,
+    stack: Vec<InlineFrame>,
+}
+
+struct InlineFrame {
+    name: String,
+    style: Style,
+    anchor_id: Option<usize>,
 }
 
 impl InlineBuilder {
-    fn current(&self) -> (Style, Option<String>) {
+    fn current(&self) -> Style {
         self.stack
             .last()
-            .map(|(_, s, l)| (*s, l.clone()))
+            .map(|frame| frame.style)
             .unwrap_or_default()
     }
 
-    fn text(&mut self, raw: &str) {
+    fn text(&mut self, raw: &str, href: Option<&str>) {
         // Collapse whitespace like a browser (outside <pre>).
         let mut collapsed = String::with_capacity(raw.len());
         let mut last_space = self.ends_with_space();
@@ -758,7 +841,8 @@ impl InlineBuilder {
         if collapsed.is_empty() {
             return;
         }
-        let (style, link) = self.current();
+        let style = self.current();
+        let link = href.map(str::to_owned);
         if let Some(Inline::Text {
             text,
             style: s,
@@ -793,16 +877,16 @@ impl InlineBuilder {
         self.inlines.push(Inline::LineBreak);
     }
 
-    fn image(&mut self, mut img: ImageRef) {
-        img.link = self.current().1;
+    fn image(&mut self, mut img: ImageRef, href: Option<&str>) {
+        img.link = href.map(str::to_owned);
         self.inlines.push(Inline::Image(img));
     }
 
-    fn open_inline(&mut self, name: &str, attrs: &[(String, String)], self_closing: bool) {
+    fn open_inline(&mut self, name: &str, self_closing: bool, anchor_id: Option<usize>) {
         if self_closing {
             return;
         }
-        let (mut style, mut link) = self.current();
+        let mut style = self.current();
         match name {
             "b" | "strong" => style.bold = true,
             "i" | "em" | "cite" | "var" | "dfn" => style.italic = true,
@@ -810,19 +894,39 @@ impl InlineBuilder {
             "code" | "tt" | "kbd" | "samp" => style.code = true,
             "sup" => style.sup = true,
             "sub" => style.sub = true,
-            "a" => {
-                if let Some((_, href)) = attrs.iter().find(|(n, _)| n == "href") {
-                    link = Some(href.clone());
-                }
-            }
             _ => {}
         }
-        self.stack.push((name.to_owned(), style, link));
+        self.stack.push(InlineFrame {
+            name: name.to_owned(),
+            style,
+            anchor_id,
+        });
     }
 
-    fn close_inline(&mut self, name: &str) {
-        if let Some(pos) = self.stack.iter().rposition(|(n, _, _)| n == name) {
-            self.stack.truncate(pos);
+    fn truncate_inline(&mut self, pos: usize) -> Vec<usize> {
+        let ids = self.stack[pos..]
+            .iter()
+            .filter_map(|frame| frame.anchor_id)
+            .collect();
+        self.stack.truncate(pos);
+        ids
+    }
+
+    fn close_inline(&mut self, name: &str) -> Vec<usize> {
+        match self.stack.iter().rposition(|frame| frame.name == name) {
+            Some(pos) => self.truncate_inline(pos),
+            None => Vec::new(),
+        }
+    }
+
+    fn close_anchor(&mut self, id: usize) -> Vec<usize> {
+        match self
+            .stack
+            .iter()
+            .rposition(|frame| frame.anchor_id == Some(id))
+        {
+            Some(pos) => self.truncate_inline(pos),
+            None => Vec::new(),
         }
     }
 
@@ -849,11 +953,163 @@ impl InlineBuilder {
 mod tests {
     use super::*;
 
+    fn pre(text: String) -> Block {
+        Block::Preformatted { text, link: None }
+    }
+
     fn text(t: &str) -> Inline {
         Inline::Text {
             text: t.into(),
             style: Style::default(),
             link: None,
+        }
+    }
+
+    fn anchor_runs(blocks: &[Block], out: &mut Vec<(String, Option<String>)>) {
+        for block in blocks {
+            match block {
+                Block::Paragraph(inlines) | Block::Heading(_, inlines) => {
+                    for inline in inlines {
+                        match inline {
+                            Inline::Text { text, link, .. } => {
+                                if !text.trim().is_empty() {
+                                    out.push((text.trim().to_owned(), link.clone()));
+                                }
+                            }
+                            Inline::Image(img) => out.push((img.alt.clone(), img.link.clone())),
+                            Inline::LineBreak => {}
+                        }
+                    }
+                }
+                Block::Preformatted { text, link } => out.push((text.clone(), link.clone())),
+                Block::List { items, .. } => {
+                    for item in items {
+                        anchor_runs(item, out);
+                    }
+                }
+                Block::Table(rows) => {
+                    for row in rows {
+                        for cell in row {
+                            anchor_runs(&cell.blocks, out);
+                        }
+                    }
+                }
+                Block::Quote(inner) => anchor_runs(inner, out),
+                Block::Rule => {}
+            }
+        }
+    }
+
+    #[test]
+    fn outer_anchor_reaches_supported_block_descendants_and_ends_before_siblings() {
+        let html = r#"<a href="modelica://Demo.First">
+            <div><h2>Heading</h2><p>Paragraph<img src="modelica://Demo/Resources/one.png" alt="Image"></p></div>
+            <blockquote><div>Quote</div></blockquote>
+            <ul><li>List</li></ul>
+            <table><tr><td>Cell</td></tr></table>
+            <pre>
+  exact  </pre></a>
+            <div>Plain sibling<img src="modelica://Demo/Resources/plain.png" alt="Plain image"></div>
+            <div><a href="modelica://Demo.Second"><strong>Second</strong></a></div>"#;
+        let mut actual = Vec::new();
+        anchor_runs(&parse(html), &mut actual);
+        let expected = [
+            ("Heading", Some("modelica://Demo.First")),
+            ("Paragraph", Some("modelica://Demo.First")),
+            ("Image", Some("modelica://Demo.First")),
+            ("Quote", Some("modelica://Demo.First")),
+            ("List", Some("modelica://Demo.First")),
+            ("Cell", Some("modelica://Demo.First")),
+            ("  exact  ", Some("modelica://Demo.First")),
+            ("Plain sibling", None),
+            ("Plain image", None),
+            ("Second", Some("modelica://Demo.Second")),
+        ]
+        .into_iter()
+        .map(|(text, link)| (text.to_owned(), link.map(str::to_owned)))
+        .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn malformed_inline_ancestor_close_preserves_previous_unlinked_sibling() {
+        let parsed = parse(r#"<p><strong><a href="first">Inside</strong>Outside</p>"#);
+        let mut actual = Vec::new();
+        anchor_runs(&parsed, &mut actual);
+        assert_eq!(
+            actual,
+            [
+                ("Inside".into(), Some("first".into())),
+                ("Outside".into(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn closing_stale_parent_anchor_frame_cannot_pop_live_outer_anchor() {
+        let html = r#"<a href="outer"><strong><a href="inner"><div>Inside</a></div></strong>After</a><p>Outside</p>"#;
+        let mut actual = Vec::new();
+        anchor_runs(&parse(html), &mut actual);
+        assert_eq!(
+            actual,
+            [
+                ("Inside".into(), Some("inner".into())),
+                ("After".into(), Some("outer".into())),
+                ("Outside".into(), None),
+            ]
+        );
+        // A later explicit close must target the live outer anchor, not
+        // the inner frame that was already closed by the child.
+        let html = r#"<a href="outer"><a href="inner"><div>Inside</a></div></a>Outside"#;
+        let mut actual = Vec::new();
+        anchor_runs(&parse(html), &mut actual);
+        assert_eq!(
+            actual,
+            [
+                ("Inside".into(), Some("inner".into())),
+                ("Outside".into(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn unclosed_child_anchor_does_not_leak_across_block_or_restore_closed_outer_link() {
+        // The forgiving parser is not an HTML5 tree repair engine. Preserve
+        // its block lifetime for malformed inline markup, and never leak a
+        // link introduced by an unclosed child into a later sibling.
+        for (html, expected) in [
+            (
+                r#"<div><a href="first">Inside</div><p>Outside</p>"#,
+                vec![("Inside", Some("first")), ("Outside", None)],
+            ),
+            (
+                r#"<a href="outer"><div>Before</a><a href="local">Inside</div><p>Outside</p>"#,
+                vec![
+                    ("Before", Some("outer")),
+                    ("Inside", Some("local")),
+                    ("Outside", None),
+                ],
+            ),
+            (
+                r#"<a href="outer"><div>Before<a href="inner">Inside</div>After</a><p>Outside</p>"#,
+                vec![
+                    ("Before", Some("outer")),
+                    ("Inside", Some("inner")),
+                    ("After", Some("outer")),
+                    ("Outside", None),
+                ],
+            ),
+        ] {
+            let mut actual = Vec::new();
+            anchor_runs(&parse(html), &mut actual);
+            assert_eq!(
+                actual,
+                expected
+                    .into_iter()
+                    .map(|(text, link)| (text.to_owned(), link.map(str::to_owned)))
+                    .collect::<Vec<_>>(),
+                "{html}"
+            );
         }
     }
 
@@ -967,16 +1223,13 @@ mod tests {
     fn preformatted_documentation_preserves_authored_trailing_space_and_lines() {
         assert_eq!(
             parse("<pre>\n  a  \n  b  \n\n</pre>"),
-            vec![Block::Preformatted("  a  \n  b  \n\n".into())]
+            vec![pre("  a  \n  b  \n\n".into())]
         );
         assert_eq!(
             parse("<pre><code>V&nbsp;\n　</code></pre>"),
-            vec![Block::Preformatted("V\u{a0}\n　".into())]
+            vec![pre("V\u{a0}\n　".into())]
         );
-        assert_eq!(
-            parse("<pre>\n\n  a</pre>"),
-            vec![Block::Preformatted("\n  a".into())]
-        );
+        assert_eq!(parse("<pre>\n\n  a</pre>"), vec![pre("\n  a".into())]);
     }
 
     #[test]
@@ -999,16 +1252,10 @@ mod tests {
     fn preformatted_html_normalizes_raw_platform_newlines_before_parsing() {
         assert_eq!(
             parse("<pre>\r\n  a  \r\n\r\n</pre>"),
-            vec![Block::Preformatted("  a  \n\n".into())]
+            vec![pre("  a  \n\n".into())]
         );
-        assert_eq!(
-            parse("<pre>\r\r  a\r</pre>"),
-            vec![Block::Preformatted("\n  a\n".into())]
-        );
-        assert_eq!(
-            parse("<pre>&#13;A&#13;</pre>"),
-            vec![Block::Preformatted("\rA\r".into())]
-        );
+        assert_eq!(parse("<pre>\r\r  a\r</pre>"), vec![pre("\n  a\n".into())]);
+        assert_eq!(parse("<pre>&#13;A&#13;</pre>"), vec![pre("\rA\r".into())]);
     }
 
     #[test]
@@ -1093,7 +1340,7 @@ mod tests {
             blocks[1],
             Block::Paragraph(vec![text("x"), Inline::LineBreak, text("y")])
         );
-        assert_eq!(blocks[2], Block::Preformatted("  a\n  b".into()));
+        assert_eq!(blocks[2], pre("  a\n  b".into()));
         let Block::Table(rows) = &blocks[3] else {
             panic!()
         };

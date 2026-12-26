@@ -261,12 +261,19 @@ fn block_ui(ui: &mut egui::Ui, block: &Block, ctx: &mut Ctx<'_>) {
                 });
             ui.add_space(5.0);
         }
-        Block::Preformatted(text) => {
+        Block::Preformatted { text, link } => {
             egui::Frame::new()
                 .fill(Color32::from_rgb(0xF6, 0xF6, 0xF6))
                 .inner_margin(6.0)
                 .show(ui, |ui| {
-                    ui.label(RichText::new(text).monospace().size(12.0));
+                    let mut rich = RichText::new(text).monospace().size(12.0);
+                    let mut sense = Sense::hover();
+                    if link.is_some() {
+                        rich = rich.color(theme::LINK).underline();
+                        sense = Sense::click();
+                    }
+                    let response = ui.add(egui::Label::new(rich).sense(sense));
+                    anchor_response(response, link.as_deref(), ctx);
                 });
             ui.add_space(5.0);
         }
@@ -853,6 +860,62 @@ mod linked_image_route_tests {
                 Some(href),
                 false,
             ),
+            (
+                "block wrapped image",
+                format!("<a href=\"{href}\"><div>{img}</div></a>"),
+                Some(href),
+                true,
+            ),
+            (
+                "nested block wrapped image",
+                format!("<a href=\"{href}\"><blockquote><div>{img}</div></blockquote></a>"),
+                Some(href),
+                true,
+            ),
+            (
+                "block wrapped text",
+                format!("<a href=\"{href}\"><div>Open next model</div></a>"),
+                Some(href),
+                false,
+            ),
+            (
+                "list wrapped image",
+                format!("<a href=\"{href}\"><ul><li>{img}</li></ul></a>"),
+                Some(href),
+                true,
+            ),
+            (
+                "table wrapped image",
+                format!("<a href=\"{href}\"><table><tr><td>{img}</td></tr></table></a>"),
+                Some(href),
+                true,
+            ),
+            (
+                "preformatted text wrapped by anchor",
+                format!("<a href=\"{href}\"><pre>Read example</pre></a>"),
+                Some(href),
+                false,
+            ),
+            (
+                "unlinked sibling after block anchor",
+                format!("<a href=\"{href}\"><div>Linked title</div></a><div>{img}</div>"),
+                None,
+                true,
+            ),
+            (
+                "unlinked sibling after malformed inline ancestor close",
+                format!("<p><code><a href=\"{href}\">I</code>Unlinked sibling text</p>"),
+                None,
+                false,
+            ),
+            (
+                "outer link after child closes inner link",
+                format!(
+                    r#"<a href="{href}"><code><a href="modelica://Demo.Other"><div>I</a></div></code>Outer after child</a><p>Plain outside</p>"#
+                ),
+                Some(href),
+                false,
+            ),
         ] {
             let ctx = egui::Context::default();
             egui_extras::install_image_loaders(&ctx);
@@ -898,16 +961,25 @@ mod linked_image_route_tests {
             };
             let (origin, shapes) = frame(vec![], &mut click);
             assert!(!shapes.is_empty());
+            // Text bounds use actual glyph shapes; an image is a painted
+            // textured rectangle even if a first-frame table layout shrinks it.
             let painted = shapes
                 .iter()
-                .map(|shape| shape.shape.visual_bounding_rect())
-                .find(|rect| {
+                .filter_map(|shape| {
                     if image_content {
-                        (rect.width() - 80.).abs() < 1. && (rect.height() - 60.).abs() < 1.
+                        match &shape.shape {
+                            egui::epaint::Shape::Rect(rect) if rect.brush.is_some() => {
+                                Some(rect.rect)
+                            }
+                            _ => None,
+                        }
                     } else {
-                        rect.width() > 20. && rect.height() > 5. && rect.height() < 25.
+                        let rect = shape.shape.visual_bounding_rect();
+                        (rect.width() > 20. && rect.height() > 5. && rect.height() < 25.)
+                            .then_some(rect)
                     }
                 })
+                .next()
                 .unwrap_or_else(|| panic!("expected rendered content {name}: {shapes:?}"));
             let point = painted.center();
             frame(
