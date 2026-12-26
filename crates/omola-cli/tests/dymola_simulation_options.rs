@@ -85,6 +85,60 @@ fn solver_option(stdout: &str, name: &str) -> f64 {
         .unwrap()
 }
 
+/// Both public CLI routes must reject a nonintegral decimal grid before
+/// compiler discovery or result publication. An exact grid reaches discovery.
+#[test]
+fn near_integral_output_interval_is_rejected_before_compiler_or_result() {
+    let fixture = Fixture::new();
+    let missing = fixture.0.join("intentionally-missing-omc");
+    for route in [
+        vec!["simulate"],
+        vec!["bridge", "call", "--function", "Dymola.simulateModel"],
+    ] {
+        let compiler_missing = "OMOLA_OMC points to a missing or non-file path";
+        for (start, stop, diagnostic) in [
+            ("0", "0.30000000000000004", "partial final interval"),
+            ("0", "0.29999999999999993", "partial final interval"),
+            ("0", "3e-1", compiler_missing),
+            ("-1", "0", compiler_missing),
+            ("-0.3", "0", compiler_missing),
+            ("-1", "0.1", compiler_missing),
+            ("-1", "0.10000000000000002", "partial final interval"),
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_omola"))
+                .current_dir(&fixture.0)
+                .env("OMOLA_OMC", &missing)
+                .args(&route)
+                .args([
+                    "--model",
+                    "D04Timing.mo",
+                    "--class",
+                    "D04Timing",
+                    "--start-time",
+                    start,
+                    "--stop-time",
+                    stop,
+                    "--output-interval",
+                    "1e-1",
+                    "--result-format",
+                    "csv",
+                    "--output",
+                    "untouched",
+                ])
+                .output()
+                .unwrap();
+            assert!(!output.status.success(), "{route:?} {stop}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(diagnostic),
+                "{route:?} {start}..{stop}: {stderr}"
+            );
+            assert!(!fixture.0.join("untouched_res.csv").exists());
+            assert!(!fixture.0.join("untouched_res.json").exists());
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires a real OpenModelica installation via PATH or OMOLA_OMC"]
 fn bridge_defaults_explicit_options_invalid_ranges_and_terminal_rows() {

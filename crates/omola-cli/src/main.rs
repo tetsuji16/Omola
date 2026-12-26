@@ -580,13 +580,11 @@ fn parse_finite_option(
     }
 }
 
-/// Resolve the two ways Dymola describes the output grid.
-///
-/// Check the shortest round-tripping decimal values without a subtraction.
-/// This is only a secondary proof for translated intervals where binary
-/// subtraction loses precision. Checked arithmetic rejects unrepresentable
-/// cases instead of accepting an endpoint merely because it rounds the same.
-fn decimal_grid_matches(start: f64, stop: f64, interval: f64, count: u32) -> Option<bool> {
+/// Resolve the output grid in the shortest round-tripping decimal representation
+/// of the supplied finite times. This accepts decimal grids such as 0.3 / 0.1
+/// despite binary arithmetic roundoff, without accepting a distinct decimal
+/// endpoint merely because its ratio is close to an integer.
+fn decimal_grid_count(start: f64, stop: f64, interval: f64) -> Option<u32> {
     fn parts(value: f64) -> Option<(i128, i32)> {
         let scientific = format!("{value:e}");
         let (mantissa, exponent) = scientific.split_once('e')?;
@@ -598,30 +596,53 @@ fn decimal_grid_matches(start: f64, stop: f64, interval: f64, count: u32) -> Opt
     let start = parts(start)?;
     let stop = parts(stop)?;
     let interval = parts(interval)?;
-    let exponent = start.1.min(stop.1).min(interval.1);
+    // Zero aligns at every exponent. Do not let its printed exponent force
+    // otherwise representable very small or very large grids out of range.
+    let exponent = [start, stop, interval]
+        .into_iter()
+        .filter(|(coefficient, _)| *coefficient != 0)
+        .map(|(_, exponent)| exponent)
+        .min()?;
     let align = |(significand, power): (i128, i32)| {
-        significand.checked_mul(10_i128.checked_pow(u32::try_from(power - exponent).ok()?)?)
+        if significand == 0 {
+            Some(0)
+        } else {
+            significand.checked_mul(10_i128.checked_pow(u32::try_from(power - exponent).ok()?)?)
+        }
     };
-    Some(
-        align(start)?.checked_add(align(interval)?.checked_mul(i128::from(count))?)?
-            == align(stop)?,
-    )
+    let span = align(stop)?.checked_sub(align(start)?)?;
+    let step = align(interval)?;
+    if span <= 0 || step <= 0 || span.checked_rem(step)? != 0 {
+        return None;
+    }
+    u32::try_from(span.checked_div(step)?)
+        .ok()
+        .filter(|count| *count > 0)
+}
+
+/// Monotonic rank for a finite f64, with -0 and +0 sharing one coordinate.
+/// The unsigned subtraction of two ordered ranks counts representable gaps.
+fn finite_time_rank(value: f64) -> u64 {
+    const MID: u64 = 1 << 63;
+    let bits = value.to_bits();
+    let magnitude = bits & !MID;
+    if bits & MID != 0 {
+        MID - magnitude
+    } else {
+        MID + magnitude
+    }
 }
 
 /// OMC's numberOfIntervals describes a uniform grid. Do not round a genuinely
 /// non-integral ratio: that would silently move every requested sample.
 fn uniform_interval_count(start: f64, stop: f64, interval: f64) -> Result<u32, &'static str> {
     let span = stop - start;
-    let ratio = span / interval;
-    let count = ratio.round();
     if !start.is_finite()
         || !stop.is_finite()
         || !interval.is_finite()
+        || !span.is_finite()
         || span <= 0.0
         || interval <= 0.0
-        || !ratio.is_finite()
-        || count < 1.0
-        || count > f64::from(u32::MAX)
     {
         return Err("does not fit within the simulation time span");
     }
@@ -631,26 +652,28 @@ fn uniform_interval_count(start: f64, stop: f64, interval: f64) -> Result<u32, &
     if interval < resolution {
         return Err("output interval is smaller than the representable time resolution");
     }
-    let reconstructed = interval.mul_add(count, start);
-    // Subtracting translated endpoints can lose precision (100 -> 100.3
-    // with a .1 interval). The shortest round-tripping decimals must agree
-    // exactly, and the fused binary endpoint can differ by at most one adjacent
-    // float (e.g. 100.1 + 3 * 0.1 is rounded one ULP below 100.4).
-    if (ratio - count).abs() > 4.0 * f64::EPSILON * count {
-        if !(stop.next_down()..=stop.next_up()).contains(&reconstructed)
-            || decimal_grid_matches(start, stop, interval, count as u32) != Some(true)
-        {
-            return Err("requires a partial final interval; this backend cannot preserve the requested output grid");
-        }
-        // When cancellation prevents using the interval count itself as evidence,
-        // the reconstructed endpoint must identify one unique count.
-        if interval.mul_add(count - 1.0, start) == stop
-            || interval.mul_add(count + 1.0, start) == stop
-        {
-            return Err("output interval count is ambiguous at the representable time resolution");
-        }
+    // OMC receives the two endpoints and the count, not the supplied interval
+    // as a binary step. Reconstructing the endpoint with a fused binary
+    // multiply-add would reject valid decimal grids at cancellation near zero.
+    let count = decimal_grid_count(start, stop, interval).ok_or(
+        "requires a partial final interval or exceeds the supported decimal grid limits; this backend cannot preserve the requested output grid",
+    )?;
+    // The decimal span can contain more intervals than there are distinct
+    // binary time coordinates, even when the requested spacing itself is at
+    // least one ULP. Such a grid cannot possibly retain distinct samples.
+    let gaps = finite_time_rank(stop) - finite_time_rank(start);
+    if u64::from(count) > gaps {
+        return Err("output interval count exceeds the number of representable time gaps");
     }
-    Ok(count as u32)
+    // A rank bound over the whole interval can hide a crowded coarse binade.
+    // Conservatively require the effective uniform spacing implied by the
+    // binary endpoints and count to be at least the maximum in-range ULP.
+    // Multiplying a power-of-two resolution by a u32 count is exact when
+    // finite, including subnormal results. An overflow also fails closed.
+    if span < resolution * f64::from(count) {
+        return Err("effective output interval is smaller than the representable time resolution");
+    }
+    Ok(count)
 }
 
 /// `--number-of-intervals` is OMC's own control. `--output-interval` is the Dymola
@@ -1024,6 +1047,108 @@ mod tests {
         let shifted_options = options(&[("--output-interval", "1")]);
         let (shifted, _) = output_sampling(&shifted_options, Some(5.0), 15.0).unwrap();
         assert_eq!(shifted, Some(10));
+    }
+
+    #[test]
+    fn output_interval_never_accepts_a_partial_tick_by_binary_tolerance() {
+        for (start, stop, interval) in [
+            (0.0, 0.3_f64.next_up(), 0.1),
+            (0.0, 0.3_f64.next_down(), 0.1),
+            (0.0, 1.0_f64.next_up(), 0.1),
+            (0.0, 1.0_f64.next_down(), 0.1),
+            (-1.0, 1.0_f64.next_up(), 0.2),
+        ] {
+            assert!(
+                uniform_interval_count(start, stop, interval)
+                    .unwrap_err()
+                    .contains("partial final interval"),
+                "{start}..{stop} at {interval}"
+            );
+        }
+        assert_eq!(
+            output_sampling(&options(&[("--output-interval", "1e-1")]), None, 0.3)
+                .unwrap()
+                .0,
+            Some(3)
+        );
+        for (start, stop, interval, expected) in [
+            (0.0, 0.3, 0.1, 3),
+            (100.1, 100.4, 0.1, 3),
+            (-1.0, 1.0, 0.2, 10),
+            (-1.0, 0.0, 0.1, 10),
+            (-0.3, 0.0, 0.1, 3),
+            (-1.0, 0.1, 0.1, 11),
+            (-0.3, -0.1, 0.1, 2),
+            (-1e-300, 0.0, 1e-301, 10),
+            (0.0, 1e300, 1e300, 1),
+            (0.0, 1e-300, 1e-300, 1),
+            (-1e300, 0.0, 1e300, 1),
+        ] {
+            assert_eq!(
+                uniform_interval_count(start, stop, interval),
+                Ok(expected),
+                "{start}..{stop} at {interval}"
+            );
+        }
+    }
+
+    #[test]
+    fn output_interval_count_cannot_exceed_representable_time_gaps() {
+        for (start, stop, interval, decimal_count, gaps) in [
+            (1.79538240573294e17, 1.79538240575962e17, 32.0, 83375, 83374),
+            (
+                1.780059086805761e-306,
+                1.7800590868060928e-306,
+                3.16e-322,
+                1050,
+                1049,
+            ),
+        ] {
+            assert_eq!(
+                decimal_grid_count(start, stop, interval),
+                Some(decimal_count)
+            );
+            assert_eq!(finite_time_rank(stop) - finite_time_rank(start), gaps);
+            assert!(uniform_interval_count(start, stop, interval)
+                .unwrap_err()
+                .contains("representable time gaps"));
+        }
+        let min_subnormal = f64::from_bits(1);
+        assert_eq!(finite_time_rank(-0.0), finite_time_rank(0.0));
+        assert_eq!(
+            finite_time_rank(min_subnormal) - finite_time_rank(-min_subnormal),
+            2
+        );
+        for (start, stop, interval, count) in [
+            (-min_subnormal, min_subnormal, min_subnormal, 2),
+            (-min_subnormal, -0.0, min_subnormal, 1),
+            (-0.0, min_subnormal, min_subnormal, 1),
+            (-9007199254740992.0, -9007199254740991.0, 1.0, 1),
+            (9007199254740991.0, 9007199254740992.0, 1.0, 1),
+        ] {
+            assert_eq!(uniform_interval_count(start, stop, interval), Ok(count));
+        }
+    }
+
+    #[test]
+    fn output_interval_resolution_accounts_for_crossing_a_binade() {
+        // Independent counterexample: total binary gaps exceed the requested
+        // count, yet the coarse region cannot represent the uniform samples.
+        let (start, stop, interval) = (1.4240472693732059e-306, 1.4240472816356096e-306, 3.16e-322);
+        assert_eq!(decimal_grid_count(start, stop, interval), Some(38_805_075));
+        assert_eq!(finite_time_rank(stop) - finite_time_rank(start), 39_006_098);
+        assert!(uniform_interval_count(start, stop, interval)
+            .unwrap_err()
+            .contains("representable time resolution"));
+        // Crossing the same kind of spacing boundary is not itself invalid.
+        for (start, stop, interval, count) in [
+            (9007199254740990.0, 9007199254740994.0, 2.0, 2),
+            (-9007199254740994.0, -9007199254740990.0, 2.0, 2),
+            (0.75, 1.25, 0.25, 2),
+            (-1.25, -0.75, 0.25, 2),
+        ] {
+            assert_eq!(uniform_interval_count(start, stop, interval), Ok(count));
+        }
     }
 
     #[test]
