@@ -296,7 +296,8 @@ fn legend_item_width(name: &str) -> f64 {
 /// Draw `variables` of `result` against time as a standalone SVG document.
 ///
 /// Every variable must exist in the result; all missing names are reported
-/// together. Non-finite samples break a curve into separate polylines.
+/// together. Non-finite samples break a curve into separate runs; a run with
+/// only one rendered position is a visible point marker.
 pub fn render_svg(
     result: &TrajectoryResult,
     variables: &[String],
@@ -491,29 +492,27 @@ pub fn render_svg(
     );
     let _ = writeln!(svg, "</g>");
 
+    // Point markers at the first/last timestamp must stay within the chart
+    // even when their centers lie exactly on the frame boundary.
+    let _ = writeln!(
+        svg,
+        r##"<defs><clipPath id="curve-point-clip"><rect x="{fx0:.2}" y="{fy0:.2}" width="{:.2}" height="{:.2}"/></clipPath></defs>"##,
+        fx1 - fx0,
+        fy1 - fy0
+    );
     let _ = writeln!(svg, r##"<g class="curves" fill="none">"##);
     for (index, (name, values)) in variables.iter().zip(&series).enumerate() {
         let (color, dash) = curve_style(index);
-        let mut runs: Vec<String> = Vec::new();
         let mut current = String::new();
         for (x, y) in result.time.iter().zip(values.iter()) {
             if x.is_finite() && y.is_finite() {
                 let _ = write!(current, "{:.2},{:.2} ", sx(*x), sy(*y));
-            } else if !current.is_empty() {
-                runs.push(std::mem::take(&mut current));
+            } else {
+                write_curve_run(&mut svg, name, color, dash, &current);
+                current.clear();
             }
         }
-        if !current.is_empty() {
-            runs.push(current);
-        }
-        for points in runs {
-            let _ = writeln!(
-                svg,
-                r##"<polyline class="curve" data-variable="{}" stroke="{color}" stroke-width="1.5"{dash} points="{}"/>"##,
-                escape(name),
-                points.trim_end()
-            );
-        }
+        write_curve_run(&mut svg, name, color, dash, &current);
     }
     let _ = writeln!(svg, "</g>");
 
@@ -535,6 +534,34 @@ pub fn render_svg(
     let _ = writeln!(svg, "</g>");
     svg.push_str("</svg>\n");
     Ok(svg)
+}
+
+/// Emit a genuine polyline, or a point for a singleton/zero-length run.
+/// Compare the serialized SVG coordinates: several distinct samples can round
+/// to one rendered position at this image scale. A zero-length polyline with
+/// SVG's default butt cap would otherwise leave that data entirely invisible.
+fn write_curve_run(svg: &mut String, name: &str, color: &str, dash: &str, points: &str) {
+    let mut coordinates = points.split_whitespace();
+    let Some(first) = coordinates.next() else {
+        return;
+    };
+    if coordinates.all(|point| point == first) {
+        let (x, y) = first
+            .split_once(',')
+            .expect("formatted SVG coordinate pair");
+        let _ = writeln!(
+            svg,
+            r##"<circle class="curve" data-variable="{}" cx="{x}" cy="{y}" r="2.5" fill="{color}" stroke="none" clip-path="url(#curve-point-clip)"/>"##,
+            escape(name)
+        );
+    } else {
+        let _ = writeln!(
+            svg,
+            r##"<polyline class="curve" data-variable="{}" stroke="{color}" stroke-width="1.5"{dash} points="{}"/>"##,
+            escape(name),
+            points.trim_end()
+        );
+    }
 }
 
 /// Colour and dash pattern of curve `index`: solid, then dashed, then dotted.
@@ -749,7 +776,7 @@ mod tests {
     }
 
     #[test]
-    fn svg_has_axes_legend_and_one_polyline_per_finite_run() {
+    fn svg_has_axes_legend_and_one_shape_per_finite_run() {
         let svg = render_svg(&result(), &["x".into(), "der(x)".into()], 640, 400).unwrap();
         assert!(svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"640\""));
         assert!(svg.contains(r##"<g class="axes""##));
@@ -757,8 +784,15 @@ mod tests {
         assert!(svg.contains(r##"<g class="legend">"##));
         assert!(svg.contains(">der(x)</text>"));
         assert_eq!(svg.matches(r##"data-variable="x""##).count(), 1);
-        // The NaN sample splits der(x) into two runs.
+        // The NaN sample splits der(x) into two isolated visible markers,
+        // not an invisible one-vertex polyline or a bridge across the gap.
         assert_eq!(svg.matches(r##"data-variable="der(x)""##).count(), 2);
+        assert_eq!(
+            svg.matches(r##"<circle class="curve" data-variable="der(x)""##)
+                .count(),
+            2
+        );
+        assert!(svg.contains(r##"<polyline class="curve" data-variable="x""##));
         assert!(svg.contains(r##"stroke="#1f5fd6""##));
         assert!(svg.contains(r##"stroke="#e01b1b""##));
         // Ticks follow the GUI rules: 0.25 steps on x, 0.4 steps on y.
