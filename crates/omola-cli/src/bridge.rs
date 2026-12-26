@@ -100,7 +100,7 @@ const MAPPINGS: &[Mapping] = &[
         dymola_function: "simulateMultiExtendedModel",
         status: "partial",
         omola_equivalent: Some("omola sweep runs: one omola simulate per row of initialValues, each in its own folder, listed in sweep.json"),
-        limitation: "Maps the model file, class, startTime, stopTime, numberOfIntervals/outputInterval, tolerance, method and initialNames with one row of initialValues per run (applied as start values, as for simulateModel). Omitted startTime and tolerance and the zero numberOfIntervals sentinel match simulateModel. Optional finalNames returns ordered last stored samples per successful run in sweep.json, with failed rows explicitly marked. A native Dymola matrix is not returned. At most 100 runs.",
+        limitation: "Maps the model file, class, startTime, stopTime, numberOfIntervals/outputInterval, tolerance, method and initialNames with one row of initialValues per run (applied as start values, as for simulateModel). Malformed or repeated initial names are rejected before output or compiler invocation. Original numeric spellings reach backend validation for each row; sweep.json records requested_values separately from numeric display values. Omitted startTime and tolerance and the zero numberOfIntervals sentinel match simulateModel. Optional finalNames returns ordered last stored samples per successful run in sweep.json, with failed rows explicitly marked. A native Dymola matrix is not returned. At most 100 runs.",
         evidence_fixtures: &["first-order-sweep"],
     },
     Mapping {
@@ -205,7 +205,7 @@ fn initial_overrides(values: &HashMap<String, String>) -> Result<Option<String>,
 }
 
 /// Dymola `initialNames={"a","b"}` with `initialValues=[1,2;3,4]`: one run per row.
-fn multi_runs(names: &str, rows: &str) -> Result<Vec<Vec<(String, f64)>>, BackendError> {
+fn multi_runs(names: &str, rows: &str) -> Result<Vec<Vec<(String, String)>>, BackendError> {
     let names = comma_list(names)?;
     if names.is_empty() {
         return Err(BackendError::InvalidInput(
@@ -234,7 +234,7 @@ fn multi_runs(names: &str, rows: &str) -> Result<Vec<Vec<(String, f64)>>, Backen
                         .parse::<f64>()
                         .ok()
                         .filter(|value| value.is_finite())
-                        .map(|value| (name.clone(), value))
+                        .map(|_| (name.clone(), number.clone()))
                         .ok_or_else(|| {
                             BackendError::InvalidInput(format!(
                                 "initialValues row {} has `{number}`, which is not a finite number",
@@ -564,10 +564,9 @@ fn call(args: &[String]) -> Result<String, BackendError> {
                 })
                 .collect();
             let final_names = extended_final_names(&values)?;
-            let output = crate::sweep::run_all_with_final_values(
+            let output = crate::sweep::run_initial_rows_with_final_values(
                 &passthrough,
                 &runs,
-                crate::sweep::OverrideKind::Initial,
                 std::path::Path::new(output),
                 &final_names,
             )?;
@@ -779,8 +778,22 @@ mod tests {
         assert_eq!(
             runs,
             [
-                vec![("e".to_owned(), 0.5), ("h".to_owned(), 1.0)],
-                vec![("e".to_owned(), 0.7), ("h".to_owned(), 2.0)]
+                vec![
+                    ("e".to_owned(), "0.5".to_owned()),
+                    ("h".to_owned(), "1".to_owned())
+                ],
+                vec![
+                    ("e".to_owned(), "0.7".to_owned()),
+                    ("h".to_owned(), "2".to_owned())
+                ]
+            ]
+        );
+        assert_eq!(
+            multi_runs("e", "1.00000000000000001;1e-400;3e0").unwrap(),
+            [
+                vec![("e".to_owned(), "1.00000000000000001".to_owned())],
+                vec![("e".to_owned(), "1e-400".to_owned())],
+                vec![("e".to_owned(), "3e0".to_owned())]
             ]
         );
         let error = multi_runs("e,h", "1,2;3").unwrap_err().to_string();
