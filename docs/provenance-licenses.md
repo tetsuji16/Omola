@@ -38,3 +38,4 @@ This is a technical inventory, not legal advice. Check exact versions and terms 
 - [GitHub checkout action](https://github.com/actions/checkout)
 - [GitHub upload-artifact action](https://github.com/actions/upload-artifact)
 - [Rust toolchain action](https://github.com/dtolnay/rust-toolchain)
+- [Rust cache action](https://github.com/Swatinem/rust-cache/tree/d1527c8f67ef9af357290475d4af4b0fab8f12e0) (CI only, pinned v2.9.3; main saves cache, PRs restore only)
