@@ -130,7 +130,11 @@ impl Document {
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Unnamed.mo".into());
-        if self.dirty { format!("{name}*") } else { name }
+        if self.dirty {
+            format!("{name}*")
+        } else {
+            name
+        }
     }
 }
 
