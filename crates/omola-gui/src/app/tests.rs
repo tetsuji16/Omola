@@ -1639,6 +1639,241 @@ fn opening_user_class_matching_loaded_library_does_not_change_shadowing_policy()
 }
 
 #[test]
+fn rename_collision_rejected_without_retargeting_text_history_or_save() {
+    let dir = test_dir("rename-owner-transaction");
+    let first = dir.join("first.mo");
+    let second = dir.join("second.mo");
+    let a = "model A\n  Real value = 1;\nend A;";
+    let b = "model B\n  Real value = 2;\nend B;";
+    std::fs::write(&first, a).unwrap();
+    std::fs::write(&second, b).unwrap();
+    let mut app = app();
+    app.open_file(first.clone());
+    app.open_file(second.clone());
+    let d = &app.documents[1];
+    let owner = d.id;
+    let snapshot = (
+        d.text.clone(),
+        d.revision,
+        d.dirty,
+        d.undo.clone(),
+        d.redo.clone(),
+        d.disk_stamp,
+    );
+    let active = app.active.clone();
+    let history = (app.history.clone(), app.history_pos, app.model_tabs.clone());
+    assert!(app
+        .replace_in_active("B", "A")
+        .unwrap_err()
+        .contains("class A is already defined"));
+    assert_eq!(app.active, active);
+    assert_eq!(app.documents[app.active_doc().unwrap()].id, owner);
+    let d = &app.documents[1];
+    assert_eq!(
+        (
+            d.text.clone(),
+            d.revision,
+            d.dirty,
+            d.undo.clone(),
+            d.redo.clone(),
+            d.disk_stamp
+        ),
+        snapshot
+    );
+    assert_eq!(
+        (app.history.clone(), app.history_pos, app.model_tabs.clone()),
+        history
+    );
+    assert!(has_log(&app, LogLevel::Error, "Replace rejected"));
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), a);
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), b);
+    // A unique rename and subsequent save still follow the same document.
+    app.replace_in_active("B", "C").unwrap();
+    assert_eq!(app.active.as_deref(), Some("C"));
+    assert_eq!(app.documents[app.active_doc().unwrap()].id, owner);
+    app.replace_in_active("value = 2", "value = 8").unwrap();
+    app.save();
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), a);
+    assert_eq!(
+        std::fs::read_to_string(&second).unwrap(),
+        b.replace("B", "C").replace("value = 2", "value = 8")
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn history_collision_keeps_both_stacks_until_other_class_owner_is_closed() {
+    let dir = test_dir("namespace-history-transaction");
+    let file = dir.join("edit.mo");
+    let other_b = dir.join("other-b.mo");
+    let other_c = dir.join("other-c.mo");
+    std::fs::write(&file, "model B end B;").unwrap();
+    std::fs::write(&other_b, "model B end B;").unwrap();
+    std::fs::write(&other_c, "model C end C;").unwrap();
+    let mut app = app();
+    app.open_file(file.clone());
+    let owner = app.documents[0].id;
+    app.replace_in_active("B", "C").unwrap();
+    app.open_file(other_b.clone());
+    app.open_class("C");
+    let d = &app.documents[0];
+    let snapshot = (
+        d.text.clone(),
+        d.revision,
+        d.dirty,
+        d.undo.clone(),
+        d.redo.clone(),
+    );
+    app.undo();
+    let d = &app.documents[0];
+    assert_eq!(
+        (
+            d.text.clone(),
+            d.revision,
+            d.dirty,
+            d.undo.clone(),
+            d.redo.clone()
+        ),
+        snapshot
+    );
+    assert_eq!(app.documents[app.active_doc().unwrap()].id, owner);
+    assert!(has_log(&app, LogLevel::Error, "History change rejected"));
+    let other = app
+        .documents
+        .iter()
+        .position(|d| d.path.as_deref() == Some(other_b.as_path()))
+        .unwrap();
+    app.close_document(other);
+    app.undo();
+    assert_eq!(app.active.as_deref(), Some("B"));
+    assert_eq!(app.documents[app.active_doc().unwrap()].id, owner);
+    app.open_file(other_c.clone());
+    app.open_class("B");
+    let d = &app.documents[0];
+    let snapshot = (
+        d.text.clone(),
+        d.revision,
+        d.dirty,
+        d.undo.clone(),
+        d.redo.clone(),
+    );
+    app.redo();
+    let d = &app.documents[0];
+    assert_eq!(
+        (
+            d.text.clone(),
+            d.revision,
+            d.dirty,
+            d.undo.clone(),
+            d.redo.clone()
+        ),
+        snapshot
+    );
+    let other = app
+        .documents
+        .iter()
+        .position(|d| d.path.as_deref() == Some(other_c.as_path()))
+        .unwrap();
+    app.close_document(other);
+    app.redo();
+    assert_eq!(app.active.as_deref(), Some("C"));
+    assert_eq!(app.documents[app.active_doc().unwrap()].id, owner);
+    assert_eq!(app.documents[0].text, "model C end C;");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn reload_collision_does_not_drop_dirty_source_or_history() {
+    let dir = test_dir("namespace-reload-transaction");
+    let first = dir.join("first.mo");
+    let second = dir.join("second.mo");
+    std::fs::write(&first, "model A end A;").unwrap();
+    std::fs::write(&second, "model B Real x=2; end B;").unwrap();
+    let mut app = app();
+    app.open_file(first.clone());
+    app.open_file(second.clone());
+    app.replace_in_active("x=2", "x=7").unwrap();
+    let d = &app.documents[1];
+    let owner = d.id;
+    let snapshot = (
+        d.text.clone(),
+        d.revision,
+        d.dirty,
+        d.undo.clone(),
+        d.redo.clone(),
+        d.disk_stamp,
+    );
+    std::fs::write(&second, "model A Real x=99; end A;").unwrap();
+    app.save();
+    assert_eq!(app.save_conflict, Some(1));
+    app.resolve_save_conflict(ConflictAnswer::Reload);
+    let d = &app.documents[1];
+    assert_eq!(
+        (
+            d.text.clone(),
+            d.revision,
+            d.dirty,
+            d.undo.clone(),
+            d.redo.clone(),
+            d.disk_stamp
+        ),
+        snapshot
+    );
+    assert_eq!(app.documents[app.active_doc().unwrap()].id, owner);
+    assert!(has_log(&app, LogLevel::Error, "Reload rejected"));
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), "model A end A;");
+    assert_eq!(
+        std::fs::read_to_string(&second).unwrap(),
+        "model A Real x=99; end A;"
+    );
+    std::fs::write(&second, "model C Real x=3; end C;").unwrap();
+    app.save();
+    app.resolve_save_conflict(ConflictAnswer::Reload);
+    let d = &app.documents[app.active_doc().unwrap()];
+    assert_eq!(d.id, owner);
+    assert_eq!(d.text, "model C Real x=3; end C;");
+    assert!(!d.dirty && d.undo.is_empty() && d.redo.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn graphical_reply_collision_has_no_source_snapshot_or_owner_change() {
+    let mut app = history_app();
+    app.documents.push(Document::new_untitled("model B end B;"));
+    app.refresh_outline();
+    app.open_in_new_tab("B");
+    let d = &app.documents[1];
+    let owner = d.id;
+    let before = (
+        d.text.clone(),
+        d.revision,
+        d.dirty,
+        d.undo.clone(),
+        d.redo.clone(),
+    );
+    assert!(app.apply_edit("B", vec![]));
+    app.handle_model_edited_event(Event::ModelEdited {
+        request_id: app.pending_edit.as_ref().unwrap().request_id,
+        class: "B".into(),
+        result: Ok("model A end A;".into()),
+    });
+    let d = &app.documents[1];
+    assert_eq!(
+        (
+            d.text.clone(),
+            d.revision,
+            d.dirty,
+            d.undo.clone(),
+            d.redo.clone()
+        ),
+        before
+    );
+    assert_eq!(app.documents[app.active_doc().unwrap()].id, owner);
+    assert!(app.pending_edit.is_none());
+    assert!(has_log(&app, LogLevel::Error, "Model edit rejected"));
+}
+
+#[test]
 fn save_as_refuses_a_file_that_is_open_in_another_document() {
     let dir = test_dir("g43-open-twice");
     let (mut app, file, _doc) = app_with_file(&dir, "First");

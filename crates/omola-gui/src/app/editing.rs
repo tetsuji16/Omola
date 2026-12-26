@@ -147,27 +147,32 @@ impl OmolaApp {
         let Some(doc) = self.doc_of(&class) else {
             return;
         };
-        let current = self.documents[doc].text.clone();
-        let replacement = {
-            let document = &mut self.documents[doc];
-            if redo {
-                if let Some(text) = document.redo.pop() {
-                    document.undo.push(current);
-                    Some(text)
-                } else {
-                    None
-                }
-            } else {
-                if let Some(text) = document.undo.pop() {
-                    document.redo.push(current);
-                    Some(text)
-                } else {
-                    None
-                }
-            }
+        let owner = self.documents[doc].id;
+        let replacement = if redo {
+            self.documents[doc].redo.last()
+        } else {
+            self.documents[doc].undo.last()
         };
         let Some(replacement) = replacement else {
             return;
+        };
+        let doc = match self.validate_source_transition(owner, replacement) {
+            Ok(doc) => doc,
+            Err(conflict) => {
+                self.reject_source_transition(format!("History change rejected: {conflict}"));
+                return;
+            }
+        };
+        let current = self.documents[doc].text.clone();
+        let document = &mut self.documents[doc];
+        let replacement = if redo {
+            let text = document.redo.pop().expect("validated redo snapshot");
+            document.undo.push(current);
+            text
+        } else {
+            let text = document.undo.pop().expect("validated undo snapshot");
+            document.redo.push(current);
+            text
         };
         // Replacing source can change component identities and connection ordering.
         self.clear_diagram_interaction();
@@ -224,6 +229,16 @@ impl OmolaApp {
                     } else if let Some(updated) =
                         crate::model::replace_class_text(&self.documents[doc].text, &class, &source)
                     {
+                        let doc =
+                            match self.validate_source_transition(pending.document_id, &updated) {
+                                Ok(doc) => doc,
+                                Err(conflict) => {
+                                    self.reject_source_transition(format!(
+                                        "Model edit rejected: {conflict}"
+                                    ));
+                                    return;
+                                }
+                            };
                         let old_text = self.documents[doc].text.clone();
                         self.record_undo_snapshot(doc, old_text);
                         self.documents[doc].text = updated;

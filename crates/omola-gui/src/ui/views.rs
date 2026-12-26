@@ -4,7 +4,10 @@ use super::widgets::{
     flat_tab, model_tab_close_rect, model_tab_label_rect, model_tab_width, paint_icon,
 };
 use crate::app::{Layer, Loadable, OmolaApp, PlotSignal};
-use crate::text_editor::{draw_readonly_text_editor, draw_text_editor, lines_for_file};
+use crate::text_editor::{
+    draw_owned_text_editor, draw_readonly_text_editor, lines_for_file, EditAdmission,
+    NamespaceValidator,
+};
 use crate::theme;
 use egui::{Align2, Color32, FontId, Rect, RichText, Sense, Stroke, Vec2};
 use egui_material_icons::icons::*;
@@ -171,19 +174,43 @@ impl OmolaApp {
                 self.documents[i].path.as_deref(),
                 Some(class),
             );
-            let doc = &mut self.documents[i];
-
-            let changed = draw_text_editor(
+            let owner = self.documents[i].id;
+            let pending = self.pending_editor_event.take();
+            // Borrow the exact text owner separately from other documents.
+            // Validation compares current author buffers without mutating them.
+            let (before, tail) = self.documents.split_at_mut(i);
+            let (doc, after) = tail.split_first_mut().expect("text owner exists");
+            let validate = |source: &str| {
+                crate::model::validate_user_namespace(source, before.iter().chain(after.iter()))
+            };
+            let validator: Option<&NamespaceValidator<'_>> =
+                if before.is_empty() && after.is_empty() {
+                    None
+                } else {
+                    Some(&validate)
+                };
+            let changed = draw_owned_text_editor(
                 ui,
                 &mut doc.editor,
                 &mut doc.text,
                 doc.path.as_ref(),
                 &error_lines,
-                self.pending_editor_event.take(),
+                pending,
+                EditAdmission {
+                    owner,
+                    validate: validator,
+                },
             );
-            if changed {
-                doc.dirty = true;
-                self.user_text_changed(i);
+            match changed {
+                Ok(true) => {
+                    if let Some(doc) = self.documents.iter().position(|d| d.id == owner) {
+                        self.user_text_changed(doc);
+                    }
+                }
+                Ok(false) => {}
+                Err(conflict) => {
+                    self.reject_source_transition(format!("Text edit rejected: {conflict}"))
+                }
             }
             return;
         }

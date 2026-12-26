@@ -52,10 +52,16 @@ impl OmolaApp {
 
     /// Index of the document that defines a user class.
     pub fn doc_of(&self, class: &str) -> Option<usize> {
-        self.user_classes
+        let mut owners = self
+            .user_classes
             .iter()
-            .position(|c| c.qualified_name == class)
-            .map(|i| self.user_class_doc[i])
+            .zip(&self.user_class_doc)
+            .filter(|(entry, _)| entry.qualified_name == class)
+            .map(|(_, &document)| document);
+        let owner = owners.next()?;
+        // Even if an inconsistent outline is encountered, never choose the
+        // first of two editable documents silently.
+        owners.all(|other| other == owner).then_some(owner)
     }
 
     /// The document of the active class, if it is a user class.
