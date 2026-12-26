@@ -1480,6 +1480,165 @@ fn writing_over_an_existing_file_waits_for_the_answer() {
 }
 
 #[test]
+fn opening_duplicate_class_preserves_active_document_history_and_files() {
+    let dir = test_dir("duplicate-class-admission");
+    let first = dir.join("first.mo");
+    let second = dir.join("second.mo");
+    let original_first = "model A\n  Real value = 1;\nend A;";
+    let original_second = "model A\n  Real value = 2;\nend A;";
+    std::fs::write(&first, original_first).unwrap();
+    std::fs::write(&second, original_second).unwrap();
+    let mut app = app();
+    app.open_file(first.clone());
+    app.replace_in_active("value = 1", "value = 7").unwrap();
+    let d = &app.documents[0];
+    let snapshot = (
+        d.id,
+        d.revision,
+        d.text.clone(),
+        d.dirty,
+        d.undo.clone(),
+        d.redo.clone(),
+        d.disk_stamp,
+    );
+    let active = app.active.clone();
+    let tabs = app.model_tabs.clone();
+    let history = (app.history.clone(), app.history_pos);
+    let recent = app.recent_files.clone();
+    app.docks.bottom = false;
+    app.open_file(second.clone());
+    assert_eq!(
+        app.documents.len(),
+        1,
+        "ambiguous class must not enter the document set"
+    );
+    assert_eq!(app.active_doc(), Some(0));
+    let d = &app.documents[0];
+    assert_eq!(
+        (
+            d.id,
+            d.revision,
+            d.text.clone(),
+            d.dirty,
+            d.undo.clone(),
+            d.redo.clone(),
+            d.disk_stamp
+        ),
+        snapshot
+    );
+    assert_eq!(app.active, active);
+    assert_eq!(app.model_tabs, tabs);
+    assert_eq!((app.history.clone(), app.history_pos), history);
+    assert_eq!(app.recent_files, recent);
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), original_first);
+    assert_eq!(std::fs::read_to_string(&second).unwrap(), original_second);
+    assert!(has_log(&app, LogLevel::Error, "class A is already defined"));
+    assert!(has_log(&app, LogLevel::Error, "first.mo"));
+    assert!(app.docks.bottom && matches!(app.bottom_pane, BottomPane::Logs));
+    // The user can save and close the original, then open the requested file.
+    app.save();
+    app.close_document(0);
+    app.open_file(second.clone());
+    assert_eq!(
+        app.documents[app.active_doc().unwrap()].path.as_deref(),
+        Some(second.as_path())
+    );
+    app.replace_in_active("value = 2", "value = 8").unwrap();
+    app.save();
+    assert_eq!(
+        std::fs::read_to_string(&first).unwrap(),
+        original_first.replace("value = 1", "value = 7")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&second).unwrap(),
+        original_second.replace("value = 2", "value = 8")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opening_distinct_qualified_classes_and_reopening_same_file_preserves_owner() {
+    let dir = test_dir("qualified-class-admission");
+    let first = dir.join("first.mo");
+    let second = dir.join("second.mo");
+    let original_first = "within P; model M Real value=1; end M;";
+    let original_second = "within Q; model M Real value=2; end M;";
+    std::fs::write(&first, original_first).unwrap();
+    std::fs::write(&second, original_second).unwrap();
+    let mut app = app();
+    app.open_file(first.clone());
+    app.open_file(second.clone());
+    assert_eq!(app.documents.len(), 2);
+    assert_eq!(app.active.as_deref(), Some("Q.M"));
+    assert_eq!(
+        app.documents[app.active_doc().unwrap()].path.as_deref(),
+        Some(second.as_path())
+    );
+    app.replace_in_active("value=2", "value=8").unwrap();
+    app.save();
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), original_first);
+    assert_eq!(
+        std::fs::read_to_string(&second).unwrap(),
+        original_second.replace("value=2", "value=8")
+    );
+    app.open_file(first.clone());
+    app.replace_in_active("value=1", "value=9").unwrap();
+    let first_id = app.documents[app.active_doc().unwrap()].id;
+    app.open_file(dir.join(".").join("first.mo"));
+    assert_eq!(app.documents.len(), 2);
+    let d = &app.documents[app.active_doc().unwrap()];
+    assert_eq!(d.id, first_id);
+    assert!(d.dirty && d.text.contains("value=9"));
+    assert_eq!(std::fs::read_to_string(&first).unwrap(), original_first);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opening_file_with_nondefault_duplicate_class_rejects_entire_document() {
+    let dir = test_dir("nondefault-class-admission");
+    let first = dir.join("first.mo");
+    let second = dir.join("second.mo");
+    std::fs::write(&first, "within P; model M end M;").unwrap();
+    std::fs::write(&second, "within P; model New end New; model M end M;").unwrap();
+    let mut app = app();
+    app.open_file(first);
+    app.open_file(second);
+    assert_eq!(app.documents.len(), 1);
+    assert_eq!(app.active.as_deref(), Some("P.M"));
+    assert!(!app.is_user_class("P.New"));
+    assert!(has_log(
+        &app,
+        LogLevel::Error,
+        "class P.M is already defined"
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opening_user_class_matching_loaded_library_does_not_change_shadowing_policy() {
+    let dir = test_dir("library-class-admission");
+    let file = dir.join("model.mo");
+    std::fs::write(&file, "model A end A;").unwrap();
+    let mut app = app();
+    app.libraries.push(LibraryState::Loaded(LoadedLibrary::new(
+        LibrarySpec::new("A", None),
+        "1".into(),
+        PathBuf::new(),
+        vec![crate::library::ClassEntry {
+            qualified_name: "A".into(),
+            restriction: "model".into(),
+            comment: String::new(),
+        }],
+    )));
+    app.open_file(file.clone());
+    assert_eq!(app.documents.len(), 1);
+    assert_eq!(app.active_doc(), Some(0));
+    assert!(app.is_user_class("A"));
+    assert_eq!(app.documents[0].path.as_deref(), Some(file.as_path()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn save_as_refuses_a_file_that_is_open_in_another_document() {
     let dir = test_dir("g43-open-twice");
     let (mut app, file, _doc) = app_with_file(&dir, "First");

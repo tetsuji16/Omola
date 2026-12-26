@@ -33,7 +33,7 @@ impl OmolaApp {
         if let Some(i) = self
             .documents
             .iter()
-            .position(|d| d.path.as_deref() == Some(path.as_path()))
+            .position(|d| d.path.as_deref().is_some_and(|own| same_file(own, &path)))
         {
             let first = self.first_class_of(i);
             if let Some(class) = first {
@@ -43,6 +43,41 @@ impl OmolaApp {
         }
         match Document::open(path.clone()) {
             Ok(doc) => {
+                // Tabs and editor lookup are keyed by qualified class name, not
+                // file identity. Two editable documents defining the same class
+                // cannot be represented unambiguously. Reject before adding
+                // another document or reporting a successful open.
+                //
+                // Compare author-owned open buffers, not library indexes:
+                // existing user-over-library shadowing remains unchanged.
+                let incoming: BTreeSet<_> = scan_classes(&doc.text)
+                    .into_iter()
+                    .map(|class| class.qualified_name)
+                    .collect();
+                let conflict = self.documents.iter().find_map(|open| {
+                    scan_classes(&open.text).into_iter().find_map(|class| {
+                        incoming.contains(&class.qualified_name).then(|| {
+                            let owner = open
+                                .path
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| open.title());
+                            (class.qualified_name, owner)
+                        })
+                    })
+                });
+                if let Some((class, owner)) = conflict {
+                    self.error(
+                        LogTab::Syntax,
+                        format!(
+                            "Could not open {}: class {class} is already defined in open document {owner}. Close that document first.",
+                            path.display()
+                        ),
+                    );
+                    self.bottom_pane = BottomPane::Logs;
+                    self.docks.bottom = true;
+                    return;
+                }
                 self.documents.push(doc);
                 self.refresh_outline();
                 self.info(LogTab::Syntax, format!("Opened {}", path.display()));
