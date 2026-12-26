@@ -1,7 +1,6 @@
 use omola_core::{BackendError, CommandResult, Omc};
 use serde::Serialize;
 use std::{
-    collections::BTreeSet,
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -235,7 +234,7 @@ fn inspect_omc_mat(path: &Path) -> Result<String, BackendError> {
     let variables: Vec<_> = response
         .output
         .lines()
-        .filter_map(|line| line.trim().strip_prefix("OMOLA_VAR:"))
+        .filter_map(|line| line.trim_start().strip_prefix("OMOLA_VAR:"))
         .map(str::to_owned)
         .collect();
     if variables.is_empty() {
@@ -254,15 +253,155 @@ fn inspect_omc_mat(path: &Path) -> Result<String, BackendError> {
     ))
 }
 
+/// Legacy comma lists resolve against actual names; --variable names are
+/// literal, with no splitting or trimming.
+#[derive(Default)]
+struct VariableOptions {
+    list: Option<String>,
+    exact: Vec<String>,
+}
+impl VariableOptions {
+    fn add(&mut self, flag: &str, value: &str) -> Result<(), BackendError> {
+        match flag {
+            "--variables" if self.exact.is_empty() && self.list.is_none() => {
+                self.list = Some(value.to_owned())
+            }
+            "--variable" if self.list.is_none() => self.exact.push(value.to_owned()),
+            _ => {
+                return Err(BackendError::InvalidInput(
+                    "use one --variables comma list OR repeated --variable exact names, not both"
+                        .into(),
+                ))
+            }
+        }
+        Ok(())
+    }
+    fn finish(self) -> Result<VariableSelection, BackendError> {
+        let selection = match self.list {
+            Some(list) => VariableSelection {
+                names: list.split(',').map(str::to_owned).collect(),
+                list: Some(list),
+            },
+            None => VariableSelection {
+                names: self.exact,
+                list: None,
+            },
+        };
+        if selection.names.is_empty() || selection.names.iter().any(String::is_empty) {
+            return Err(BackendError::InvalidInput(
+                "select at least one nonempty variable name".into(),
+            ));
+        }
+        Ok(selection)
+    }
+}
+
+struct VariableSelection {
+    names: Vec<String>,
+    list: Option<String>,
+}
+impl VariableSelection {
+    fn exact(names: &[String]) -> Self {
+        Self {
+            names: names.to_vec(),
+            list: None,
+        }
+    }
+    /// Selected MAT decoding includes every matching column; ambiguity
+    /// checks need not expand all unrelated parameter series.
+    fn candidates(&self) -> Vec<String> {
+        let mut names = self.names.clone();
+        if let Some(list) = &self.list {
+            names.extend(self.names.iter().map(|name| name.trim().to_owned()));
+            if list.contains(',') {
+                names.push(list.clone());
+            }
+        }
+        names
+    }
+    fn resolve(&self, available: &[&str], allow_time: bool) -> Result<Vec<String>, BackendError> {
+        let count = |name: &str| available.iter().filter(|found| **found == name).count();
+        if self
+            .list
+            .as_ref()
+            .is_some_and(|list| list.contains(',') && count(list) > 0)
+        {
+            return Err(BackendError::InvalidInput("ambiguous --variables comma list matches a literal column; use repeated --variable exact names".into()));
+        }
+        let mut selected = Vec::new();
+        for raw in &self.names {
+            let raw_count = count(raw);
+            let trimmed = raw.trim();
+            let trimmed_count = if self.list.is_some() && trimmed != raw && !trimmed.is_empty() {
+                count(trimmed)
+            } else {
+                0
+            };
+            if raw_count > 1 || trimmed_count > 1 || raw_count > 0 && trimmed_count > 0 {
+                return Err(BackendError::InvalidInput(format!("ambiguous result variable `{raw}`; use --variable with a unique exact column name")));
+            }
+            let name = if raw_count == 1 {
+                raw.as_str()
+            } else if trimmed_count == 1 {
+                trimmed
+            } else {
+                return Err(BackendError::InvalidInput(format!(
+                    "result has no variable `{raw}`"
+                )));
+            };
+            if (!allow_time && name == "time") || selected.iter().any(|prior| prior == name) {
+                return Err(BackendError::InvalidInput(format!(
+                    "result variable `{name}` is reserved or repeated"
+                )));
+            }
+            selected.push(name.to_owned());
+        }
+        Ok(selected)
+    }
+    /// OMC fallback interpolates identifiers into an expression. Arbitrary
+    /// literal names are supported only by native decoding.
+    fn validate_fallback(&self) -> Result<(), BackendError> {
+        if self.names.iter().any(|name| {
+            let name = if self.list.is_some() {
+                name.trim()
+            } else {
+                name
+            };
+            !valid_variable(name) || name == "time"
+        }) {
+            return Err(BackendError::InvalidInput("OpenModelica MAT fallback requires simple Modelica result identifiers; arbitrary literal names require native decoding".into()));
+        }
+        Ok(())
+    }
+}
+fn selection_prefix(args: &[String]) -> Result<(VariableSelection, &[String]), BackendError> {
+    let mut options = VariableOptions::default();
+    let mut i = 0;
+    while args
+        .get(i)
+        .is_some_and(|flag| matches!(flag.as_str(), "--variables" | "--variable"))
+    {
+        let value = args.get(i + 1).ok_or_else(usage)?;
+        options.add(&args[i], value)?;
+        i += 2;
+    }
+    Ok((options.finish()?, &args[i..]))
+}
+fn available_names(data: &omola_core::mat::TrajectoryResult) -> Vec<&str> {
+    data.variables.iter().map(|v| v.name.as_str()).collect()
+}
 fn export_csv(args: &[String]) -> Result<String, BackendError> {
-    if args.len() != 5 || args[1] != "--variables" || args[3] != "--output" {
+    let source = PathBuf::from(args.first().ok_or_else(usage)?);
+    let (selection, tail) = selection_prefix(&args[1..])?;
+    if tail.len() != 2 || tail[0] != "--output" {
         return Err(usage());
     }
-    let source = PathBuf::from(&args[0]);
-    let is_dsres = extension(&source).as_deref() == Some("dsres");
-    if !is_dsres && extension(&source).as_deref() != Some("mat") {
+    let format = extension(&source);
+    let is_dsres = format.as_deref() == Some("dsres");
+    let is_csv = format.as_deref() == Some("csv");
+    if !is_dsres && !is_csv && format.as_deref() != Some("mat") {
         return Err(BackendError::InvalidInput(
-            "CSV export requires a .mat or MAT-backed .dsres trajectory".into(),
+            "CSV export requires a .csv, .mat or MAT-backed .dsres trajectory".into(),
         ));
     }
     if !source.is_file() {
@@ -271,30 +410,7 @@ fn export_csv(args: &[String]) -> Result<String, BackendError> {
             source.display()
         )));
     }
-    let variables: Vec<String> = args[2]
-        .split(',')
-        .map(str::trim)
-        .map(str::to_owned)
-        .collect();
-    if variables.is_empty()
-        || variables
-            .iter()
-            .any(|variable| variable.is_empty() || variable == "time")
-        || variables.iter().collect::<BTreeSet<_>>().len() != variables.len()
-    {
-        return Err(BackendError::InvalidInput(
-            "--variables requires unique, non-empty variable names; time is added automatically"
-                .into(),
-        ));
-    }
-    for variable in &variables {
-        if !valid_variable(variable) {
-            return Err(BackendError::InvalidInput(format!(
-                "invalid Modelica result variable `{variable}`"
-            )));
-        }
-    }
-    let destination = PathBuf::from(&args[4]);
+    let destination = PathBuf::from(&tail[1]);
     if extension(&destination).as_deref() != Some("csv") {
         return Err(BackendError::InvalidInput(
             "CSV export output path must use the .csv extension".into(),
@@ -307,38 +423,55 @@ fn export_csv(args: &[String]) -> Result<String, BackendError> {
         )));
     }
 
+    let trajectory = if is_csv {
+        omola_core::mat::read_csv_trajectory_file(&source)
+    } else {
+        omola_core::mat::read_selected_trajectory_file(&source, &selection.candidates())
+    };
     let mut csv = String::new();
-    let mut headers = vec!["time".to_owned()];
-    headers.extend(variables.iter().cloned());
-    write_csv_record(&mut csv, &headers);
-    let trajectory = omola_core::mat::read_selected_trajectory_file(&source, &variables);
-    let (row_count, method) = match trajectory {
-        Ok(trajectory) => (
-            write_native_trajectory_rows(&mut csv, &source, &variables, &trajectory)?,
-            "Native MAT decoding preserves stored sample precision",
-        ),
-        Err(err) if is_dsres => {
+    let (variables, row_count, method) = match trajectory {
+        Ok(trajectory) => {
+            let variables = selection.resolve(&available_names(&trajectory), false)?;
+            write_result_headers(&mut csv, &variables);
+            let rows = write_native_trajectory_rows(&mut csv, &source, &variables, &trajectory)?;
+            (
+                variables,
+                rows,
+                if is_csv {
+                    "Native CSV decoding preserves stored sample precision"
+                } else {
+                    "Native MAT decoding preserves stored sample precision"
+                },
+            )
+        }
+        Err(err) if is_dsres || is_csv => {
             return Err(BackendError::InvalidInput(format!(
                 "{}: {err}",
                 source.display()
-            )));
+            )))
         }
         Err(_) => {
-            // Preserve the existing compatibility path for MAT layouts the native
-            // reader cannot decode, including any additional layouts OMC accepts.
+            selection.validate_fallback()?;
             let omc = Omc::discover()?;
             let source_path = modelica_string(&source.canonicalize()?.to_string_lossy());
             let available = read_mat_variables(&omc, &source_path)?;
-            for variable in &variables {
-                if !available.iter().any(|found| found == variable) {
-                    return Err(missing_variable(&source, variable));
-                }
+            let variables = selection.resolve(
+                &available.iter().map(String::as_str).collect::<Vec<_>>(),
+                false,
+            )?;
+            if variables.iter().any(|name| !valid_variable(name)) {
+                return Err(BackendError::InvalidInput(
+                    "OpenModelica MAT fallback cannot safely select an arbitrary literal name"
+                        .into(),
+                ));
             }
             let rows = read_mat_rows(&omc, &source_path, &variables)?;
+            write_result_headers(&mut csv, &variables);
             for row in &rows {
                 write_csv_record(&mut csv, row);
             }
             (
+                variables,
                 rows.len(),
                 "OpenModelica fallback may round stored sample values",
             )
@@ -369,6 +502,11 @@ fn export_csv(args: &[String]) -> Result<String, BackendError> {
     ))
 }
 
+fn write_result_headers(csv: &mut String, names: &[String]) {
+    let mut headers = vec!["time".to_owned()];
+    headers.extend(names.iter().cloned());
+    write_csv_record(csv, &headers);
+}
 fn missing_variable(source: &Path, variable: &str) -> BackendError {
     BackendError::InvalidInput(format!(
         "result variable `{variable}` is missing from {}",
@@ -465,26 +603,26 @@ fn scalar_start(source: &Path, names: &str) -> Result<String, BackendError> {
 /// Query native trajectories without the lossy OMC textual fallback.
 fn query(args: &[String]) -> Result<String, BackendError> {
     use omola_core::mat::{self, EventSide, Interpolation};
-    if ![7, 9, 11].contains(&args.len()) {
+    let source = Path::new(args.first().ok_or_else(usage)?);
+    let (selection, args) = selection_prefix(&args[1..])?;
+    if ![4, 6, 8].contains(&args.len()) || args[0] != "--output" {
         return Err(usage());
     }
-    let source = Path::new(&args[0]);
-    if args[1] != "--variables" || args[3] != "--output" {
-        return Err(usage());
-    }
-    let names = args[2].split(',').map(str::to_owned).collect::<Vec<_>>();
-    let output = Path::new(&args[4]);
+    let output = Path::new(&args[1]);
     if extension(output).as_deref() != Some("csv") {
         return Err(BackendError::InvalidInput(
             "query output must use .csv".into(),
         ));
     }
     let data = match extension(source).as_deref() {
-        Some("mat" | "dsres") => mat::read_selected_trajectory_file(source, &names),
+        Some("mat" | "dsres") => {
+            mat::read_selected_trajectory_file(source, &selection.candidates())
+        }
         Some("csv") => mat::read_csv_trajectory_file(source),
         _ => return Err(usage()),
     }
     .map_err(|e| BackendError::InvalidInput(e.to_string()))?;
+    let names = selection.resolve(&available_names(&data), false)?;
     let parse_times = |raw: &str| {
         raw.split(',')
             .map(|s| {
@@ -494,21 +632,21 @@ fn query(args: &[String]) -> Result<String, BackendError> {
             .collect::<Result<Vec<_>, _>>()
     };
     // --range consumes two inclusive endpoints; --at requires an event side.
-    let result = match args.get(5).map(String::as_str) {
-        Some("--range") if args.len() == 7 => {
-            let t = parse_times(&args[6])?;
+    let result = match args.get(2).map(String::as_str) {
+        Some("--range") if args.len() == 4 => {
+            let t = parse_times(&args[3])?;
             if t.len() != 2 {
                 return Err(usage());
             }
             data.window(&names, t[0], t[1])
         }
-        Some("--at") if (args.len() == 9 || args.len() == 11) && args[7] == "--event-side" => {
-            let side = match args[8].as_str() {
+        Some("--at") if (args.len() == 6 || args.len() == 8) && args[4] == "--event-side" => {
+            let side = match args[5].as_str() {
                 "before" => EventSide::Before,
                 "after" => EventSide::After,
                 _ => return Err(usage()),
             };
-            let interpolation = match args.get(9..).unwrap_or(&[]) {
+            let interpolation = match args.get(6..).unwrap_or(&[]) {
                 [] => Interpolation::Linear,
                 [option, mode] if option == "--interpolation" && mode == "linear" => {
                     Interpolation::Linear
@@ -518,15 +656,13 @@ fn query(args: &[String]) -> Result<String, BackendError> {
                 }
                 _ => return Err(usage()),
             };
-            data.sample_at(&names, &parse_times(&args[6])?, side, interpolation)
+            data.sample_at(&names, &parse_times(&args[3])?, side, interpolation)
         }
         _ => return Err(usage()),
     }
     .map_err(|e| BackendError::InvalidInput(e.to_string()))?;
     let mut csv = String::new();
-    let mut headers = vec!["time".to_owned()];
-    headers.extend(names.iter().cloned());
-    write_csv_record(&mut csv, &headers);
+    write_result_headers(&mut csv, &names);
     let count = write_native_trajectory_rows(&mut csv, source, &names, &result)?;
     let mut file = OpenOptions::new()
         .write(true)
@@ -550,7 +686,7 @@ fn read_mat_variables(omc: &Omc, source: &str) -> Result<Vec<String>, BackendErr
     let variables: Vec<String> = response
         .output
         .lines()
-        .filter_map(|line| line.trim().strip_prefix("OMOLA_VAR:"))
+        .filter_map(|line| line.trim_start().strip_prefix("OMOLA_VAR:"))
         .map(str::to_owned)
         .collect();
     if variables.is_empty() {
@@ -567,6 +703,14 @@ fn read_mat_rows(
     source: &str,
     variables: &[String],
 ) -> Result<Vec<Vec<String>>, BackendError> {
+    if variables
+        .iter()
+        .any(|name| !valid_variable(name) || name == "time")
+    {
+        return Err(BackendError::InvalidInput(
+            "OpenModelica MAT fallback requires simple Modelica result identifiers".into(),
+        ));
+    }
     let mut requested = vec!["time".to_owned()];
     requested.extend(variables.iter().cloned());
     let variable_list = requested.join(",");
@@ -648,15 +792,20 @@ fn plot(args: &[String]) -> Result<String, BackendError> {
     let Some(source) = args.first() else {
         return Err(usage());
     };
-    let (mut variables, mut output, mut width, mut height) = (None, None, None, None);
+    let mut variables = VariableOptions::default();
+    let (mut output, mut width, mut height) = (None, None, None);
     let mut index = 1;
     while index < args.len() {
         let option = args[index].as_str();
         let value = args
             .get(index + 1)
             .ok_or_else(|| BackendError::InvalidInput(format!("missing value for {option}")))?;
+        if matches!(option, "--variables" | "--variable") {
+            variables.add(option, value)?;
+            index += 2;
+            continue;
+        }
         let slot = match option {
-            "--variables" => &mut variables,
             "--output" => &mut output,
             "--width" => &mut width,
             "--height" => &mut height,
@@ -669,9 +818,8 @@ fn plot(args: &[String]) -> Result<String, BackendError> {
         }
         index += 2;
     }
-    let (Some(variables), Some(output)) = (variables, output) else {
-        return Err(usage());
-    };
+    let output = output.ok_or_else(usage)?;
+    let variables = variables.finish()?;
     let size = |value: Option<String>, default: u32, name: &str| -> Result<u32, BackendError> {
         value.map_or(Ok(default), |value| {
             value.parse().map_err(|_| {
@@ -684,12 +832,6 @@ fn plot(args: &[String]) -> Result<String, BackendError> {
         size(width, default_width, "width")?,
         size(height, default_height, "height")?,
     );
-    let variables: Vec<String> = variables
-        .split(',')
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .collect();
     let output = PathBuf::from(output);
     if output.exists() {
         return Err(BackendError::InvalidInput(format!(
@@ -697,13 +839,26 @@ fn plot(args: &[String]) -> Result<String, BackendError> {
             output.display()
         )));
     }
-    plot_to_svg(Path::new(source), &variables, &output, size)
+    plot_selected(Path::new(source), &variables, &output, size)
 }
 
 /// Draw `variables` from a `.mat` or `.csv` result into an SVG file, replacing it if present.
 pub(crate) fn plot_to_svg(
     source: &Path,
     variables: &[String],
+    output: &Path,
+    (width, height): (u32, u32),
+) -> Result<String, BackendError> {
+    plot_selected(
+        source,
+        &VariableSelection::exact(variables),
+        output,
+        (width, height),
+    )
+}
+fn plot_selected(
+    source: &Path,
+    selection: &VariableSelection,
     output: &Path,
     (width, height): (u32, u32),
 ) -> Result<String, BackendError> {
@@ -731,9 +886,11 @@ pub(crate) fn plot_to_svg(
         }
     };
     let result = read(source).map_err(|error| BackendError::InvalidInput(error.to_string()))?;
-    let svg = omola_core::plot::render_svg(&result, variables, width, height).map_err(|error| {
-        BackendError::InvalidInput(format!("cannot plot {}: {error}", source.display()))
-    })?;
+    let variables = selection.resolve(&available_names(&result), true)?;
+    let svg =
+        omola_core::plot::render_svg(&result, &variables, width, height).map_err(|error| {
+            BackendError::InvalidInput(format!("cannot plot {}: {error}", source.display()))
+        })?;
     if let Some(parent) = output
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -792,7 +949,7 @@ fn now_unix_ms() -> u128 {
 
 fn usage() -> BackendError {
     BackendError::InvalidInput(
-        "usage: results scalar-start FILE --variables x,y | results query FILE --variables x,y --output FILE.csv --range START,END | results query FILE --variables x,y --output FILE.csv --at T,T --event-side before|after [--interpolation linear|hold] | results inspect FILE.csv|FILE.mat | results export-csv FILE.mat --variables x,y --output FILE.csv | results plot FILE.mat|FILE.csv --variables x,y --output FILE.svg [--width PX] [--height PX]".into(),
+        "usage: results scalar-start FILE --variables x,y | results query FILE [--variables x,y | --variable NAME ...] --output FILE.csv --range START,END | results query FILE [--variables x,y | --variable NAME ...] --output FILE.csv --at T,T --event-side before|after [--interpolation linear|hold] | results inspect FILE.csv|FILE.mat | results export-csv FILE.mat|FILE.csv [--variables x,y | --variable NAME ...] --output FILE.csv | results plot FILE.mat|FILE.csv [--variables x,y | --variable NAME ...] --output FILE.svg [--width PX] [--height PX]".into(),
     )
 }
 

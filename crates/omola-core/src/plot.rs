@@ -223,6 +223,7 @@ pub enum PlotError {
     MissingVariables(Vec<String>),
     BadSize { width: u32, height: u32 },
     NoSamples,
+    InvalidVariableName,
     AxisLabelsDoNotFit,
 }
 
@@ -245,6 +246,10 @@ impl fmt::Display for PlotError {
                 MIN_SIZE.0, MIN_SIZE.1
             ),
             PlotError::NoSamples => write!(f, "the result has no finite samples to plot"),
+            PlotError::InvalidVariableName => write!(
+                f,
+                "variable name contains a character not representable in SVG XML"
+            ),
             PlotError::AxisLabelsDoNotFit => write!(
                 f,
                 "plot is too small for the numeric axis labels; use a larger size"
@@ -272,6 +277,9 @@ pub fn render_svg(
 ) -> Result<String, PlotError> {
     if variables.is_empty() {
         return Err(PlotError::NoVariables);
+    }
+    if variables.iter().any(|name| name.chars().any(|c| !matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}'))) {
+        return Err(PlotError::InvalidVariableName);
     }
     if width < MIN_SIZE.0 || height < MIN_SIZE.1 || width > MAX_SIZE || height > MAX_SIZE {
         return Err(PlotError::BadSize { width, height });
@@ -474,7 +482,7 @@ pub fn render_svg(
         let y = TOP + (index / legend_columns) as f64 * LEGEND_ROW + 9.0;
         let _ = writeln!(
             svg,
-            r##"<line x1="{x:.2}" y1="{y:.2}" x2="{:.2}" y2="{y:.2}" stroke="{color}" stroke-width="2"{dash}/><text x="{:.2}" y="{:.2}" fill="#202020">{}</text>"##,
+            r##"<line x1="{x:.2}" y1="{y:.2}" x2="{:.2}" y2="{y:.2}" stroke="{color}" stroke-width="2"{dash}/><text x="{:.2}" y="{:.2}" fill="#202020" xml:space="preserve">{}</text>"##,
             x + 22.0,
             x + 28.0,
             y + 4.0,
@@ -502,6 +510,9 @@ fn escape(text: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+        .replace('\t', "&#x9;")
+        .replace('\n', "&#xA;")
+        .replace('\r', "&#xD;")
 }
 
 #[cfg(test)]
