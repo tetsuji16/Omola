@@ -754,3 +754,181 @@ fn timed_discrete_clock_events_and_continuous_integral_match_analytic_trace() {
         );
     }
 }
+
+fn two_state_linearization_matches_reference(model: &omola_core::linear::LinearModel) -> bool {
+    let close = |a: f64, b: f64| a.is_finite() && (a - b).abs() < 2e-5;
+    if (model.n, model.m, model.p) != (2, 1, 1)
+        || model.inputs != ["u"]
+        || model.outputs != ["y"]
+    {
+        return false;
+    }
+    let Some(i) = model.states.iter().position(|s| s == "x1") else {
+        return false;
+    };
+    let Some(j) = model.states.iter().position(|s| s == "x2") else {
+        return false;
+    };
+    let (Some(x0), Some(u0)) = (&model.x0, &model.u0) else {
+        return false;
+    };
+    let a = [
+        [model.a[i][i], model.a[i][j]],
+        [model.a[j][i], model.a[j][j]],
+    ];
+    let b = [model.b[i][0], model.b[j][0]];
+    let c = [model.c[0][i], model.c[0][j]];
+    let d = model.d[0][0];
+    if ![
+        (a[0][0], -2.0),
+        (a[0][1], 1.0),
+        (a[1][0], -3.0),
+        (a[1][1], -4.0),
+        (b[0], 2.0),
+        (b[1], 1.0),
+        (c[0], 3.0),
+        (c[1], -2.0),
+        (d, 0.5),
+        (x0[i], 2.0),
+        (x0[j], -1.0),
+    ]
+    .iter()
+    .all(|&(observed, expected)| close(observed, expected))
+        || u0.len() != 1
+        || !close(u0[0], 0.0)
+    {
+        return false;
+    }
+    // Characteristic polynomial of the observed A, with complex conjugate
+    // poles -3 +/- sqrt(2)i. Compute from A rather than the reference matrix.
+    let tr = a[0][0] + a[1][1];
+    let det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+    let imag = (det - tr * tr / 4.0).sqrt();
+    if !close(tr / 2.0, -3.0) || !close(imag, 2.0_f64.sqrt()) {
+        return false;
+    }
+    // Evaluate C(i*w I - A)^-1 B + D from the observed matrices.
+    // Independent literal oracle: H(s) = 0.5 + (4s+35)/(s^2+6s+11).
+    for (w, expected_re, expected_im) in [
+        (0.0, 3.6818181818181817, 0.0),
+        (1.0, 3.25, -1.25),
+        (3.0, 1.3719512195121952, -1.847560975609756),
+        (10.0, 0.4379394149813384, -0.4912767988889853),
+    ] {
+        let dr = det - w * w;
+        let di = -tr * w;
+        let nr = c[0] * (-a[1][1] * b[0] + a[0][1] * b[1])
+            + c[1] * (a[1][0] * b[0] - a[0][0] * b[1]);
+        let ni = w * (c[0] * b[0] + c[1] * b[1]);
+        let norm = dr * dr + di * di;
+        let re = d + (nr * dr + ni * di) / norm;
+        let im = (ni * dr - nr * di) / norm;
+        if !close(re, expected_re) || !close(im, expected_im) {
+            return false;
+        }
+    }
+    true
+}
+
+#[test]
+fn two_state_linearization_oracle_accepts_permuted_axes_but_rejects_wrong_coefficients() {
+    use omola_core::linear::LinearModel;
+    // Deliberately use x2, x1 order rather than the source declaration order.
+    let model = LinearModel {
+        n: 2,
+        m: 1,
+        p: 1,
+        a: vec![vec![-4.0, -3.0], vec![1.0, -2.0]],
+        b: vec![vec![1.0], vec![2.0]],
+        c: vec![vec![-2.0, 3.0]],
+        d: vec![vec![0.5]],
+        x0: Some(vec![-1.0, 2.0]),
+        u0: Some(vec![0.0]),
+        states: vec!["x2".into(), "x1".into()],
+        inputs: vec!["u".into()],
+        outputs: vec!["y".into()],
+    };
+    assert!(two_state_linearization_matches_reference(&model));
+    let mut wrong = model.clone();
+    wrong.states.swap(0, 1);
+    assert!(!two_state_linearization_matches_reference(&wrong));
+    wrong = model.clone();
+    wrong.b[0][0] = -1.0;
+    assert!(!two_state_linearization_matches_reference(&wrong));
+    wrong = model.clone();
+    wrong.d[0][0] = 0.0;
+    assert!(!two_state_linearization_matches_reference(&wrong));
+    wrong = model.clone();
+    wrong.u0 = Some(vec![1.0]);
+    assert!(!two_state_linearization_matches_reference(&wrong));
+    wrong = model;
+    wrong.u0 = None;
+    assert!(!two_state_linearization_matches_reference(&wrong));
+}
+
+/// Runs in the pinned real OMC numerical compatibility CI target. The
+/// frequency-response calculation is a test oracle, not a product API.
+#[test]
+#[ignore = "requires the pinned real OpenModelica 1.27.1 compiler"]
+fn linearized_two_state_system_matches_analytic_poles_and_frequency_response() {
+    let dir = TestDir::new("two-state-linearization");
+    let model = dir.join("AnalyticLinearSystem.mo");
+    let source = r#"model AnalyticLinearSystem
+  input Real u(start=0);
+  Real x1(start=2, fixed=true);
+  Real x2(start=-1, fixed=true);
+  output Real y;
+equation
+  der(x1) = -2*x1 + x2 + 2*u;
+  der(x2) = -3*x1 - 4*x2 + u;
+  y = 3*x1 - 2*x2 + 0.5*u;
+end AnalyticLinearSystem;
+"#;
+    fs::write(&model, source).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_omola"))
+        .current_dir(&dir)
+        .args(["linearize", "--model"])
+        .arg(&model)
+        .args([
+            "--class",
+            "AnalyticLinearSystem",
+            "--time",
+            "0",
+            "--output",
+            "linear",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    assert!(
+        stdout
+            .split_whitespace()
+            .any(|word| word.trim_start_matches('v') == "1.27.1"),
+        "unverified backend: {stdout}"
+    );
+    let artifact = fs::read_to_string(dir.join("linear/linearized_model.mo")).unwrap();
+    let actual = omola_core::linear::parse_linear_model(&artifact).unwrap();
+    assert!(
+        two_state_linearization_matches_reference(&actual),
+        "analytic reference mismatch: {actual:?}; {stdout}"
+    );
+    for (label, dims, matrix) in [
+        ("A", "2x2", &actual.a),
+        ("B", "2x1", &actual.b),
+        ("C", "1x2", &actual.c),
+        ("D", "1x1", &actual.d),
+    ] {
+        assert!(
+            stdout.lines().any(|line| {
+                line == format!(
+                    "{label} ({dims}) = {}",
+                    omola_core::linear::format_matrix(matrix)
+                )
+            }),
+            "CLI did not report {label} from the artifact: {stdout}"
+        );
+    }
+    assert_eq!(fs::read_to_string(model).unwrap(), source);
+    println!("OMC 1.27.1: {actual:?}; analytic poles -3 +/- sqrt(2)i and 4 complex frequency samples verified");
+}
