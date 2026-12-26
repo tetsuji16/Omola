@@ -7,7 +7,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Project {
     schema_version: u32,
@@ -29,12 +29,60 @@ struct LibraryPin {
     version: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Simulation {
     stop_time: f64,
     #[serde(default)]
-    parameters: BTreeMap<String, f64>,
+    parameters: BTreeMap<String, toml::Spanned<ParameterNumber>>,
+}
+
+// The TOML parser validates number syntax and supplies the exact source span.
+// Integer and float are distinct so non-decimal integers can be converted
+// exactly to a decimal runtime literal without losing any integer bits.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ParameterNumber {
+    Integer(i64),
+    Float(f64),
+}
+
+fn parameter_overrides(
+    simulation: &Simulation,
+    source: &str,
+) -> Result<Vec<(String, String)>, BackendError> {
+    let parameters = simulation
+        .parameters
+        .iter()
+        .map(|(name, number)| {
+            let raw = source.get(number.span()).ok_or_else(|| {
+                BackendError::InvalidInput(format!(
+                    "missing numeric source span for parameter `{name}`"
+                ))
+            })?;
+            // TOML digit grouping and nondecimal bases are syntax, not part
+            // of the decimal numeric literal understood by the typed backend.
+            let literal = match number.get_ref() {
+                ParameterNumber::Integer(value)
+                    if ["0x", "0o", "0b"]
+                        .iter()
+                        .any(|prefix| raw.starts_with(prefix)) =>
+                {
+                    value.to_string()
+                }
+                ParameterNumber::Integer(_) => raw.replace('_', ""),
+                ParameterNumber::Float(value) if value.is_finite() => raw.replace('_', ""),
+                ParameterNumber::Float(_) => {
+                    return Err(BackendError::InvalidInput(format!(
+                        "parameter `{name}` must have a finite numeric value"
+                    )));
+                }
+            };
+            Ok((name.clone(), literal))
+        })
+        .collect::<Result<Vec<_>, BackendError>>()?;
+    omola_core::validate_parameter_overrides(&parameters)?;
+    Ok(parameters)
 }
 
 impl Default for Simulation {
@@ -53,6 +101,7 @@ struct LoadedProject {
     model_file: PathBuf,
     libraries: Vec<(String, String)>,
     package_roots: Vec<PathBuf>,
+    parameters: Vec<(String, String)>,
 }
 
 pub(crate) fn run(args: &[String]) -> Result<String, BackendError> {
@@ -97,13 +146,7 @@ pub(crate) fn run(args: &[String]) -> Result<String, BackendError> {
         &project.package_roots,
     )?;
     let output = output.unwrap_or_else(|| project.root.join("out").join(&project.manifest.name));
-    let parameters: Vec<(String, String)> = project
-        .manifest
-        .simulation
-        .parameters
-        .iter()
-        .map(|(name, value)| (name.clone(), value.to_string()))
-        .collect();
+    let parameters = &project.parameters;
     let started_at_unix_ms = now_unix_ms();
     let result = backend.simulate_project_model_with_parameters(
         &project.model_file,
@@ -119,7 +162,7 @@ pub(crate) fn run(args: &[String]) -> Result<String, BackendError> {
             result_file: None,
             libraries: &project.libraries,
             package_roots: &project.package_roots,
-            parameters: &parameters,
+            parameters,
             initial: &[],
         },
     )?;
@@ -128,7 +171,7 @@ pub(crate) fn run(args: &[String]) -> Result<String, BackendError> {
         &project.model_file,
         &project.manifest.entry_model,
         started_at_unix_ms,
-        &parameters,
+        parameters,
         &[],
     )?;
     Ok(format!(
@@ -150,7 +193,7 @@ fn inspect_project(manifest_path: &Path) -> Result<String, BackendError> {
         entry_model: &project.manifest.entry_model,
         package_roots: &project.package_roots,
         dependencies: &project.manifest.dependencies,
-        simulation: &project.manifest.simulation,
+        simulation: simulation_inspection(&project)?,
     };
     serde_json::to_string_pretty(&inspection).map_err(|error| {
         BackendError::InvalidInput(format!("cannot encode project inspection: {error}"))
@@ -168,7 +211,36 @@ struct ProjectInspection<'a> {
     entry_model: &'a str,
     package_roots: &'a [PathBuf],
     dependencies: &'a [LibraryPin],
-    simulation: &'a Simulation,
+    simulation: SimulationInspection<'a>,
+}
+
+#[derive(Serialize)]
+struct SimulationInspection<'a> {
+    stop_time: f64,
+    parameters: BTreeMap<&'a str, Box<serde_json::value::RawValue>>,
+}
+
+fn simulation_inspection(
+    project: &LoadedProject,
+) -> Result<SimulationInspection<'_>, BackendError> {
+    let parameters = project
+        .parameters
+        .iter()
+        .map(|(name, value)| {
+            // JSON numbers do not allow a leading plus. Preserve the exact
+            // normalized decimal spelling otherwise, without an f64 round trip.
+            let literal = value.strip_prefix('+').unwrap_or(value);
+            let raw =
+                serde_json::value::RawValue::from_string(literal.to_owned()).map_err(|error| {
+                    BackendError::InvalidInput(format!("cannot encode parameter `{name}`: {error}"))
+                })?;
+            Ok((name.as_str(), raw))
+        })
+        .collect::<Result<_, BackendError>>()?;
+    Ok(SimulationInspection {
+        stop_time: project.manifest.simulation.stop_time,
+        parameters,
+    })
 }
 
 fn open_project(
@@ -225,17 +297,15 @@ fn open_project(
         version_status.display,
         exit_code,
         check.output,
-        simulation_handoff(&project.manifest.simulation),
+        simulation_handoff(project.manifest.simulation.stop_time, &project.parameters),
         SIMULATION_HANDOFF_NOTICE
     ))
 }
 
-const SIMULATION_HANDOFF_NOTICE: &str =
-    "Simulation settings: NOT transferred to OMEdit's simulation dialog. Stock OMEdit keeps its own defaults; run `omola project simulate MANIFEST.toml` to apply these settings through OMC, or use the patched OMEdit build once #16 lands.";
+const SIMULATION_HANDOFF_NOTICE: &str = "Simulation settings: NOT transferred to OMEdit's simulation dialog. Stock OMEdit keeps its own defaults; run `omola project simulate MANIFEST.toml` to apply these settings through OMC, or use the patched OMEdit build once #16 lands.";
 
-fn simulation_handoff(simulation: &Simulation) -> String {
-    let parameters: Vec<String> = simulation
-        .parameters
+fn simulation_handoff(stop_time: f64, parameters: &[(String, String)]) -> String {
+    let parameters: Vec<String> = parameters
         .iter()
         .map(|(name, value)| format!("{name}={value}"))
         .collect();
@@ -246,7 +316,7 @@ fn simulation_handoff(simulation: &Simulation) -> String {
     };
     format!(
         "Manifest simulation (for the CLI, not the stock GUI): stop_time={}, parameters={}",
-        simulation.stop_time, parameters
+        stop_time, parameters
     )
 }
 
@@ -262,7 +332,10 @@ fn format_project_result(action: &str, project: &LoadedProject, result: &Command
         project.manifest.entry_model,
         project.model_file.display(),
         result.omc_version,
-        result.result_file.as_ref().map_or_else(|| "<none>".into(), |path| path.display().to_string()),
+        result
+            .result_file
+            .as_ref()
+            .map_or_else(|| "<none>".into(), |path| path.display().to_string()),
         result.output
     )
 }
@@ -298,13 +371,7 @@ fn load_project(path: &Path) -> Result<LoadedProject, BackendError> {
     // Reject an unusable entry class before returning JSON or discovering OMC.
     omola_core::validate_class_name(&manifest.entry_model)?;
     validate_stop_time(manifest.simulation.stop_time)?;
-    let parameters: Vec<(String, String)> = manifest
-        .simulation
-        .parameters
-        .iter()
-        .map(|(name, value)| (name.clone(), value.to_string()))
-        .collect();
-    omola_core::validate_parameter_overrides(&parameters)?;
+    let parameters = parameter_overrides(&manifest.simulation, &text)?;
     let root = manifest_path
         .parent()
         .unwrap_or(Path::new("."))
@@ -342,6 +409,7 @@ fn load_project(path: &Path) -> Result<LoadedProject, BackendError> {
         model_file,
         libraries,
         package_roots,
+        parameters,
     })
 }
 
@@ -435,8 +503,7 @@ package_roots = ["."]
 
     #[test]
     fn simulation_manifest_accepts_numeric_parameter_overrides_and_rejects_unknown_fields() {
-        let parsed: Project = toml::from_str(
-            r#"
+        let source = r#"
 schema_version = 1
 name = "demo"
 model_file = "model.mo"
@@ -445,13 +512,16 @@ package_roots = ["."]
 [simulation]
 stop_time = 1.0
 parameters = { gain = 2.5, "Demo.offset" = -1 }
-"#,
-        )
-        .unwrap();
-        assert_eq!(parsed.simulation.parameters["gain"], 2.5);
-        assert_eq!(parsed.simulation.parameters["Demo.offset"], -1.0);
-        let invalid: Project = toml::from_str(
-            r#"
+"#;
+        let parsed: Project = toml::from_str(source).unwrap();
+        assert_eq!(
+            parameter_overrides(&parsed.simulation, source).unwrap(),
+            [
+                ("Demo.offset".into(), "-1".into()),
+                ("gain".into(), "2.5".into())
+            ]
+        );
+        let invalid_source = r#"
 schema_version = 1
 name = "demo"
 model_file = "model.mo"
@@ -460,40 +530,24 @@ package_roots = ["."]
 [simulation]
 stop_time = 1.0
 parameters = { "gain;print(1)" = 2.5 }
-"#,
-        )
-        .unwrap();
-        let overrides: Vec<_> = invalid
-            .simulation
-            .parameters
-            .iter()
-            .map(|(name, value)| (name.clone(), value.to_string()))
-            .collect();
-        assert!(omola_core::validate_parameter_overrides(&overrides).is_err());
+"#;
+        let invalid: Project = toml::from_str(invalid_source).unwrap();
+        assert!(parameter_overrides(&invalid.simulation, invalid_source).is_err());
     }
 
     #[test]
     fn simulation_handoff_reports_settings_for_the_cli_not_the_stock_gui() {
-        let simulation = Simulation {
-            stop_time: 3.0,
-            parameters: {
-                let mut map = std::collections::BTreeMap::new();
-                map.insert("restitution".to_string(), 0.65);
-                map.insert("initialHeight".to_string(), 2.0);
-                map
-            },
-        };
-        let line = simulation_handoff(&simulation);
+        let parameters = [
+            ("initialHeight".into(), "2.0".into()),
+            ("restitution".into(), "0.65".into()),
+        ];
+        let line = simulation_handoff(3.0, &parameters);
         assert!(line.contains("stop_time=3"));
         assert!(line.contains("restitution=0.65"));
         assert!(line.contains("not the stock GUI"));
         assert!(SIMULATION_HANDOFF_NOTICE.contains("NOT transferred"));
 
-        let empty = Simulation {
-            stop_time: 1.0,
-            parameters: Default::default(),
-        };
-        assert!(simulation_handoff(&empty).contains("<none>"));
+        assert!(simulation_handoff(1.0, &[]).contains("<none>"));
     }
 
     #[test]
