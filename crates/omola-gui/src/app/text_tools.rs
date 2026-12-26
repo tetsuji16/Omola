@@ -86,6 +86,14 @@ impl OmolaApp {
         if count == 0 {
             return Err(format!("\"{find}\" was not found."));
         }
+        let owner = self.documents[doc].id;
+        let doc = match self.validate_source_transition(owner, &text) {
+            Ok(doc) => doc,
+            Err(conflict) => {
+                self.reject_source_transition(format!("Replace rejected: {conflict}"));
+                return Err(conflict);
+            }
+        };
         let before = std::mem::replace(&mut self.documents[doc].text, text);
         self.record_undo_snapshot(doc, before);
         self.user_text_changed(doc);

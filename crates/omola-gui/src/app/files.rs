@@ -43,39 +43,14 @@ impl OmolaApp {
         }
         match Document::open(path.clone()) {
             Ok(doc) => {
-                // Tabs and editor lookup are keyed by qualified class name, not
-                // file identity. Two editable documents defining the same class
-                // cannot be represented unambiguously. Reject before adding
-                // another document or reporting a successful open.
-                //
-                // Compare author-owned open buffers, not library indexes:
-                // existing user-over-library shadowing remains unchanged.
-                let incoming: BTreeSet<_> = scan_classes(&doc.text)
-                    .into_iter()
-                    .map(|class| class.qualified_name)
-                    .collect();
-                let conflict = self.documents.iter().find_map(|open| {
-                    scan_classes(&open.text).into_iter().find_map(|class| {
-                        incoming.contains(&class.qualified_name).then(|| {
-                            let owner = open
-                                .path
-                                .as_ref()
-                                .map(|p| p.display().to_string())
-                                .unwrap_or_else(|| open.title());
-                            (class.qualified_name, owner)
-                        })
-                    })
-                });
-                if let Some((class, owner)) = conflict {
-                    self.error(
-                        LogTab::Syntax,
-                        format!(
-                            "Could not open {}: class {class} is already defined in open document {owner}. Close that document first.",
-                            path.display()
-                        ),
-                    );
-                    self.bottom_pane = BottomPane::Logs;
-                    self.docks.bottom = true;
+                // A class-keyed tab cannot distinguish two editable owners.
+                if let Err(conflict) =
+                    crate::model::validate_user_namespace(&doc.text, &self.documents)
+                {
+                    self.reject_source_transition(format!(
+                        "Could not open {}: {conflict}",
+                        path.display()
+                    ));
                     return;
                 }
                 self.documents.push(doc);
@@ -329,12 +304,22 @@ impl OmolaApp {
             ConflictAnswer::Reload => {
                 self.close_after_save = None;
                 let title = self.documents[doc].title().trim_end_matches('*').to_owned();
-                match self.documents[doc].reload() {
-                    Ok(()) => {
-                        self.user_text_changed(doc);
-                        self.documents[doc].dirty = false;
-                        self.info(LogTab::Syntax, format!("Reloaded {title} from disk"));
-                    }
+                let owner = self.documents[doc].id;
+                let Some(path) = self.documents[doc].path.as_ref() else {
+                    return;
+                };
+                match std::fs::read_to_string(path) {
+                    Ok(text) => match self.validate_source_transition(owner, &text) {
+                        Ok(doc) => {
+                            self.documents[doc].accept_reload(text);
+                            self.user_text_changed(doc);
+                            self.documents[doc].dirty = false;
+                            self.info(LogTab::Syntax, format!("Reloaded {title} from disk"));
+                        }
+                        Err(conflict) => {
+                            self.reject_source_transition(format!("Reload rejected: {conflict}"))
+                        }
+                    },
                     Err(e) => self.error(LogTab::Syntax, format!("Reload failed: {e}")),
                 }
             }
@@ -477,6 +462,31 @@ impl OmolaApp {
                 self.user_class_doc.push(i);
             }
         }
+    }
+
+    /// Identify the owner before mutation, validate against all other live
+    /// user buffers, and never resolve a new class name to find the editor.
+    pub(super) fn validate_source_transition(
+        &self,
+        owner: crate::model::DocumentId,
+        source: &str,
+    ) -> Result<usize, String> {
+        let document = self
+            .documents
+            .iter()
+            .position(|d| d.id == owner)
+            .ok_or("The source document is no longer open.")?;
+        crate::model::validate_user_namespace(
+            source,
+            self.documents.iter().filter(|d| d.id != owner),
+        )?;
+        Ok(document)
+    }
+
+    pub(crate) fn reject_source_transition(&mut self, conflict: String) {
+        self.error(LogTab::Syntax, conflict);
+        self.bottom_pane = BottomPane::Logs;
+        self.docks.bottom = true;
     }
 
     /// Text of document `doc` was edited in the Text layer.

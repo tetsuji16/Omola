@@ -122,6 +122,7 @@ fn navigate_errors(ui: &Ui, state: &mut EditorState, error_lines: &[usize]) -> O
 /// Draw the text editor with line numbers, syntax highlighting and error navigation.
 ///
 /// Returns `true` when the user changed `text`.
+#[cfg(test)]
 pub fn draw_text_editor(
     ui: &mut Ui,
     editor_state: &mut EditorState,
@@ -130,7 +131,53 @@ pub fn draw_text_editor(
     error_lines: &[usize], // 1-indexed line numbers with errors
     pending: Option<EditorCommand>,
 ) -> bool {
-    draw_text_editor_mode(ui, editor_state, text, path, error_lines, true, pending)
+    draw_text_editor_mode(
+        ui,
+        editor_state,
+        text,
+        path,
+        error_lines,
+        TextMode::Unchecked,
+        pending,
+    )
+    .expect("unchecked test editor")
+}
+
+pub(crate) type NamespaceValidator<'a> = dyn Fn(&str) -> Result<(), String> + 'a;
+
+pub(crate) struct EditAdmission<'a> {
+    pub owner: crate::model::DocumentId,
+    pub validate: Option<&'a NamespaceValidator<'a>>,
+}
+
+enum TextMode<'a> {
+    ReadOnly,
+    #[cfg(test)]
+    Unchecked,
+    Owned(EditAdmission<'a>),
+}
+
+/// Editable text belongs to a stable document, not a path or class name.
+/// The caller supplies a namespace validator only when another editable
+/// document could own a conflicting qualified name.
+pub(crate) fn draw_owned_text_editor(
+    ui: &mut Ui,
+    editor_state: &mut EditorState,
+    text: &mut String,
+    path: Option<&PathBuf>,
+    error_lines: &[usize],
+    pending: Option<EditorCommand>,
+    admission: EditAdmission<'_>,
+) -> Result<bool, String> {
+    draw_text_editor_mode(
+        ui,
+        editor_state,
+        text,
+        path,
+        error_lines,
+        TextMode::Owned(admission),
+        pending,
+    )
 }
 
 /// Draw a selectable, copyable editor for library text without allowing edits.
@@ -149,7 +196,7 @@ pub fn draw_readonly_text_editor(
         &mut text,
         path,
         error_lines,
-        false,
+        TextMode::ReadOnly,
         pending,
     );
 }
@@ -160,9 +207,15 @@ fn draw_text_editor_mode<T: egui::TextBuffer>(
     text: &mut T,
     path: Option<&PathBuf>,
     error_lines: &[usize],
-    editable: bool,
+    mode: TextMode<'_>,
     pending: Option<EditorCommand>,
-) -> bool {
+) -> Result<bool, String> {
+    let (editable, owner, validate) = match mode {
+        TextMode::ReadOnly => (false, None, None),
+        #[cfg(test)]
+        TextMode::Unchecked => (true, None, None),
+        TextMode::Owned(admission) => (true, Some(admission.owner), admission.validate),
+    };
     let font = editor_font();
     let row_height = ui.ctx().fonts_mut(|f| f.row_height(&font));
     let char_width = ui.ctx().fonts_mut(|f| f.glyph_width(&font, '0'));
@@ -185,10 +238,16 @@ fn draw_text_editor_mode<T: egui::TextBuffer>(
     editor_state.revealed_line = jump.or(editor_state.revealed_line);
 
     let mut changed = false;
+    let mut rejection = None;
     ScrollArea::both()
         .id_salt((
             "text_editor",
-            path.map(|p| p.as_os_str()).unwrap_or_default(),
+            owner,
+            if owner.is_none() {
+                path.map(|p| p.as_os_str())
+            } else {
+                None
+            },
         ))
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -198,7 +257,7 @@ fn draw_text_editor_mode<T: egui::TextBuffer>(
                     Sense::hover(),
                 );
 
-                let editor_id = ui.make_persistent_id("model_text_editor");
+                let editor_id = ui.make_persistent_id(("model_text_editor", owner));
                 if let Some(command) = pending.filter(|c| editable || *c == EditorCommand::Copy) {
                     ui.memory_mut(|m| m.request_focus(editor_id));
                     match command {
@@ -213,6 +272,16 @@ fn draw_text_editor_mode<T: egui::TextBuffer>(
                             .send_viewport_cmd(egui::ViewportCommand::RequestPaste),
                     }
                 }
+                // TextEdit owns its cursor and undo/redo. Preserve a deep
+                // checkpoint before it consumes this frame's edit, so rejecting
+                // a namespace collision cannot insert a rejected undo state.
+                // Unchecked/single-document editors need no checkpoint.
+                let checkpoint = validate.map(|_| {
+                    let state = egui::text_edit::TextEditState::load(ui.ctx(), editor_id)
+                        .unwrap_or_default();
+                    let undoer = state.undoer();
+                    (text.as_str().to_owned(), state, undoer)
+                });
                 let output = {
                     // The layouter borrows the cache; keep it in its own scope so that
                     // `editor_state` is usable again once the widget has been drawn.
@@ -240,6 +309,23 @@ fn draw_text_editor_mode<T: egui::TextBuffer>(
                         .show(ui)
                 };
                 changed = output.response.changed();
+                if changed {
+                    if let (Some(validate), Some((previous, mut state, undoer))) =
+                        (validate, checkpoint)
+                    {
+                        if let Err(conflict) = validate(text.as_str()) {
+                            text.replace_with(&previous);
+                            state.set_undoer(undoer);
+                            state.store(ui.ctx(), editor_id);
+                            editor_state.cache_text.clear();
+                            editor_state.cache_job = None;
+                            changed = false;
+                            rejection = Some(conflict);
+                            ui.ctx().request_repaint();
+                            return;
+                        }
+                    }
+                }
                 let text_rect = output.response.rect;
 
                 // Only the rows inside the viewport are painted.
@@ -317,7 +403,10 @@ fn draw_text_editor_mode<T: egui::TextBuffer>(
             });
         });
 
-    changed
+    match rejection {
+        Some(conflict) => Err(conflict),
+        None => Ok(changed),
+    }
 }
 
 /// A source position reported by OMC, e.g. `[C:/u/A.mo:7:1-7:5:writable]`.
@@ -714,6 +803,160 @@ no location here [
             &mut text,
         );
         assert!(text.contains("ab"), "text was {text:?}");
+    }
+
+    fn owned_frame(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        doc: &mut crate::model::Document,
+        others: &[crate::model::Document],
+    ) -> Result<bool, String> {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(800., 600.))),
+            events,
+            ..Default::default()
+        };
+        let validate = |source: &str| crate::model::validate_user_namespace(source, others);
+        let mut changed = Ok(false);
+        let mut output = ctx.run_ui(input, |ui| {
+            changed = draw_owned_text_editor(
+                ui,
+                &mut doc.editor,
+                &mut doc.text,
+                doc.path.as_ref(),
+                &[],
+                None,
+                EditAdmission {
+                    owner: doc.id,
+                    validate: if others.is_empty() {
+                        None
+                    } else {
+                        Some(&validate)
+                    },
+                },
+            );
+        });
+        output.textures_delta.clear();
+        changed
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn select_range(ctx: &egui::Context, id: egui::Id, start: usize, end: usize) {
+        let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap();
+        state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(start),
+            CCursor::new(end),
+        )));
+        state.store(ctx, id);
+    }
+
+    #[test]
+    fn owned_editor_rejects_keyboard_and_paste_collision_preserving_selection_and_undo() {
+        let ctx = egui::Context::default();
+        let mut doc = crate::model::Document::new_untitled("model B\nend B;\n");
+        let others = [crate::model::Document::new_untitled("model A end A;")];
+        let before = doc.text.clone();
+        assert_eq!(owned_frame(&ctx, vec![], &mut doc, &others), Ok(false));
+        owned_frame(&ctx, click(egui::pos2(120., 20.)), &mut doc, &others).unwrap();
+        let id = ctx.memory(|m| m.focused()).unwrap();
+        select_range(&ctx, id, 6, 7);
+        let state = egui::text_edit::TextEditState::load(&ctx, id).unwrap();
+        let selection = state.cursor.char_range();
+        let undo = format!("{:?}", state.undoer());
+        for event in [
+            egui::Event::Text("A".into()),
+            egui::Event::Paste("A".into()),
+        ] {
+            let error = owned_frame(&ctx, vec![event], &mut doc, &others).unwrap_err();
+            assert!(error.contains("class A is already defined"), "{error}");
+            assert_eq!(doc.text, before);
+            let state = egui::text_edit::TextEditState::load(&ctx, id).unwrap();
+            assert_eq!(state.cursor.char_range(), selection);
+            assert_eq!(format!("{:?}", state.undoer()), undo);
+        }
+        select_range(&ctx, id, 0, before.chars().count());
+        let selection = egui::text_edit::TextEditState::load(&ctx, id)
+            .unwrap()
+            .cursor
+            .char_range();
+        assert!(owned_frame(
+            &ctx,
+            vec![egui::Event::Paste("model A end A;".into())],
+            &mut doc,
+            &others
+        )
+        .is_err());
+        assert_eq!(doc.text, before);
+        assert_eq!(
+            egui::text_edit::TextEditState::load(&ctx, id)
+                .unwrap()
+                .cursor
+                .char_range(),
+            selection
+        );
+        let changed = "model C\nend C;\n";
+        assert_eq!(
+            owned_frame(
+                &ctx,
+                vec![egui::Event::Paste(changed.into())],
+                &mut doc,
+                &others
+            ),
+            Ok(true)
+        );
+        assert_eq!(doc.text, changed);
+        let modifier = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            owned_frame(&ctx, vec![key(egui::Key::Z, modifier)], &mut doc, &others),
+            Ok(true)
+        );
+        assert_eq!(doc.text, before);
+    }
+
+    #[test]
+    fn editable_widget_identity_is_distinct_for_untitled_documents() {
+        let ctx = egui::Context::default();
+        let mut first = crate::model::Document::new_untitled("model A\nend A;\n");
+        let mut second = crate::model::Document::new_untitled("model B\nend B;\n");
+        owned_frame(&ctx, vec![], &mut first, &[]).unwrap();
+        owned_frame(&ctx, click(egui::pos2(120., 20.)), &mut first, &[]).unwrap();
+        let first_id = ctx.memory(|m| m.focused()).unwrap();
+        let original = first.text.clone();
+        assert_eq!(
+            owned_frame(&ctx, vec![egui::Event::Text("x".into())], &mut first, &[]),
+            Ok(true)
+        );
+        let changed = first.text.clone();
+        assert_ne!(changed, original);
+        let second_text = second.text.clone();
+        owned_frame(&ctx, vec![], &mut second, &[]).unwrap();
+        owned_frame(&ctx, click(egui::pos2(120., 20.)), &mut second, &[]).unwrap();
+        let second_id = ctx.memory(|m| m.focused()).unwrap();
+        assert_ne!(first_id, second_id);
+        let modifier = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        owned_frame(&ctx, vec![key(egui::Key::Z, modifier)], &mut second, &[]).unwrap();
+        assert_eq!(second.text, second_text);
+        assert_eq!(first.text, changed);
+        owned_frame(&ctx, vec![], &mut first, &[]).unwrap();
+        owned_frame(&ctx, click(egui::pos2(120., 20.)), &mut first, &[]).unwrap();
+        assert_eq!(ctx.memory(|m| m.focused()), Some(first_id));
     }
 
     #[test]
