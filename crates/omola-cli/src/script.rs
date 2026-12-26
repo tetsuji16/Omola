@@ -30,7 +30,7 @@ const MSL_VERSION: &str = "4.1.0";
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Str(String),
-    Num(f64),
+    Num(String),
     Bool(bool),
     Array(Vec<Value>),
 }
@@ -73,7 +73,7 @@ pub struct Statement {
 enum Token {
     Ident(String),
     Str(String),
-    Num(f64),
+    Num(String),
     Punct(char),
     /// `:=`
     Assign,
@@ -194,11 +194,13 @@ fn tokenize(file: &str, source: &str) -> Result<Vec<Lexeme>, BackendError> {
                     }
                 }
                 let text: String = chars[start..index].iter().collect();
-                let number = text
-                    .parse::<f64>()
+                // Validate numeric syntax now, but retain the decimal spelling.
+                // Typed initial overrides must reach the generated inventory
+                // without an intervening binary64 round trip.
+                text.parse::<f64>()
                     .map_err(|_| syntax_error(file, line, format!("invalid number `{text}`")))?;
                 tokens.push(Lexeme {
-                    token: Token::Num(number),
+                    token: Token::Num(text),
                     line,
                 });
             }
@@ -396,11 +398,7 @@ impl Parser<'_> {
             Some(Token::Str(text)) => Ok(Value::Str(text)),
             Some(Token::Num(number)) => Ok(Value::Num(number)),
             Some(Token::Punct(sign @ ('-' | '+'))) => match self.next() {
-                Some(Token::Num(number)) => Ok(Value::Num(if sign == '-' {
-                    -number
-                } else {
-                    number
-                })),
+                Some(Token::Num(number)) => Ok(Value::Num(format!("{sign}{number}"))),
                 _ => Err(syntax_error(
                     self.file,
                     line,
@@ -591,7 +589,12 @@ impl Bound {
     fn number(&self, name: &str) -> Result<Option<f64>, String> {
         match self.get(name) {
             None => Ok(None),
-            Some(Value::Num(number)) if number.is_finite() => Ok(Some(*number)),
+            Some(Value::Num(number)) => number
+                .parse::<f64>()
+                .ok()
+                .filter(|number| number.is_finite())
+                .map(Some)
+                .ok_or_else(|| format!("`{name}` must be a finite number")),
             Some(other) => Err(format!("`{name}` must be a number, not {}", other.kind())),
         }
     }
@@ -828,7 +831,7 @@ fn simulate_request(bound: &Bound) -> Result<SimulateRequest, Refusal> {
             for (name, value) in names.iter().zip(values) {
                 match (name, value) {
                     (Value::Str(name), Value::Num(number)) => {
-                        pairs.push((name.clone(), number.to_string()))
+                        pairs.push((name.clone(), number.clone()))
                     }
                     _ => {
                         return Err(Refusal::Invalid(
@@ -1419,12 +1422,12 @@ exit()
         assert_eq!(function, "simulateModel");
         assert_eq!(statements[2].line, 4);
         assert_eq!(arguments.len(), 11);
-        assert_eq!(arguments[6].value, Value::Num(1e-6));
+        assert_eq!(arguments[6].value, Value::Num("1e-6".into()));
         assert_eq!(arguments[8].value, Value::Str("run \"1\"".into()));
         assert_eq!(arguments[9].name.as_deref(), Some("initialNames"));
         assert_eq!(
             arguments[10].value,
-            Value::Array(vec![Value::Num(1.5), Value::Num(-2.0)])
+            Value::Array(vec![Value::Num("1.5".into()), Value::Num("-2".into())])
         );
         assert_eq!(call(&statements[3]).1[0].name.as_deref(), Some("problem"));
         assert_eq!(statements[4].line, 7);
@@ -1763,6 +1766,23 @@ exit()
             };
             assert!(message.contains(text), "{arguments}: {message}");
         }
+    }
+
+    #[test]
+    fn typed_initial_values_keep_original_numeric_literals() {
+        let request = simulate_request(&bound(
+            r#""Ball", initialNames={"a","b","c","d","e"}, initialValues={1.00000000000000001, - 2.00000000000000001, 1e-400, + 3e0, -0.0}"#,
+        )).unwrap();
+        assert_eq!(
+            request.initial,
+            [
+                ("a".into(), "1.00000000000000001".into()),
+                ("b".into(), "-2.00000000000000001".into()),
+                ("c".into(), "1e-400".into()),
+                ("d".into(), "+3e0".into()),
+                ("e".into(), "-0.0".into()),
+            ]
+        );
     }
 
     #[test]
