@@ -130,11 +130,7 @@ impl Document {
             .and_then(|p| p.file_name())
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Unnamed.mo".into());
-        if self.dirty {
-            format!("{name}*")
-        } else {
-            name
-        }
+        if self.dirty { format!("{name}*") } else { name }
     }
 }
 
@@ -458,17 +454,33 @@ pub fn replace_class_text(text: &str, qualified: &str, source: &str) -> Option<S
         .chars()
         .take_while(|c| c.is_whitespace())
         .collect::<String>();
-    let replacement = source
-        .lines()
-        .map(|line| {
-            if line.is_empty() {
-                String::new()
-            } else {
-                format!("{indent}{line}")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    // OMC's class reply is unindented. Reindent only structural lines:
+    // a continuation line inside a Modelica string is part of its value.
+    // Keep original line-ending bytes, including CRLF in literal content.
+    // The surrounding document already owns the separator after this class.
+    let source = source
+        .strip_suffix("\r\n")
+        .or_else(|| source.strip_suffix('\n'))
+        .unwrap_or(source);
+    let mut literals = tokenize_spanned(source)
+        .into_iter()
+        .filter(|(token, _, _)| token.starts_with(['"', '\'']))
+        .peekable();
+    let mut replacement = String::new();
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        while literals.peek().is_some_and(|(_, _, end)| *end <= offset) {
+            literals.next();
+        }
+        let inside_literal = literals
+            .peek()
+            .is_some_and(|(_, start, end)| *start < offset && offset < *end);
+        if !inside_literal && !matches!(line, "\n" | "\r\n") {
+            replacement.push_str(&indent);
+        }
+        replacement.push_str(line);
+        offset += line.len();
+    }
     let mut updated = text.to_owned();
     updated.replace_range(range, &replacement);
     Some(updated)
@@ -492,9 +504,10 @@ fn tokenize_spanned(text: &str) -> Vec<(String, usize, usize)> {
                 i += 1;
             }
             i = (i + 2).min(chars.len());
-        } else if c == '"' {
+        } else if matches!(c, '"' | '\'') {
+            let delimiter = c;
             i += 1;
-            while i < chars.len() && chars[i].1 != '"' {
+            while i < chars.len() && chars[i].1 != delimiter {
                 if chars[i].1 == '\\' {
                     i += 1;
                 }
@@ -534,48 +547,12 @@ fn is_identifier(token: &str) -> bool {
         && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
 }
 
-/// Split into identifiers, string literals (kept with quotes) and single punctuation chars.
+/// Use the same lexical boundaries for the outline and graphical edit source spans.
 fn tokenize(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c.is_whitespace() {
-            i += 1;
-        } else if c == '/' && chars.get(i + 1) == Some(&'/') {
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
-            }
-        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
-            }
-            i += 2;
-        } else if c == '"' {
-            let start = i;
-            i += 1;
-            while i < chars.len() && chars[i] != '"' {
-                if chars[i] == '\\' {
-                    i += 1;
-                }
-                i += 1;
-            }
-            i = (i + 1).min(chars.len());
-            out.push(chars[start..i].iter().collect());
-        } else if c == '_' || c.is_ascii_alphanumeric() {
-            let start = i;
-            while i < chars.len() && (chars[i] == '_' || chars[i].is_ascii_alphanumeric()) {
-                i += 1;
-            }
-            out.push(chars[start..i].iter().collect());
-        } else {
-            out.push(c.to_string());
-            i += 1;
-        }
-    }
-    out
+    tokenize_spanned(text)
+        .into_iter()
+        .map(|(token, _, _)| token)
+        .collect()
 }
 
 #[cfg(test)]
@@ -710,6 +687,99 @@ end Top;
         assert_eq!(&text[r], "  model M\n  end M;");
         let r = class_range(text, "Q").unwrap();
         assert_eq!(&text[r], "model Q end Q;");
+    }
+
+    #[test]
+    fn graphical_edit_response_preserves_multiline_documentation_on_save_reopen() {
+        // A simulated list(M) reply for a placement move, not a live OMC invocation.
+        let before = "package P\n  model M\n    Real x annotation(Placement(transformation(origin={0,0},extent={{-10,-10},{10,10}})));\n    annotation(Documentation(info=\"<html><pre>\n  alpha\n  beta\n</pre></html>\"));\n  end M;\n  model N\n  end N;\nend P;\n";
+        let response = "model M\n  Real x annotation(Placement(transformation(origin={4,0},extent={{-10,-10},{10,10}})));\n  annotation(Documentation(info=\"<html><pre>\n  alpha\n  beta\n</pre></html>\"));\nend M;";
+        let expected = before.replace("origin={0,0}", "origin={4,0}");
+        let result = replace_class_text(before, "P.M", response).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("omola-annotation-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("P.mo");
+        std::fs::write(&path, before).unwrap();
+        let mut doc = Document::open(path.clone()).unwrap();
+        doc.text = result;
+        doc.save().unwrap();
+        let reopened = Document::open(path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(reopened.text, expected);
+    }
+
+    #[test]
+    fn class_reply_indents_code_but_not_continuation_of_quoted_literals() {
+        let before = "package P\n\tmodel M\n\tend M;\nend P;\n";
+        let response = concat!(
+            "model M\r\n",
+            "  // quote \" in line comment\r\n",
+            "  /* quote \" in block comment */\r\n",
+            "  String a = \"日本語\\\"quoted\r\n",
+            "\r\n",
+            "  exact\\\\\r\n",
+            "end literal\";\r\n",
+            "  String b = \"one line\";\r\n",
+            "  String c = \"second\n",
+            "literal\";\n",
+            "end M;\n"
+        );
+        let expected = concat!(
+            "package P\n\tmodel M\r\n",
+            "\t  // quote \" in line comment\r\n",
+            "\t  /* quote \" in block comment */\r\n",
+            "\t  String a = \"日本語\\\"quoted\r\n",
+            "\r\n",
+            "  exact\\\\\r\n",
+            "end literal\";\r\n",
+            "\t  String b = \"one line\";\r\n",
+            "\t  String c = \"second\n",
+            "literal\";\n",
+            "\tend M;\nend P;\n"
+        );
+        assert_eq!(
+            replace_class_text(before, "P.M", response).unwrap(),
+            expected
+        );
+        let top = "model M\nend M;\n";
+        assert_eq!(replace_class_text(top, "M", response).unwrap(), response);
+    }
+
+    #[test]
+    fn quoted_identifier_with_double_quote_does_not_consume_the_class_boundary() {
+        let before = "package P\n  model M\n    Real 'a\"b' = 1;\n  end M;\nend P;\n";
+        let response = "model M\n  Real 'a\"b' = 2;\n  String s = \"one\n two\";\nend M;";
+        let expected = "package P\n  model M\n    Real 'a\"b' = 2;\n    String s = \"one\n two\";\n  end M;\nend P;\n";
+        assert_eq!(
+            replace_class_text(before, "P.M", response).as_deref(),
+            Some(expected)
+        );
+    }
+
+    #[test]
+    fn outline_and_edit_ranges_share_opaque_quoted_identifier_tokens() {
+        // These are valid ordinary component identifiers, not class declarations.
+        // An embedded double quote must not consume later model boundaries, and
+        // class keywords inside a quoted name must not create phantom classes.
+        for name in ["'a\"b'", "'model F'", "'end M;'", "'x\\'model F'"] {
+            let source = format!(
+                "package P\n  model M\n    Real {name} = 1;\n  end M;\n  model N end N;\nend P;\n"
+            );
+            let names: Vec<_> = scan_classes(&source)
+                .into_iter()
+                .map(|entry| entry.qualified_name)
+                .collect();
+            assert_eq!(names, ["P", "P.M", "P.N"], "{name}");
+            let range = class_range(&source, "P.M").unwrap();
+            assert_eq!(
+                &source[range],
+                format!("  model M\n    Real {name} = 1;\n  end M;")
+            );
+            let range = class_range(&source, "P.N").unwrap();
+            assert_eq!(&source[range], "  model N end N;");
+            assert!(class_range(&source, "P.M.F").is_none(), "{name}");
+        }
     }
 
     #[test]
