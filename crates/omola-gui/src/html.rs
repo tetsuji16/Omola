@@ -30,6 +30,8 @@ pub enum Inline {
 pub struct ImageRef {
     pub src: String,
     pub alt: String,
+    /// The authored enclosing anchor, separate from the image source URI.
+    pub link: Option<String>,
     pub width: Option<f32>,
     pub height: Option<f32>,
 }
@@ -718,6 +720,7 @@ fn image_ref(attrs: &[(String, String)]) -> ImageRef {
     ImageRef {
         src: get("src").unwrap_or_default(),
         alt: get("alt").unwrap_or_default(),
+        link: None,
         width: px("width"),
         height: px("height"),
     }
@@ -790,7 +793,8 @@ impl InlineBuilder {
         self.inlines.push(Inline::LineBreak);
     }
 
-    fn image(&mut self, img: ImageRef) {
+    fn image(&mut self, mut img: ImageRef) {
+        img.link = self.current().1;
         self.inlines.push(Inline::Image(img));
     }
 
@@ -851,6 +855,44 @@ mod tests {
             style: Style::default(),
             link: None,
         }
+    }
+
+    #[test]
+    fn anchors_are_preserved_on_images_without_leaking_to_adjacent_content() {
+        let parsed = parse(
+            r#"<p><a href="modelica://Demo.First"><strong><img src="modelica://Demo/Resources/a.png" alt="First" width="80" height="60"></strong></a>
+            <img src="modelica://Demo/Resources/plain.png" alt="Plain">
+            <a href="modelica://Demo.Second"><em><img src="modelica://Demo/Resources/b.png" alt="Second"></em></a></p>"#,
+        );
+        let Block::Paragraph(inlines) = &parsed[0] else {
+            panic!("expected paragraph")
+        };
+        let images: Vec<_> = inlines
+            .iter()
+            .filter_map(|inline| match inline {
+                Inline::Image(img) => Some(img),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(images.len(), 3);
+        assert_eq!(
+            images
+                .iter()
+                .map(|img| img.link.as_deref())
+                .collect::<Vec<_>>(),
+            [
+                Some("modelica://Demo.First"),
+                None,
+                Some("modelica://Demo.Second")
+            ]
+        );
+        assert_eq!(images[0].src, "modelica://Demo/Resources/a.png");
+        assert_eq!(images[0].alt, "First");
+        assert_eq!(
+            (images[0].width, images[0].height),
+            (Some(80.0), Some(60.0))
+        );
+        assert_eq!(plain_text(&parsed).trim(), "First Plain Second");
     }
 
     #[test]
@@ -1021,6 +1063,7 @@ mod tests {
             Block::Paragraph(vec![Inline::Image(ImageRef {
                 src: "modelica://Modelica/a.svg".into(),
                 alt: String::new(),
+                link: None,
                 width: Some(250.0),
                 height: None
             })])

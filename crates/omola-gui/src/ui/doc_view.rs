@@ -330,13 +330,8 @@ fn paragraph(ui: &mut egui::Ui, inlines: &[Inline], size: f32, bold: bool, ctx: 
                         }
                         match link {
                             Some(href) => {
-                                let r = ui.add(egui::Label::new(rich).sense(Sense::click()));
-                                let r = r
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(href);
-                                if r.clicked() {
-                                    ctx.clicked = Some(href.clone());
-                                }
+                                let response = ui.add(egui::Label::new(rich).sense(Sense::click()));
+                                anchor_response(response, Some(href), ctx);
                             }
                             None => {
                                 ui.add(egui::Label::new(rich));
@@ -383,23 +378,47 @@ pub fn split_find<'t>(text: &'t str, query: &str) -> Vec<(&'t str, bool)> {
     out
 }
 
+/// All formatted anchor content uses this one click endpoint. The image URI
+/// is never used as the destination of an enclosing anchor.
+fn anchor_response(response: egui::Response, href: Option<&str>, ctx: &mut Ctx<'_>) {
+    if let Some(href) = href {
+        let response = response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(href);
+        if response.clicked() {
+            ctx.clicked = Some(href.to_owned());
+        }
+    }
+}
+
+fn image_placeholder(ui: &mut egui::Ui, img: &ImageRef, ctx: &mut Ctx<'_>, error: Option<String>) {
+    let text = if img.alt.is_empty() {
+        &img.src
+    } else {
+        &img.alt
+    };
+    let mut rich = RichText::new(format!("[image: {text}]"))
+        .color(theme::TEXT_WEAK)
+        .size(11.0);
+    let mut sense = Sense::hover();
+    if img.link.is_some() {
+        rich = rich.color(theme::LINK).underline();
+        sense = Sense::click();
+    }
+    let mut response = ui.add(egui::Label::new(rich).sense(sense));
+    if let Some(error) = error {
+        response = response.on_hover_text(error);
+    }
+    anchor_response(response, img.link.as_deref(), ctx);
+}
+
 fn image(ui: &mut egui::Ui, img: &ImageRef, ctx: &mut Ctx<'_>) {
     match resolve_link(&img.src, ctx.class, ctx.roots) {
         LinkTarget::File(path) if path.is_file() => {
             let uri = match image_source_uri(ui.ctx(), &path) {
                 Ok(uri) => uri,
                 Err(error) => {
-                    let label = if img.alt.is_empty() {
-                        &img.src
-                    } else {
-                        &img.alt
-                    };
-                    ui.label(
-                        RichText::new(format!("[image: {label}]"))
-                            .color(theme::TEXT_WEAK)
-                            .size(11.0),
-                    )
-                    .on_hover_text(error.to_string());
+                    image_placeholder(ui, img, ctx, Some(error.to_string()));
                     return;
                 }
             };
@@ -411,40 +430,21 @@ fn image(ui: &mut egui::Ui, img: &ImageRef, ctx: &mut Ctx<'_>) {
                 (None, Some(h)) => image.max_height(h).max_width(max_w),
                 (None, None) => image.max_width(max_w),
             };
+            if img.link.is_some() {
+                image = image.sense(Sense::click());
+            }
             match ui
                 .ctx()
                 .try_load_image(&uri, egui::load::SizeHint::Width(1024))
             {
                 Ok(_) => {
-                    ui.add(image);
+                    let response = ui.add(image);
+                    anchor_response(response, img.link.as_deref(), ctx);
                 }
-                Err(error) => {
-                    let label = if img.alt.is_empty() {
-                        img.src.as_str()
-                    } else {
-                        img.alt.as_str()
-                    };
-                    ui.label(
-                        RichText::new(format!("[image: {label}]"))
-                            .color(theme::TEXT_WEAK)
-                            .size(11.0),
-                    )
-                    .on_hover_text(error.to_string());
-                }
+                Err(error) => image_placeholder(ui, img, ctx, Some(error.to_string())),
             }
         }
-        _ => {
-            let label = if img.alt.is_empty() {
-                img.src.as_str()
-            } else {
-                img.alt.as_str()
-            };
-            ui.label(
-                RichText::new(format!("[image: {label}]"))
-                    .color(theme::TEXT_WEAK)
-                    .size(11.0),
-            );
-        }
+        _ => image_placeholder(ui, img, ctx, None),
     }
 }
 
@@ -800,5 +800,169 @@ mod tests {
             split_find("aXa", "a"),
             vec![("a", true), ("X", false), ("a", true)]
         );
+    }
+}
+
+#[cfg(test)]
+mod linked_image_route_tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+    #[test]
+    fn documentation_linked_image_click_uses_the_authored_anchor() {
+        let fixture = crate::library::modelica_uri_regression::Fixture::new();
+        let root = fixture.0.join("Demo");
+        std::fs::create_dir_all(root.join("Resources")).unwrap();
+        let path = root.join("Resources/figure.png");
+        ::image::RgbaImage::from_pixel(80, 60, ::image::Rgba([80, 160, 80, 255]))
+            .save(&path)
+            .unwrap();
+        let roots = BTreeMap::from([("Demo".into(), root)]);
+        let href = "modelica://Demo.Next";
+        let img = r#"<img src="modelica://Demo/Resources/figure.png" alt="Figure" width="80" height="60">"#;
+        let mut results = Vec::new();
+        for (name, html, expected, image_content) in [
+            (
+                "plain text link",
+                format!("<p><a href=\"{href}\">Open next model</a></p>"),
+                Some(href),
+                false,
+            ),
+            (
+                "ordinary unlinked image",
+                format!("<p>{img}</p>"),
+                None,
+                true,
+            ),
+            (
+                "image wrapped by anchor",
+                format!("<p><a href=\"{href}\">{img}</a></p>"),
+                Some(href),
+                true,
+            ),
+            (
+                "mixed inline linked image",
+                format!("<p>Before <a href=\"{href}\"><strong>{img}</strong></a> After</p>"),
+                Some(href),
+                true,
+            ),
+            (
+                "missing image wrapped by anchor",
+                format!(
+                    r#"<p><a href="{href}"><img src="modelica://Demo/Resources/missing.png" alt="Missing figure"></a></p>"#
+                ),
+                Some(href),
+                false,
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            egui_extras::install_image_loaders(&ctx);
+            let key = image_source_uri(&ctx, &path).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                match ctx
+                    .try_load_image(&key, egui::load::SizeHint::Width(1024))
+                    .unwrap()
+                {
+                    egui::load::ImagePoll::Ready { image } => {
+                        assert_eq!(image.size, [80, 60]);
+                        break;
+                    }
+                    egui::load::ImagePoll::Pending { .. } => {
+                        assert!(std::time::Instant::now() < deadline, "image load timed out");
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+            }
+            let parsed = crate::html::parse(&html);
+            let mut click = None;
+            let frame = |events, click: &mut Option<String>| {
+                let mut doc = Ctx {
+                    class: "Demo.Model",
+                    roots: &roots,
+                    find: String::new(),
+                    clicked: None,
+                };
+                let mut origin = Pos2::ZERO;
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_max(Pos2::ZERO, Pos2::new(400., 300.))),
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    origin = ui.cursor().min;
+                    blocks(ui, &parsed, &mut doc);
+                });
+                output.textures_delta.clear();
+                *click = doc.clicked;
+                (origin, output.shapes)
+            };
+            let (origin, shapes) = frame(vec![], &mut click);
+            assert!(!shapes.is_empty());
+            let painted = shapes
+                .iter()
+                .map(|shape| shape.shape.visual_bounding_rect())
+                .find(|rect| {
+                    if image_content {
+                        (rect.width() - 80.).abs() < 1. && (rect.height() - 60.).abs() < 1.
+                    } else {
+                        rect.width() > 20. && rect.height() > 5. && rect.height() < 25.
+                    }
+                })
+                .unwrap_or_else(|| panic!("expected rendered content {name}: {shapes:?}"));
+            let point = painted.center();
+            frame(
+                vec![
+                    Event::PointerMoved(point),
+                    Event::PointerButton {
+                        pos: point,
+                        button: PointerButton::Primary,
+                        pressed: true,
+                        modifiers: Modifiers::NONE,
+                    },
+                    Event::PointerButton {
+                        pos: point,
+                        button: PointerButton::Primary,
+                        pressed: false,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+                &mut click,
+            );
+            eprintln!("{name}: actual click={click:?}, expected={expected:?}, origin={origin:?}, point={point:?}, rendered shapes={}",shapes.len());
+            results.push((name, click, expected));
+        }
+        let mismatches: Vec<_> = results
+            .iter()
+            .filter(|(_, actual, expected)| actual.as_deref() != *expected)
+            .collect();
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+    }
+    #[test]
+    fn editing_and_reopening_source_retains_image_anchor_and_other_annotation_bytes() {
+        use crate::{app::OmolaApp, backend::Worker};
+        let fixture = crate::library::modelica_uri_regression::Fixture::new();
+        let path = fixture.0.join("A.mo");
+        let source = r#"model A
+  Real x;
+  annotation(Documentation(info="<html><p><a href=\"modelica://Demo.Next\"><img src=\"modelica://Demo/Resources/figure.png\" alt=\"Old caption\" width=\"80\" height=\"60\"></a></p></html>", revisions="<html><p>Keep this revision</p></html>"), experiment(StopTime=2));
+end A;
+"#;
+        std::fs::write(&path, source).unwrap();
+        let mut app = OmolaApp::with_worker(Worker::spawn(fixture.0.join("worker"), || {}));
+        app.open_file(path.clone());
+        assert_eq!(app.active_class(), Some("A"));
+        assert_eq!(app.replace_in_active("Old caption", "New caption"), Ok(1));
+        app.save();
+        let expected = source.replace("Old caption", "New caption");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        app.close_active();
+        assert!(app.documents.is_empty());
+        app.open_file(path.clone());
+        assert_eq!(app.documents[app.active_doc().unwrap()].text, expected);
+        assert!(!app.documents[app.active_doc().unwrap()].dirty);
+        // Exercise the existing internal class link endpoint without launching
+        // external software. Interpretation by native OMC is not measured here.
+        app.follow_link("A", "modelica://Demo.Next");
+        assert_eq!(app.active_class(), Some("Demo.Next"));
     }
 }
